@@ -35,6 +35,7 @@ fn run(home: &Path, args: &[&str]) -> Output {
     Command::new(BIN)
         .args(args)
         .env("AGENT_CLI_X_HOME", home)
+        .env("AGENT_CLI_X_NO_UPDATE_CHECK", "1")
         // 测试不检查、不修改本机防火墙
         .env("AGENT_CLI_X_FIREWALL", "off")
         .stdin(Stdio::null())
@@ -157,6 +158,7 @@ fn setup_options(copy_bin: bool, replacements: &[(&str, &str)]) -> Env {
         let mut child = Command::new(&server_bin)
             .args(["serve", "--foreground"])
             .env("AGENT_CLI_X_HOME", &server_home)
+            .env("AGENT_CLI_X_NO_UPDATE_CHECK", "1")
             .env("AGENT_CLI_X_FIREWALL", "off")
             // CI 运行器本身可能在 systemd 下（带 INVOCATION_ID），强制用“自行拉起新进程”的重启方式
             .env("AGENT_CLI_X_RESTART", "spawn")
@@ -932,6 +934,7 @@ fn identity_grep_transfer_jobs() {
     let tmp_home = env.server_home.parent().unwrap().join("init-json-home");
     let o = Command::new(env!("CARGO_BIN_EXE_agent-cli-x"))
         .env("AGENT_CLI_X_HOME", &tmp_home)
+        .env("AGENT_CLI_X_NO_UPDATE_CHECK", "1")
         .args(["init", "--name", "jsontest", "--json"])
         .output()
         .unwrap();
@@ -1100,6 +1103,7 @@ fn find_grep_modes_batch_edit(env: &Env) {
     let mut child = Command::new(BIN)
         .args(["edit", "b", "proj:lib/a.rs", "--edits", "-"])
         .env("AGENT_CLI_X_HOME", c)
+        .env("AGENT_CLI_X_NO_UPDATE_CHECK", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -2386,6 +2390,7 @@ fn restart_set_port_config_fallback() {
     let mut child = Command::new(BIN)
         .args(["serve", "--foreground"])
         .env("AGENT_CLI_X_HOME", s)
+        .env("AGENT_CLI_X_NO_UPDATE_CHECK", "1")
         .env("AGENT_CLI_X_FIREWALL", "off")
         .env("AGENT_CLI_X_RESTART", "spawn")
         .stdout(Stdio::null())
@@ -2710,4 +2715,42 @@ fn proxy_through_peer() {
     let o = run(c, &["proxy", "g", "--", "curl", "--version"]);
     assert_eq!(o.status.code(), Some(102), "{}", text(&o));
     assert!(text(&o).contains("--no-relay"), "{}", text(&o));
+}
+
+/// 新版本提醒：缓存里有更新的版本时 stderr 只提示一次；关闭开关、`--json` 数据不受影响。
+/// 缓存是刚写的（未过期），所以不会拉起联网的后台检查。
+#[test]
+fn update_reminder_once() {
+    let home = std::env::temp_dir().join(format!("acx-remind-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&home);
+    fs::create_dir_all(&home).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    fs::write(
+        home.join("update-check.json"),
+        format!(r#"{{"checked":{now},"latest":"99.0.0"}}"#),
+    )
+    .unwrap();
+    let go = |off: bool| {
+        let mut c = Command::new(BIN);
+        c.env("AGENT_CLI_X_HOME", &home)
+            .args(["peer", "list"])
+            .stdin(Stdio::null());
+        if off {
+            c.env("AGENT_CLI_X_NO_UPDATE_CHECK", "1");
+        } else {
+            c.env_remove("AGENT_CLI_X_NO_UPDATE_CHECK");
+        }
+        String::from_utf8_lossy(&c.output().unwrap().stderr).to_string()
+    };
+    assert!(go(true).is_empty(), "关闭开关后不应提示");
+    let first = go(false);
+    assert!(
+        first.contains("99.0.0 available") && first.contains("upgrade <peer> --latest"),
+        "{first}"
+    );
+    assert!(go(false).is_empty(), "同一版本只提示一次");
+    let _ = fs::remove_dir_all(&home);
 }

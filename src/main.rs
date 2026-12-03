@@ -13,6 +13,7 @@ mod platform;
 mod server;
 mod tls;
 mod tunnel;
+mod update;
 mod util;
 mod wsconfig;
 

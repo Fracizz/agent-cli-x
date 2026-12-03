@@ -28,6 +28,11 @@ dunce = "1"
 regex = "1"
 encoding_rs = "0.8"
 trash = "5"
+# 在线升级：从 GitHub releases 下载并解压归档（HTTPS 复用上面的 rustls，根证书用 webpki-roots）
+webpki-roots = "1"
+flate2 = "1"
+tar = { version = "0.4", default-features = false }
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [target.'cfg(windows)'.dependencies]
 png = "0.17"

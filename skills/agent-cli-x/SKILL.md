@@ -37,7 +37,7 @@ agent-cli-x put B ./dist proj:web/dist --exclude node_modules ; agent-cli-x get 
 agent-cli-x cp A dl:pkg B home:               # peer → peer, streamed, nothing kept locally
 agent-cli-x proxy B -- pnpm install           # runs HERE, downloads exit via B's network
 agent-cli-x rm B proj:build/tmp -r            # to recycle bin; rollback B <op_id> undoes write/edit/put/rm
-agent-cli-x upgrade B                         # on a `version mismatch` hint
+agent-cli-x upgrade B --latest                # on a `version mismatch` / `X available` hint (downloads the GitHub release); `self-update` updates this machine
 agent-cli-x restart B ; agent-cli-x set-port B 48000   # never hand-edit a peer's config/firewall for these
 ```
 

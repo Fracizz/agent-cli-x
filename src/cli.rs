@@ -3,7 +3,7 @@
 use crate::client::{self, multi, output::ExecOutput, Client};
 use crate::config::{self, Peer, TokenEntry, DEFAULT_TOKEN_NAME};
 use crate::error::{AppError, Result};
-use crate::{doctor, http, server, tls, util, wsconfig};
+use crate::{doctor, http, server, tls, update, util, wsconfig};
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -94,10 +94,22 @@ enum Cmd {
         /// Binary to deploy, default: the running one (peer OS/arch must match)
         #[arg(long)]
         binary: Option<PathBuf>,
+        /// Deploy the latest GitHub release for the peer's OS/arch (downloaded here, sha256-checked); skips peers already on it
+        #[arg(long, conflicts_with = "binary")]
+        latest: bool,
         /// Upgrade even if peer has running background jobs (jobs are interrupted)
         #[arg(long)]
         force: bool,
     },
+    /// Update this machine's binary to the latest GitHub release (--check: only compare versions)
+    SelfUpdate {
+        /// Only report whether a newer version exists
+        #[arg(long)]
+        check: bool,
+    },
+    /// Refresh the new-version cache (started in the background once a day; do not run manually)
+    #[command(hide = true)]
+    UpdateCheck,
     /// Restart peer serve (binary unchanged; peer validates config first, refuses if invalid); peer may be A,B or @all
     Restart {
         peer: String,
@@ -698,6 +710,19 @@ pub fn run() -> Result<i32> {
     let cli = Cli::parse();
     let json = cli.json;
     let no_relay = check_no_relay(&cli.cmd)?;
+    // 被禁止借道的 exec 内不提醒也不联网；serve / 内部命令 / 升级命令本身不需要提醒
+    if !no_relay
+        && !matches!(
+            cli.cmd,
+            Cmd::Serve { .. }
+                | Cmd::JobRun { .. }
+                | Cmd::Skill
+                | Cmd::SelfUpdate { .. }
+                | Cmd::UpdateCheck
+        )
+    {
+        update::remind();
+    }
     match cli.cmd {
         Cmd::Init {
             name,
@@ -752,13 +777,16 @@ pub fn run() -> Result<i32> {
         Cmd::Upgrade {
             peer,
             binary,
+            latest,
             force,
         } => {
             client::disable_version_warning();
             each_peer(&peer, json, "upgrade", |c| {
-                client::upgrade::upgrade(c, binary.as_deref(), force)
+                client::upgrade::upgrade(c, binary.as_deref(), latest, force)
             })
         }
+        Cmd::SelfUpdate { check } => update::self_update(check, json),
+        Cmd::UpdateCheck => update::refresh_cache(),
         Cmd::Restart { peer, force } => {
             each_peer(&peer, json, "restart", |c| client::admin::restart(c, force))
         }
@@ -1840,7 +1868,12 @@ fn each_peer(
         }
         match Client::load(p).and_then(|c| f(&c)) {
             Ok(v) => {
-                if !json {
+                if !json && v["skipped"] == true {
+                    println!(
+                        "{p}: already {}, skipped",
+                        v["new_version"].as_str().unwrap_or("?")
+                    );
+                } else if !json {
                     let how = if v["restart"] == "exit" {
                         "restarted by service manager"
                     } else {

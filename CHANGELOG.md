@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Online upgrade from GitHub releases: `upgrade <peer> --latest` downloads the newest release for the peer's OS/arch, verifies its sha256 and deploys it (peers already on that version are skipped); `self-update [--check]` does the same for this machine.
+- New-version reminder: once a day a background process refreshes a cached latest version, and the next command prints a single stderr hint per new version. Disable with `AGENT_CLI_X_NO_UPDATE_CHECK=1`. Downloads honor `HTTPS_PROXY`.
+
 ## 0.0.21
 
 - `proxy <peer> -- <command>`: run a local command with its HTTP(S) traffic going out through a peer's network, for slow downloads of releases and dependencies (npm, pnpm, pip, cargo, git over HTTPS, curl). The command's exit code is passed through and one stderr line reports connections and bytes.

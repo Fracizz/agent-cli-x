@@ -2,7 +2,7 @@
 
 use super::Client;
 use crate::error::{AppError, Result};
-use crate::{frame, http, util};
+use crate::{frame, http, update, util};
 use serde_json::{json, Value};
 use std::fs::File;
 use std::io::{Read, Write};
@@ -33,8 +33,9 @@ fn file_sha256(p: &Path) -> Result<(u64, String)> {
     Ok((n_total, util::hex(ctx.finish().as_ref())))
 }
 
-/// 升级一个对端。`binary` 为空时使用本机正在运行的二进制（要求对端系统与架构相同）。
-pub fn upgrade(client: &Client, binary: Option<&Path>, force: bool) -> Result<Value> {
+/// 升级一个对端。`binary` 为空时使用本机正在运行的二进制（要求对端系统与架构相同）；
+/// `latest` 时改为下载 GitHub 最新版中对端平台的二进制（对端已是该版本且没有 `--force` 则跳过）。
+pub fn upgrade(client: &Client, binary: Option<&Path>, latest: bool, force: bool) -> Result<Value> {
     let started = Instant::now();
     let info = client.call("/v1/info", &json!({}), Duration::from_secs(30))?;
     let os = info["os"].as_str().unwrap_or("?").to_string();
@@ -42,6 +43,18 @@ pub fn upgrade(client: &Client, binary: Option<&Path>, force: bool) -> Result<Va
     let old_version = info["version"].as_str().unwrap_or("?").to_string();
     let bin: PathBuf = match binary {
         Some(p) => p.to_path_buf(),
+        None if latest => {
+            let v = update::latest_version()?;
+            if old_version == v && !force {
+                return Ok(json!({
+                    "peer": client.name,
+                    "old_version": old_version,
+                    "new_version": v,
+                    "skipped": true,
+                }));
+            }
+            update::fetch_binary(&v, &os, &arch)?
+        }
         None => {
             if os != std::env::consts::OS || arch != std::env::consts::ARCH {
                 return Err(AppError::bad_request(format!(

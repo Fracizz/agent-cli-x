@@ -13,7 +13,7 @@ pub mod log;
 mod netproxy;
 mod recycle;
 pub mod transfer;
-mod upgrade;
+pub mod upgrade;
 mod warm;
 pub mod workspace;
 

@@ -199,7 +199,7 @@ fn receive<R: Read>(body: &mut R, tmp: &Path, size: u64, want_sha: &str) -> Resu
 }
 
 /// 试运行新二进制的 `--version`：既确认能在本机运行（平台/架构正确），也拿到新版本号。
-fn probe_version(bin: &Path) -> Result<String> {
+pub fn probe_version(bin: &Path) -> Result<String> {
     let mut c = Command::new(bin);
     c.arg("--version")
         .stdin(Stdio::null())
@@ -252,7 +252,7 @@ fn probe_version(bin: &Path) -> Result<String> {
 }
 
 /// 用新文件替换当前可执行文件。Windows 上运行中的 exe 不能覆盖但可以改名，先挪开旧文件。
-fn replace(exe: &Path, new: &Path) -> Result<()> {
+pub fn replace(exe: &Path, new: &Path) -> Result<()> {
     #[cfg(windows)]
     {
         let stem = exe
