@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.0.22
 
 - Online upgrade from GitHub releases: `upgrade <peer> --latest` downloads the newest release for the peer's OS/arch, verifies its sha256 and deploys it (peers already on that version are skipped); `self-update [--check]` does the same for this machine.
 - New-version reminder: once a day a background process refreshes a cached latest version, and the next command prints a single stderr hint per new version. Disable with `AGENT_CLI_X_NO_UPDATE_CHECK=1`. Downloads honor `HTTPS_PROXY`.
