@@ -80,9 +80,10 @@ fn parse_url(url: &str) -> Result<Url> {
     })
 }
 
-/// `HTTPS_PROXY` / `ALL_PROXY`（只支持 `http://host:port` 形式的 CONNECT 代理）。
-/// `agent-cli-x proxy <peer> -- agent-cli-x upgrade ...` 设置的就是这个变量。
-fn proxy_addr() -> Result<Option<String>> {
+/// `HTTPS_PROXY` / `ALL_PROXY`（`http://[user:pass@]host:port` 形式的 CONNECT 代理）。
+/// `agent-cli-x proxy <peer> -- agent-cli-x upgrade ...` 设置的就是带口令的这种。
+/// 返回 (host:port, Proxy-Authorization 值)。
+fn proxy_addr() -> Result<Option<(String, Option<String>)>> {
     let raw = ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
         .iter()
         .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()));
@@ -98,12 +99,13 @@ fn proxy_addr() -> Result<Option<String>> {
         None => raw,
     };
     let addr = addr.trim_end_matches('/');
-    if addr.contains('@') {
-        return Err(AppError::bad_request(
-            "proxy credentials in HTTPS_PROXY are not supported",
-        ));
-    }
-    Ok(Some(addr.to_string()))
+    Ok(Some(match addr.rsplit_once('@') {
+        Some((cred, host)) => (
+            host.to_string(),
+            Some(format!("Basic {}", util::base64(cred.as_bytes()))),
+        ),
+        None => (addr.to_string(), None),
+    }))
 }
 
 fn tcp_connect(addr: &str, timeout: Duration) -> Result<TcpStream> {
@@ -143,13 +145,16 @@ fn tls_config() -> Result<Arc<ClientConfig>> {
 /// 建立到 `u.host` 的 TLS 连接（有代理则先 CONNECT）。
 fn open(u: &Url, timeout: Duration) -> Result<StreamOwned<ClientConnection, TcpStream>> {
     let tcp = match proxy_addr()? {
-        Some(proxy) => {
+        Some((proxy, auth)) => {
             let tcp = tcp_connect(&proxy, timeout)?;
             tcp.set_read_timeout(Some(timeout))?;
             tcp.set_write_timeout(Some(timeout))?;
             let target = format!("{}:{}", u.host, u.port);
+            let auth = auth
+                .map(|a| format!("Proxy-Authorization: {a}\r\n"))
+                .unwrap_or_default();
             (&tcp).write_all(
-                format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").as_bytes(),
+                format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n{auth}\r\n").as_bytes(),
             )?;
             // 代理在 TLS 握手前不会再发数据，BufReader 不会吞掉握手字节
             let head = http::read_response_head(&mut BufReader::new(&tcp))?;
@@ -644,6 +649,27 @@ mod tests {
             ("example.com", 8443, "/")
         );
         assert!(parse_url("http://github.com/").is_err());
+    }
+
+    #[test]
+    fn proxy_env_parsing() {
+        // 环境变量是进程级的，放在同一个测试里顺序检查
+        for k in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"] {
+            std::env::remove_var(k);
+        }
+        assert_eq!(proxy_addr().unwrap(), None);
+        std::env::set_var("HTTPS_PROXY", "http://acx:s3cret@127.0.0.1:5000/");
+        let (addr, auth) = proxy_addr().unwrap().unwrap();
+        assert_eq!(addr, "127.0.0.1:5000");
+        assert_eq!(
+            auth.unwrap(),
+            format!("Basic {}", util::base64(b"acx:s3cret"))
+        );
+        std::env::set_var("HTTPS_PROXY", "127.0.0.1:8080");
+        assert_eq!(proxy_addr().unwrap(), Some(("127.0.0.1:8080".into(), None)));
+        std::env::set_var("HTTPS_PROXY", "socks5://127.0.0.1:1080");
+        assert!(proxy_addr().is_err());
+        std::env::remove_var("HTTPS_PROXY");
     }
 
     #[test]
