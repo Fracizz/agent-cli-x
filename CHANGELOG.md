@@ -1,5 +1,7 @@
 # Changelog
 
+Chinese version: [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md). Every release needs an entry in both files; the release workflow combines them into bilingual release notes.
+
 ## 0.0.22
 
 - Online upgrade from GitHub releases: `upgrade <peer> --latest` downloads the newest release for the peer's OS/arch, verifies its sha256 and deploys it (peers already on that version are skipped); `self-update [--check]` does the same for this machine.
@@ -67,6 +69,13 @@
 - Add local peer remarks with `peer add --remark` and `peer set --remark`; show remarks in `peer list` and `info`, including JSON output.
 - Allow editing remarks offline, preserve them when re-registering peers, and clear them with `--remark ""`. Remarks are limited to one line and 300 characters (1200 UTF-8 bytes).
 
+## 0.0.9
+
+- `find <peer> '<glob>' [dir]` lists files by name, newest first (a pattern without `/` matches at any depth); 200 paths by default (`--max`).
+- `grep` gains `-C/-A/-B N` context lines, `-l` (matching files only) and `-c` (match count per file); context lines count toward the 60KB budget.
+- `edit --edits <file|->` applies a JSON array `[{"old","new","all"?}]` in order, all or nothing.
+- Includes the 0.0.7/0.0.8 `--offset` pagination for `ls` and `grep`.
+
 ## 0.0.8
 
 - Make `serve` default to detached, windowless startup with readiness confirmation, file logs and the original startup error codes. Use `serve --foreground` for debugging and service managers; update existing Task Scheduler/systemd actions to include it. `--background` remains an explicit alias for the default.
@@ -92,3 +101,64 @@ Compatibility notes:
 - Default command output shares its budget across stdout and stderr. `ls`/`grep` pagination requires an upgraded peer; old peers retain basic command support.
 
 Validation: 64 unit tests, 12 end-to-end tests and 6 runtime regressions pass on Linux, together with formatting, strict Clippy, the release build and a Rust 1.88 check of all targets.
+
+## 0.0.6
+
+- User-facing hints and error messages are now in English.
+- `node_id` is a 6-character short ID to save tokens.
+
+## 0.0.5
+
+- Stable release of the 0.0.5 betas.
+- The Windows archive's `.sha256` file uses LF line endings, so `sha256sum -c` works on Linux.
+
+## 0.0.5-beta.2
+
+- The listener no longer relies on connecting back to itself to shut down (periodic stop-flag polling), so the old port is released after `set-port` even when a local firewall blocks loopback connections.
+- `set-port` confirmation failures show only the first sentence of the underlying error.
+- The `KillMode` hint gives the `daemon-reload` command for system or user units.
+
+## 0.0.5-beta.1
+
+- `restart`: restart a peer's `serve` without replacing the binary. `upgrade`/`restart` pre-check the config first and refuse a bad one (exit 109).
+- `set-port`: listen on the new port, confirm through it, then switch; rolls back automatically when unreachable, no restart needed.
+- `peer set --addr/--token` and `serve --check`.
+- When `config.toml` is invalid, `serve` falls back to `config.toml.last-good`; `info`/`doctor` report the config error.
+- Background jobs are supervised by a separate `job-run` process and survive `serve` restarts and upgrades (systemd `KillMode=control-group` still needs `--force`; `doctor` explains the fix).
+- Windows kills process trees child by child, fixing leftover grandchildren under Store pwsh.
+- `upgrade`/`restart` wait for the peer to come back (Windows peers: 150 s plus one recheck; exit 104 if unconfirmed).
+- Handshake failures explain the cause; the firewall hint recommends a per-program rule.
+- Output limits: head/tail truncation for `exec`/`job logs`, default caps for `read`/`ls`/`grep`.
+- Tags containing `-` are published as pre-releases.
+
+## 0.0.4
+
+- `cp` between two peers streams through this machine without touching disk; falls back to a local temp copy when the target runs an older version.
+- `purge` permanently removes the recycle-bin entries and backups of one operation; recycle-bin lookup picks the earliest entry in a `[since, until]` window.
+- `exec --script` runs a local script file (or stdin), stripping the BOM and normalizing to LF.
+- `info` reports the exec identity, elevation, features and caller restrictions.
+- `token add/set --no-relay`: a restricted caller can't use agent-cli-x from its `exec` to reach other nodes or manage credentials (guards against AI mistakes, not a security boundary).
+- `peer list` fills in missing system info automatically; peers that can't be reached are not retried for 24 hours.
+
+## 0.0.3
+
+- Multi-machine operations: `serve` logs, pairing and per-caller tokens, version checks, remote `upgrade`, multi-peer `exec` and `doctor` self-check.
+- `peers.toml` caches each peer's OS, arch and shell, so `peer list` shows them without an extra `info` call.
+- Prewarmed shell count follows memory (one per 4 GB, 1–4); an emptied pool refills in parallel.
+- Path permissions split into CRUD (`r/c/u/d`, most specific rule wins); `init` writes OS-specific presets (read-only system dirs, denied secrets, dangerous-command blacklist).
+- `rm` moves to the recycle bin by default (restorable with `rollback`); `--permanent` deletes for good.
+- Fixed an occasional connection reset when `put` fails.
+
+## 0.0.2
+
+- Default port changed to 47821; README recommends and documents start-on-boot.
+- Prewarmed PowerShell pool lowers `exec` latency (pwsh round trip 520 ms → 170 ms; PowerShell 5.1 about 2.6 s → 0.2–0.9 s).
+- Fixed CLIXML-serialized stderr on Windows PowerShell 5.1, leftover empty directories after rolling back `put`/`write --mkdir`, and `job kill` returning before the job ended; `init --json`; documented exit codes 107/108/109.
+
+## 0.0.1
+
+First public release of agent-cli-x: let AI agents on several machines run commands and read/write files on each other.
+
+- Single binary; TLS with certificate fingerprint pinning plus tokens.
+- `exec` with streaming output and timeout that kills the process tree; `ls`/`read`/`write`/`edit`/`rollback`; `put`/`get` transfers; `grep`; background jobs; machine `node_name`/`node_id`.
+- Workspace boundaries, blacklisted directories and commands, backups and audit log; ships with an Agent Skill.

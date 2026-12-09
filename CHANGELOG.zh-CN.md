@@ -1,0 +1,164 @@
+# 更新日志
+
+英文版见 [CHANGELOG.md](CHANGELOG.md)。每个版本两份都要写，发布工作流会合成中英文发布说明。
+
+## 0.0.22
+
+- 从 GitHub Releases 在线升级：`upgrade <peer> --latest` 按对端系统/架构下载最新版本，校验 sha256 后部署（已是该版本的对端跳过）；`self-update [--check]` 对本机做同样的事。
+- 新版本提醒：后台进程每天刷新一次缓存的最新版本号，之后的下一条命令在 stderr 给出一行提示（每个新版本只提示一次）。设置 `AGENT_CLI_X_NO_UPDATE_CHECK=1` 关闭。下载遵循 `HTTPS_PROXY`。
+
+## 0.0.21
+
+- `proxy <peer> -- <command>`：运行本地命令，其 HTTP(S) 流量经对端网络出网，用于下载慢的发行包和依赖（npm、pnpm、pip、cargo、HTTPS 上的 git、curl）。透传命令退出码，stderr 一行汇报连接数与字节数。
+- 默认关闭：对端所有者设置 `[policy] net_proxy = true` 并重启 `serve`。回环、链路本地及对端自身地址默认拒绝，除非 `net_proxy_local = true`；`--no-relay` 的 token 被拒绝；每个目标都写入审计日志。
+- `init` 现在会写入 `net_proxy = false`。0.0.21 之前的版本读不了含 `net_proxy` 的 `config.toml`，不要用旧二进制 `upgrade` 这样的对端。
+
+## 0.0.20
+
+- 授权码：本机签发的授权码全部过期且没有永久调用方 token（默认 token 不算）时，`serve` 以退出码 0 自行停止，机器不再暴露，服务管理器也不会拉起。到期前用 `token rotate <name>` 续期以保持运行。
+
+## 0.0.19
+
+- 添加第二个工作区且未指定 `--default` 时，`workspace add` 会把原先唯一的工作区保留为默认（写入 `default_workspace`）。
+- 一次性授权：在从未初始化的机器上执行 `token add <name> [--code]` 会先按默认值运行 `init`（JSON：`"initialized": true`）。本机 `serve` 未运行时 `token add` / `token rotate` 给出警告（JSON：`"serve": "not_running"`）。
+- 防火墙开箱即用：`serve` 启动时检查一次入站规则，缺失时若以管理员/root 运行则自动添加（Windows：按程序规则 `agent-cli-x`；Linux：在 ufw/firewalld 放行监听端口），否则打印一行要执行的命令（后台启动器走 stderr，JSON：`firewall`、`firewall_hint`）。`AGENT_CLI_X_FIREWALL=off` 关闭此行为。
+- `firewall status|open|close`：查看、添加（Windows 交互终端会请求 UAC；Linux 需 root）或移除 agent-cli-x 添加的规则。
+- `set-port` 回收防火墙规则：切换后移除 agent-cli-x 为旧端口添加的规则（Windows：已有按程序规则时移除旧的按端口 `agent-cli-x` 规则；Linux：只动 agent-cli-x 自己放行的端口）；切换被回退或过期时移除新端口的规则。
+
+## 0.0.18
+
+- 工作区开箱即用：未配置任何工作区时，用户主目录（`%USERPROFILE%` / `$HOME`）作为工作区 `home`（读写）提供，刚初始化并授权的机器即可直接使用。
+- `workspace add [peer] <name> <dir> [--default] [--allow rcud]` / `workspace remove [peer] <name>`：在本机或（任意已授权调用方）在对端注册、移除工作区。编辑 `config.toml` 时保留注释，按 `serve` 的规则校验，并重启 `serve` 生效。
+- `stop [--force]`：停止本机 `serve`（仅本机）；等待端口关闭，未运行时退出码 0，后台任务继续运行。
+- `PATH` 中找不到 Windows PowerShell 5.1 时从 `%SystemRoot%\System32\WindowsPowerShell\v1.0` 启动（之前 `exec` 报 `program not found`）。
+- 机器没有工作区时错误更清晰（退出码 102 并给出 `workspace add` 命令；若 serve 以上一份正确配置运行，同时给出配置错误）。
+
+## 0.0.17
+
+- 配对相关命令（`init`、`whoami --pair`、`token add/rotate`）在系统路由经过 VPN/代理 TUN（sing-box、Clash、WireGuard 等）时不再选中其地址：本地网卡按网关、适配器类型和名称排序。其他候选 IP 打印在 stderr（JSON：`other_ips`）。
+
+## 0.0.16
+
+- 授权码：`token add <name> --code [--ttl 4h|8h]` 签发临时的完全访问 token（默认 4 小时，可选 8 小时）。过期授权码以退出码 101 拒绝并提示续期；`token rotate <name> [--ttl ...]` 续期。`token list` 显示到期时间。
+
+## 0.0.15
+
+- `peer list [query...]` 按名称、节点名、IP:端口、系统或备注的不区分大小写子串过滤对端（多个词须全部匹配）；无匹配时退出码 1。同样适用于 `--json`。
+
+## 0.0.14
+
+- 识别不含 NUL 字节的二进制文件（前 8KB 中异常控制字符超过 5%），`read` 返回 `get` 提示而不是乱码，`grep` 跳过它们。GBK 等非 UTF-8 文本仍按文本读取。
+
+## 0.0.13
+
+- `edit` 找不到精确文本时退回容错匹配（行尾空白、智能引号、破折号、特殊空格）；只替换匹配到的片段，结果带 `fuzzy: true`。
+- 对端对同一文件的 `write`、`edit`、`rm` 串行执行，并发编辑不再互相覆盖。
+- `write` 总会创建缺失的父目录；`--mkdir` 保留为隐藏的空操作。
+- `read` 支持多个路径（按文件指定范围：`path#START:END`），共享一个 2000 行 / 64KB 窗口；`--json` 返回 `{files, skipped}`。
+- 对图片执行 `read` 会下载到本地临时目录并打印路径；其他二进制文件在错误中给出 `get` 命令。
+
+## 0.0.12
+
+- 新增原生 Windows 桌面观察：`desktop windows` 与 `desktop screenshot`，受 `policy.desktop_capture` 控制并在 `info` 中报告。
+- 支持标题过滤、窗口 ID 和物理像素区域；PNG 截图直接传到本地文件，无需远程截图脚本或图片文件。
+- 窗口列表和截图尺寸默认有上限，支持分页和显式 `--full`。桌面锁定或不可用时给出可操作的错误。
+- Windows 桌面像素转换兼容当前 Rust 工具链的严格 Clippy 检查。0.0.11 的发布构建在发布前已取消。
+
+## 0.0.10
+
+- 本地对端备注：`peer add --remark` 与 `peer set --remark`；`peer list` 和 `info`（含 JSON 输出）显示备注。
+- 备注可离线编辑，重新注册对端时保留，用 `--remark ""` 清除。备注限一行、300 字符（1200 UTF-8 字节）。
+
+## 0.0.9
+
+- `find <peer> '<glob>' [dir]` 按文件名列出文件，最新的在前（不含 `/` 的模式匹配任意深度）；默认 200 条（`--max`）。
+- `grep` 新增 `-C/-A/-B N` 上下文行、`-l`（只列匹配文件）和 `-c`（每个文件的匹配数）；上下文行计入 60KB 预算。
+- `edit --edits <file|->` 按顺序应用 JSON 数组 `[{"old","new","all"?}]`，全部成功或全部不改。
+- 包含 0.0.7/0.0.8 中 `ls` 与 `grep` 的 `--offset` 分页。
+
+## 0.0.8
+
+- `serve` 默认以脱离终端、无窗口方式启动，确认就绪，写文件日志并保留原有启动错误码。调试和服务管理器使用 `serve --foreground`；已有的计划任务/systemd 启动命令需加上它。`--background` 保留为默认行为的显式别名。
+
+## 0.0.7
+
+修复安全的文件恢复、进程托管和有界的 agent 输出。
+
+- 回滚前重新检查真实路径和 CRUD 权限，拒绝经父目录符号链接逃逸。
+- 按系统标识识别回收站条目，同一路径多次删除不会还原或清除另一个版本。
+- stdout 与 stderr 关闭后仍继续执行命令超时和后台任务终止。
+- 启动工作线程前先执行 64 连接上限，读取请求体前先认证；大文件上传期间保留认证错误。
+- 每次输出截断（包括单行截断）都保留完整日志；普通输出和 JSON 输出共用一套 stdout/stderr 预算。
+- 多对端输出超过 8MB 时保留真实的尾部，被拒绝的帧上传及时结束。
+- 超长行读取有上限且不阻塞后续行；显式范围过大时给出下载方法。
+- `ls` 和 `grep` 增加字节预算和稳定的 `--offset` 分页，JSON 带对应的续读字段，支持 `--full` 放开。
+- 最低 Rust 版本与锁定的依赖一致，CI 检查 Rust 1.88。
+
+兼容性说明：
+
+- 从源码构建现在需要 Rust 1.88 或更新版本。
+- 旧版或有歧义的回收站记录返回退出码 105，需要在系统回收站中手动处理；备份元数据仍可用。
+- 默认命令输出的预算由 stdout 和 stderr 共享。`ls`/`grep` 分页需要对端升级；旧对端仍支持基本命令。
+
+验证：Linux 上 64 个单元测试、12 个端到端测试和 6 个运行时回归全部通过，并通过格式检查、严格 Clippy、发布构建和全部目标的 Rust 1.88 检查。
+
+## 0.0.6
+
+- 面向用户的提示和错误信息改为英文。
+- `node_id` 改为 6 位短 ID，节省 token。
+
+## 0.0.5
+
+- 0.0.5 beta 的正式版。
+- Windows 包的 `.sha256` 文件改用 LF 行尾，Linux 上可直接 `sha256sum -c` 校验。
+
+## 0.0.5-beta.2
+
+- 监听器关闭不再依赖连回自身（定期检查停止标志），本机防火墙拦截回环连接时，`set-port` 后旧端口也能及时释放。
+- `set-port` 确认失败时只显示底层错误的第一句。
+- `KillMode` 提示按系统级 / 用户级 unit 给出对应的 `daemon-reload` 命令。
+
+## 0.0.5-beta.1
+
+- `restart`：不替换二进制重启对端 `serve`。`upgrade`/`restart` 先预检配置，有误则拒绝（退出码 109）。
+- `set-port`：先在新端口监听，经新端口确认后再切换；连不上自动撤销，无需重启。
+- 新增 `peer set --addr/--token` 与 `serve --check`。
+- `config.toml` 有误时 `serve` 回退到 `config.toml.last-good` 运行；`info`/`doctor` 提示配置异常。
+- 后台任务改由独立的 `job-run` 进程托管，`serve` 重启/升级时继续运行（systemd `KillMode=control-group` 时仍需 `--force`，`doctor` 给出修复方法）。
+- Windows 终止进程树时按父子关系逐个结束，修复 Store 版 pwsh 下孙进程残留。
+- `upgrade`/`restart` 等待对端重新上线（Windows 对端 150 秒并复查一次；未确认返回 104）。
+- 握手失败按原因给出提示；防火墙提示改为推荐按程序放行。
+- 输出上限：`exec`/`job logs` 头尾截断，`read`/`ls`/`grep` 默认上限。
+- 带 `-` 的标签发布为预发布版本。
+
+## 0.0.4
+
+- `cp` 在两个对端之间经本机流式转发，不落盘；目标端为旧版本时退回本机临时目录中转。
+- `purge` 彻底清除一次操作的回收站条目与备份；回收站按 `[since, until]` 时间窗取最早一条。
+- `exec --script` 执行本地脚本文件（或 stdin），去 BOM 并统一为 LF。
+- `info` 返回 exec 身份、是否提权、features 与调用方限制。
+- `token add/set --no-relay`：受限调用方不能在其 `exec` 中再用 agent-cli-x 访问其他节点或管理凭据（防 AI 误操作，不是安全边界）。
+- `peer list` 自动补全缺失的系统信息；连不上的对端 24 小时内不再重试。
+
+## 0.0.3
+
+- 多机运维：`serve` 日志、配对与按调用方 token、版本检查、远程 `upgrade`、多对端 `exec` 与 `doctor` 自检。
+- `peers.toml` 缓存对端系统、架构和 shell，`peer list` 直接给出，无需再调 `info`。
+- 预热 shell 数量按内存决定（每 4 GB 一个，1～4 个）；池子取空后并行补充。
+- 路径权限细分为 CRUD（`r/c/u/d`，最具体的规则优先）；`init` 按系统写入预设（系统目录只读、敏感文件禁止访问、危险命令黑名单）。
+- `rm` 默认移入回收站（可用 `rollback` 还原）；`--permanent` 彻底删除。
+- 修复 `put` 出错时偶发连接被重置。
+
+## 0.0.2
+
+- 默认端口改为 47821；README 建议并给出开机自启配置。
+- 预热 PowerShell 池降低 `exec` 延迟（pwsh 往返 520 ms → 170 ms；PowerShell 5.1 约 2.6 s → 0.2～0.9 s）。
+- 修复 Windows PowerShell 5.1 下 stderr 被序列化为 CLIXML、`put`/`write --mkdir` 回滚后残留空目录、`job kill` 未等任务结束就返回；新增 `init --json`；文档补全退出码 107/108/109。
+
+## 0.0.1
+
+agent-cli-x 首个公开版本：让多台机器上的 AI agent 互相执行命令、读写文件。
+
+- 单个二进制；TLS 证书指纹固定加 token 认证。
+- `exec` 流式输出、超时杀进程树；`ls`/`read`/`write`/`edit`/`rollback`；`put`/`get` 传输；`grep`；后台任务；机器 `node_name`/`node_id`。
+- 工作区边界、黑名单目录与命令、备份与审计日志；附带 Agent Skill。

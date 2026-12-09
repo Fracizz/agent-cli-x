@@ -48,3 +48,8 @@ agent-cli-x 的主要使用者是 AI agent，它的每一行输出都会进入�
 
 - 改动输出上限或截断逻辑时，同步更新 `src/client/output.rs` 的单测和 `tests/e2e.rs` 的 `output_limits_save_context`。
 - 提交前：`cargo fmt --check`、`cargo clippy --all-targets`、`cargo test`。
+
+## 发版
+
+- 每个版本必须同时在 `CHANGELOG.md`（英文）和 `CHANGELOG.zh-CN.md`（中文）写 `## <版本号>` 条目，内容对应。
+- 发布工作流用 `.github/scripts/release_notes.py` 合成中英文发布说明；缺任一语言时在构建前失败。本地可先运行 `python .github/scripts/release_notes.py v<版本号>` 预览。
