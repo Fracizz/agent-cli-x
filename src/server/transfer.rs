@@ -137,12 +137,20 @@ fn put_inner<R: BufRead>(
     let name = single_name(&meta["name"])?;
     // 目标本身只做路径解析，权限按下面每个条目实际是新建还是覆盖逐个检查
     let dest_r = ctx.st.ws.resolve_unchecked(&dest)?;
-    let base_rel = if dest_r.exists && dest_r.abs.is_dir() {
+    // into（sync）：目标就是源目录本身，在其中增量更新，不再放到同名子目录下
+    let into = meta["into"] == true;
+    if into && (kind != "d" || dest_r.abs.is_file()) {
+        return Err(AppError::conflict(format!(
+            "{} is a file; sync needs a directory target",
+            dest_r.display()
+        )));
+    }
+    let base_rel = if !into && dest_r.exists && dest_r.abs.is_dir() {
         join_rel(&dest_r.rel, &name)
     } else {
         dest_r.rel.clone()
     };
-    if base_rel.is_empty() {
+    if base_rel.is_empty() && !into {
         return Err(AppError::bad_request(
             "cannot overwrite the workspace root itself",
         ));
@@ -152,7 +160,7 @@ fn put_inner<R: BufRead>(
     }
     let ws = dest_r.ws.clone();
     *op = Some(Op::new(&ctx.st.home)?);
-    let (mut files, mut dirs, mut bytes) = (0u64, 0u64, 0u64);
+    let (mut files, mut dirs, mut bytes, mut deleted) = (0u64, 0u64, 0u64, 0u64);
     loop {
         let h = frame::read_header(&mut body)?;
         if h["end"] == true {
@@ -237,10 +245,169 @@ fn put_inner<R: BufRead>(
                 }
                 files += 1;
             }
+            // 删除帧（仅 sync）：只删文件，先备份，可 rollback；已不存在的跳过
+            Some("rm") if into => {
+                if !r.exists || !r.abs.is_file() {
+                    continue;
+                }
+                ctx.st.ws.check(&r, Access::Delete)?;
+                if let Some(o) = op.as_mut() {
+                    o.add(&r.abs, &r.display())?;
+                }
+                fs::remove_file(&r.abs)?;
+                deleted += 1;
+            }
             _ => return Err(AppError::bad_request("unknown entry type")),
         }
     }
-    Ok(json!({"dest": format!("{ws}:{base_rel}"), "files": files, "dirs": dirs, "bytes": bytes}))
+    let mut v =
+        json!({"dest": format!("{ws}:{base_rel}"), "files": files, "dirs": dirs, "bytes": bytes});
+    if into {
+        v["deleted"] = json!(deleted);
+    }
+    Ok(v)
+}
+
+// ---------------- sync ----------------
+
+/// 单次 sync 清单的文件数上限（请求体也受 max_write_kb 限制）。
+const SYNC_MAX_FILES: usize = 200_000;
+/// 响应里列出的无权限路径数上限（总数另给）。
+const SYNC_DENIED_LIST: usize = 20;
+
+#[derive(Deserialize)]
+struct SyncReq {
+    dest: String,
+    /// [相对路径, 大小, sha256]
+    files: Vec<(String, u64, String)>,
+    #[serde(default)]
+    delete: bool,
+    #[serde(default)]
+    exclude: Vec<String>,
+}
+
+/// Windows 文件名不区分大小写：比较清单与远端文件时统一键。
+fn sync_key(rel: &str) -> String {
+    if cfg!(windows) {
+        rel.to_lowercase()
+    } else {
+        rel.to_string()
+    }
+}
+
+/// sync 第一步：对比调用方的文件清单与目标目录，返回需要上传的条目（清单下标）与需要删除的文件。
+/// 大小相同的文件才计算 sha256；无权限的路径跳过并报告。远端遍历遵守其 .gitignore、跳过 .git
+/// 与黑名单路径，所以远端的构建产物、依赖目录等被忽略的文件不会被 `--delete` 删掉。
+pub fn sync_plan(ctx: &Ctx, body: Value) -> Result<Value> {
+    let req: SyncReq = serde_json::from_value(body)
+        .map_err(|e| AppError::bad_request(format!("bad params: {e}")))?;
+    if req.files.len() > SYNC_MAX_FILES {
+        return Err(AppError::bad_request(format!(
+            "{} files exceed the sync limit of {SYNC_MAX_FILES}; narrow with --exclude or sync subdirectories",
+            req.files.len()
+        )));
+    }
+    let dest = ctx.st.ws.resolve_unchecked(&req.dest)?;
+    if dest.abs.is_file() {
+        return Err(AppError::conflict(format!(
+            "{} is a file; sync needs a directory target",
+            dest.display()
+        )));
+    }
+    if dest.exists {
+        ctx.st.ws.check(&dest, Access::Read)?;
+    } else {
+        ctx.st.ws.check(&dest, Access::Create)?;
+    }
+    let mut upload = Vec::new();
+    let mut denied = Vec::new();
+    let mut unchanged = 0u64;
+    let mut wanted = std::collections::HashSet::new();
+    for (i, (p, n, sha)) in req.files.iter().enumerate() {
+        let parts = frame::safe_rel(p)?;
+        if parts.is_empty() {
+            return Err(AppError::bad_request("empty path in sync manifest"));
+        }
+        let rel = parts.join("/");
+        wanted.insert(sync_key(&rel));
+        let spec = format!("{}:{}", dest.ws, join_rel(&dest.rel, &rel));
+        let Ok(r) = ctx.st.ws.resolve_unchecked(&spec) else {
+            denied.push(rel);
+            continue;
+        };
+        if r.exists && r.abs.is_file() && ctx.st.ws.check(&r, Access::Read).is_ok() {
+            let same = fs::metadata(&r.abs).is_ok_and(|m| m.len() == *n)
+                && util::sha256_file(&r.abs).is_ok_and(|h| h.eq_ignore_ascii_case(sha));
+            if same {
+                unchanged += 1;
+                continue;
+            }
+        }
+        let access = if r.exists {
+            Access::Update
+        } else {
+            Access::Create
+        };
+        if ctx.st.ws.check(&r, access).is_err() {
+            denied.push(rel);
+            continue;
+        }
+        upload.push(i);
+    }
+    let mut delete = Vec::new();
+    let mut delete_denied = 0u64;
+    if req.delete && dest.exists {
+        let ex = exclude_set(&req.exclude)?;
+        let st = std::sync::Arc::clone(&ctx.st);
+        let (ws, root) = (dest.ws.clone(), dest.root.clone());
+        let walker = ignore::WalkBuilder::new(&dest.abs)
+            .hidden(false)
+            .git_ignore(true)
+            .git_exclude(true)
+            .git_global(false)
+            .require_git(false)
+            .parents(true)
+            .sort_by_file_name(|a, b| a.cmp(b))
+            .filter_entry(move |e| {
+                e.file_name() != ".git" && st.ws.denied_by(&ws, &root, e.path()).is_none()
+            })
+            .build();
+        for item in walker.flatten() {
+            if !item.file_type().is_some_and(|t| t.is_file()) {
+                continue;
+            }
+            let rel = item
+                .path()
+                .strip_prefix(&dest.abs)
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_default();
+            if rel.is_empty() || wanted.contains(&sync_key(&rel)) || excluded(&ex, &rel) {
+                continue;
+            }
+            let display = format!("{}:{}", dest.ws, join_rel(&dest.rel, &rel));
+            if ctx
+                .st
+                .ws
+                .check_abs(&dest.ws, &dest.root, item.path(), &display, Access::Delete)
+                .is_ok()
+            {
+                delete.push(rel);
+            } else {
+                delete_denied += 1;
+            }
+        }
+    }
+    let denied_count = denied.len();
+    denied.truncate(SYNC_DENIED_LIST);
+    Ok(json!({
+        "dest": dest.display(),
+        "upload": upload,
+        "delete": delete,
+        "unchanged": unchanged,
+        "denied": denied,
+        "denied_count": denied_count,
+        "delete_denied": delete_denied,
+    }))
 }
 
 // ---------------- get ----------------

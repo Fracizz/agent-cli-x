@@ -2,6 +2,20 @@
 
 英文版见 [CHANGELOG.md](CHANGELOG.md)。每个版本两份都要写，发布工作流会合成中英文发布说明。
 
+## Unreleased
+
+- `sync <peer> <本地目录> <目标> [--delete] [--dry-run]`：本地目录增量同步到对端。对端比对清单（路径、大小、sha256），只上传新增或变化的文件；遵守 `.gitignore`，跳过 `.git`。`--delete` 删除对端多出的文件，但任一端 `.gitignore` 忽略的不删；上传与删除是同一次操作，可一次 `rollback`。总数之后最多列出 30 条变更路径。
+- `forward <peer> <端口|本机:对端>... [-- <命令>]`：在本机 `127.0.0.1` 访问对端回环地址上的端口（开发服务、调试器、数据库），命令运行期间或直到停止。默认允许，对端可用 `[policy] port_forward = false` 关闭。
+- `exec --stdin <文件|->`：把本地数据（最多 8MB）作为远端命令的标准输入。走新接口，旧版本对端返回 113，不会悄悄忽略输入。
+- Windows 对端：探测 POSIX 工具（WinuxCmd、uutils coreutils、busybox、Git for Windows、MSYS2）并追加到 `exec` 的 PATH（`posix_tools = "path"`）；`"full"` 让 PowerShell 里的 `ls`、`cat`、`rm`、`cp`、`mv`、`sort`、`find` 等也指向它们。多调用程序会为每个子命令建硬链接。`peer list` / `info` 显示 `pwsh+tools` / `pwsh+posix`。
+- Windows：`--shell bash` / `sh` 使用 Git Bash 或 MSYS2，不再误用 WSL 的 `System32\bash.exe`；每次 `exec` 都能看到 `serve` 启动后才写进注册表的 PATH。
+- Linux：`exec` 使用登录 shell 的环境（`~/.profile` / `~/.bashrc` 里的 PATH：nvm、rustup、Go 等），启动时采集一次（`login_env = true`）。
+- `info` 列出已安装的常用开发工具（git、rg、python、node、cargo、go、docker 等）。
+- 对端版本过旧、不支持的命令改为退出码 113（unsupported）并给出 `upgrade` 命令，原为 103。
+- Windows PowerShell 5.1 中经管道传给原生程序的输出不再带 BOM。
+- 新增 Linux aarch64（musl）预编译版本，`upgrade --latest` / `self-update` 会自动选用。
+- `init` 生成的配置包含 `login_env`、`posix_tools`、`port_forward`，旧版本读不了这样的 `config.toml`，重新初始化后不要再降级。
+
 ## 0.0.22
 
 - 从 GitHub Releases 在线升级：`upgrade <peer> --latest` 按对端系统/架构下载最新版本，校验 sha256 后部署（已是该版本的对端跳过）；`self-update [--check]` 对本机做同样的事。

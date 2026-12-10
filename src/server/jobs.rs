@@ -127,6 +127,11 @@ pub fn start(ctx: &Ctx, body: Value) -> Result<Value> {
         ));
     }
     let p = exec::prepare(ctx, body, policy.job_timeout_secs, policy.job_timeout_secs)?;
+    if p.stdin.is_some() {
+        return Err(AppError::bad_request(
+            "--stdin can't be combined with --detach; write the data to a file first (agent-cli-x write/put) and redirect it in the command",
+        ));
+    }
     let id = format!("{}-{}", util::compact_ts(), util::random_hex(3));
     let dir = jobs.dir.join(&id);
     let res = (|| {
@@ -139,6 +144,7 @@ pub fn start(ctx: &Ctx, body: Value) -> Result<Value> {
             "shell": p.shell.name(),
             "cwd": p.cwd.to_string_lossy(),
             "env": p.env,
+            "prelude": p.prelude,
             "timeout_secs": p.timeout.as_secs(),
             "home": ctx.st.home.to_string_lossy(),
             "ip": ctx.ip,
@@ -239,6 +245,8 @@ struct Spec {
     cwd: PathBuf,
     #[serde(default)]
     env: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    prelude: String,
     timeout_secs: u64,
     home: PathBuf,
     #[serde(default)]
@@ -273,7 +281,8 @@ pub fn run(dir: &Path) -> Result<i32> {
         .and_then(|b| serde_json::from_slice(&b).ok())
         .ok_or_else(|| fail("invalid spec.json".into()))?;
     let shell = Shell::parse(Some(&spec.shell)).map_err(|e| fail(e.message))?;
-    let mut command = platform::build_command(shell, &spec.cmd).map_err(|e| fail(e.message))?;
+    let mut command =
+        platform::build_command(shell, &spec.cmd, &spec.prelude).map_err(|e| fail(e.message))?;
     command
         .current_dir(&spec.cwd)
         .stdin(Stdio::null())

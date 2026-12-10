@@ -45,8 +45,27 @@ struct Target {
 }
 
 /// 接管整条连接：成功时回 200，之后连接里就是目标地址的原始字节流。
-pub fn serve(ctx: Ctx, body: &[u8], mut conn: Conn) {
-    match open(&ctx, body) {
+pub fn serve(ctx: Ctx, body: &[u8], conn: Conn) {
+    let opened = open(&ctx, body);
+    relay(opened, conn, tunnel::LIMITS);
+}
+
+/// `/v1/forward`：连到本机回环地址上的端口（`forward` 命令），之后同 `/v1/connect`。
+/// 开发服务器的 WebSocket、数据库连接可能长时间无数据，空闲上限放宽到 1 小时。
+pub fn forward(ctx: Ctx, body: &[u8], conn: Conn) {
+    let opened = open_forward(&ctx, body);
+    relay(
+        opened,
+        conn,
+        tunnel::Limits {
+            idle: Duration::from_secs(3600),
+            linger: Duration::from_secs(60),
+        },
+    );
+}
+
+fn relay(opened: Result<(TcpStream, Permit)>, mut conn: Conn, limits: tunnel::Limits) {
+    match opened {
         Err(e) => {
             let _ = http::write_error(conn.get_mut(), &e);
             let s = conn.get_mut();
@@ -70,7 +89,7 @@ pub fn serve(ctx: Ctx, body: &[u8], mut conn: Conn) {
                 &target,
                 &[],
                 &early,
-                tunnel::LIMITS,
+                limits,
                 &tunnel::Counters::default(),
             );
         }
@@ -124,6 +143,64 @@ fn open(ctx: &Ctx, body: &[u8]) -> Result<(TcpStream, Permit)> {
             Err(e)
         }
     }
+}
+
+#[derive(Deserialize)]
+struct ForwardTarget {
+    port: u16,
+    #[serde(default)]
+    host: Option<String>,
+}
+
+/// 只连本机回环地址：其他地址属于网络代理（`proxy`，默认关闭）的范围。
+fn open_forward(ctx: &Ctx, body: &[u8]) -> Result<(TcpStream, Permit)> {
+    let audit = |ok: bool, detail| {
+        ctx.st
+            .audit
+            .log(&ctx.ip, &ctx.caller, "forward", ok, detail)
+    };
+    if !ctx.st.cfg.policy.port_forward {
+        let reason = "port forwarding is disabled on this peer; its owner must set [policy] port_forward = true in config.toml, then restart serve";
+        audit(false, json!({"error": reason}));
+        return Err(AppError::denied(reason));
+    }
+    let t: ForwardTarget = serde_json::from_slice(body)
+        .map_err(|e| AppError::bad_request(format!("bad forward target: {e}")))?;
+    let host = t.host.as_deref().unwrap_or("127.0.0.1");
+    let addrs: Vec<SocketAddr> = match host {
+        "127.0.0.1" => vec![SocketAddr::from(([127, 0, 0, 1], t.port))],
+        "::1" => vec![SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, t.port))],
+        "localhost" => vec![
+            SocketAddr::from(([127, 0, 0, 1], t.port)),
+            SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, t.port)),
+        ],
+        other => {
+            return Err(AppError::bad_request(format!(
+                "forward only reaches this peer's loopback (127.0.0.1 / ::1 / localhost), not `{other}`; use `agent-cli-x proxy` for other hosts"
+            )))
+        }
+    };
+    if t.port == 0 {
+        return Err(AppError::bad_request("forward port must be 1-65535"));
+    }
+    let permit = Permit::acquire()?;
+    let mut last = None;
+    for addr in &addrs {
+        match TcpStream::connect_timeout(addr, ATTEMPT_TIMEOUT) {
+            Ok(s) => {
+                let _ = s.set_nodelay(true);
+                audit(true, json!({"port": t.port, "addr": addr.to_string()}));
+                return Ok((s, permit));
+            }
+            Err(e) => last = Some(e),
+        }
+    }
+    let e = last.map(|e| e.to_string()).unwrap_or_default();
+    audit(false, json!({"port": t.port, "error": e}));
+    Err(AppError::not_found(format!(
+        "nothing is listening on {host}:{} on this peer ({e}); start the service first (e.g. exec --detach)",
+        t.port
+    )))
 }
 
 /// 回环、链路本地（含云主机元数据地址）、未指定、组播与广播地址。

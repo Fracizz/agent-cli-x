@@ -106,6 +106,18 @@ pub struct Policy {
     /// 预热池连续多少秒无人取用就释放全部空闲进程（下一次 exec 冷启动并重新补满），0 表示常驻不释放。
     #[serde(default = "d_prewarm_idle")]
     pub prewarm_idle_secs: u64,
+    /// exec 使用登录后的环境：Linux 启动时读一次登录 shell 的环境变量，Windows 每次从注册表补全 PATH。
+    #[serde(default = "d_true")]
+    pub login_env: bool,
+    /// Windows exec 如何使用探测到的 POSIX 工具（WinuxCmd / uutils / busybox / Git）。
+    #[serde(default)]
+    pub posix_tools: crate::toolchain::PosixMode,
+    /// 指定 POSIX 工具目录或多调用程序，代替自动探测。
+    #[serde(default)]
+    pub posix_dir: Option<String>,
+    /// 允许调用方把本机回环地址上的端口转发到自己那边（`forward` 命令）。
+    #[serde(default = "d_true")]
+    pub port_forward: bool,
 }
 
 impl Default for Policy {
@@ -128,6 +140,10 @@ impl Default for Policy {
             rm_use_trash: true,
             prewarm_shells: None,
             prewarm_idle_secs: d_prewarm_idle(),
+            login_env: true,
+            posix_tools: Default::default(),
+            posix_dir: None,
+            port_forward: true,
         }
     }
 }
@@ -417,6 +433,24 @@ net_proxy = false
 # Release all idle warm shells after this many seconds without exec; the next exec cold-starts and refills. 0 = keep forever.
 prewarm_idle_secs = 600
 
+# Give exec the environment of a fresh login. Linux: the login shell's variables are read once at startup
+# (PATH from ~/.profile / ~/.bashrc: nvm, cargo, go ...). Windows: PATH entries added to the registry after
+# serve started (newly installed tools) are appended on every exec.
+login_env = true
+
+# Windows: POSIX tools for exec, auto-detected (WinuxCmd, uutils coreutils, busybox, Git for Windows, MSYS2).
+#   "path": append their directory to the end of exec PATH: grep, sed, head, tail, wc, xargs ... work;
+#           Windows programs and PowerShell aliases (ls, cat, rm, cp, mv, sort) keep priority
+#   "full": also make ls, cat, cp, mv, rm, sort, tee, diff, find, timeout run the POSIX programs in pwsh
+#   "off":  leave exec PATH unchanged
+posix_tools = "path"
+# Use this directory of POSIX programs (or a coreutils.exe / busybox.exe multi-call program) instead of detection.
+# posix_dir = "D:/tools/winuxcmd/usr/bin"
+
+# Let callers reach TCP ports on this machine's loopback address: `agent-cli-x forward <this-peer> <port>`.
+# Only loopback targets; exec can reach them anyway. Set false to refuse.
+port_forward = true
+
 # Path permissions (CRUD): allow is made of r c u d, e.g. "r" read-only, "rc" read+create, "rcu" no delete, "" none.
 # Paths matched by no rule have all permissions (rcud).
 # When several rules match, the closest (most specific) level wins, e.g. "C:/" = r and "C:/Users/me/code" = rcud:
@@ -615,10 +649,23 @@ pub struct Peer {
     pub arch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shell: Option<String>,
+    /// Windows 对端 POSIX 工具的用法（path / full），没有时为空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub posix: Option<String>,
     /// `peer list` 上次尝试补全上面缓存的时间（Unix 秒）。补不全（离线或对端太旧）时
     /// 一段时间内不再重试，避免每次 `peer list` 都卡在连接超时上。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub info_tried: Option<i64>,
+}
+
+/// 展示用的 shell：Windows 上带 POSIX 工具时为 `pwsh+tools`（grep、sed 等可用）
+/// 或 `pwsh+posix`（ls、cat、rm 等也是 POSIX 程序）。
+pub fn shell_label(shell: &str, posix: Option<&str>) -> String {
+    match posix {
+        Some("path") => format!("{shell}+tools"),
+        Some("full") => format!("{shell}+posix"),
+        _ => shell.to_string(),
+    }
 }
 
 impl Peer {
@@ -638,6 +685,14 @@ impl Peer {
                     *slot = Some(v.to_string());
                     changed = true;
                 }
+            }
+        }
+        // 新版本总会带 posix 字段（不适用时为 null），据此也能清除旧值
+        if let Some(p) = info.get("posix") {
+            let mode = p["mode"].as_str().map(str::to_string);
+            if self.posix != mode {
+                self.posix = mode;
+                changed = true;
             }
         }
         changed

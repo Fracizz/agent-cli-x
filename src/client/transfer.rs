@@ -323,3 +323,267 @@ pub fn relay(
         (Err(e), None) => Err(e),
     }
 }
+
+/// sync 列出的变更路径数上限（普通输出与 JSON 相同；总数另给）。
+pub const SYNC_LIST: usize = 30;
+
+struct LocalFile {
+    rel: String,
+    abs: PathBuf,
+    size: u64,
+}
+
+/// 本地目录增量同步到对端：先发清单（路径、大小、sha256）让对端比对，再只上传变化的文件；
+/// `delete` 时删除对端多出的文件（遵守对端 .gitignore，删除前备份，可 rollback）。
+/// 本地遍历遵守 .gitignore（`no_ignore` 关闭），总是跳过 .git 与符号链接。
+pub fn sync(
+    client: &Client,
+    local: &Path,
+    dest: &str,
+    exclude: &[String],
+    delete: bool,
+    dry_run: bool,
+    no_ignore: bool,
+) -> Result<Value> {
+    let root = dunce::canonicalize(local)
+        .map_err(|e| AppError::not_found(format!("invalid local path {}: {e}", local.display())))?;
+    if !root.is_dir() {
+        return Err(AppError::bad_request(format!(
+            "{} is not a directory; use put for a single file",
+            local.display()
+        )));
+    }
+    let name = root
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "root".into());
+    let ex = exclude_set(exclude)?;
+    let mut skipped_links = 0usize;
+    let mut files = Vec::new();
+    let mut ignores = LocalIgnores::default();
+    if !no_ignore {
+        ignores.add_parents(&root);
+    }
+    let walker = ignore::WalkBuilder::new(&root)
+        .hidden(false)
+        .git_ignore(!no_ignore)
+        .git_exclude(!no_ignore)
+        .git_global(false)
+        .ignore(!no_ignore)
+        .require_git(false)
+        .parents(!no_ignore)
+        .sort_by_file_name(|a, b| a.cmp(b))
+        .filter_entry(|e| e.file_name() != ".git")
+        .build();
+    for item in walker {
+        let item = item.map_err(|e| AppError::io(e.to_string()))?;
+        let Some(ft) = item.file_type() else { continue };
+        let rel = item
+            .path()
+            .strip_prefix(&root)
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default();
+        if rel.is_empty() || excluded(&ex, &rel) {
+            continue;
+        }
+        if ft.is_symlink() {
+            skipped_links += 1;
+        } else if ft.is_file() {
+            if !no_ignore && matches!(item.file_name().to_str(), Some(".gitignore" | ".ignore")) {
+                ignores.add(item.path());
+            }
+            let size = item.metadata().map(|m| m.len()).unwrap_or(0);
+            files.push(LocalFile {
+                rel,
+                abs: item.path().to_path_buf(),
+                size,
+            });
+        }
+    }
+    let hashes = hash_all(&files)?;
+    let manifest: Vec<Value> = files
+        .iter()
+        .zip(&hashes)
+        .map(|(f, h)| json!([f.rel, f.size, h]))
+        .collect();
+    let plan = client.call(
+        "/v1/fs/sync",
+        &json!({"dest": dest, "files": manifest, "delete": delete, "exclude": exclude}),
+        TIMEOUT,
+    )?;
+    let upload: Vec<&LocalFile> = plan["upload"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|i| files.get(i.as_u64()? as usize))
+        .collect();
+    // 对端按它自己的 .gitignore 挑出多余文件；本地规则忽略的（例如这次才加进 .gitignore 的构建目录）也保留
+    let deletes: Vec<String> = plan["delete"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p.as_str().map(str::to_string))
+        .filter(|p| !ignores.ignored(&root, p))
+        .collect();
+    let bytes: u64 = upload.iter().map(|f| f.size).sum();
+    let mut changed: Vec<String> = upload.iter().map(|f| format!("+ {}", f.rel)).collect();
+    changed.extend(deletes.iter().map(|p| format!("- {p}")));
+    let omitted = changed.len().saturating_sub(SYNC_LIST);
+    changed.truncate(SYNC_LIST);
+    let mut v = json!({
+        "dest": plan["dest"],
+        "uploaded": upload.len(),
+        "bytes": bytes,
+        "deleted": deletes.len(),
+        "unchanged": plan["unchanged"],
+        "changed": changed,
+        "changed_omitted": omitted,
+        "dry_run": dry_run,
+    });
+    for k in ["denied", "denied_count", "delete_denied"] {
+        if plan[k].as_u64().is_some_and(|n| n > 0)
+            || plan[k].as_array().is_some_and(|a| !a.is_empty())
+        {
+            v[k] = plan[k].clone();
+        }
+    }
+    if skipped_links > 0 {
+        v["skipped_symlinks"] = json!(skipped_links);
+    }
+    if dry_run || (upload.is_empty() && deletes.is_empty()) {
+        return Ok(v);
+    }
+    let meta = frame::header_bytes(&json!({"dest": dest, "kind": "d", "name": name, "into": true}));
+    let root_dir = frame::header_bytes(&json!({"p": "", "k": "d"}));
+    let end = frame::header_bytes(&json!({"end": true}));
+    let mut items = Vec::new();
+    for f in &upload {
+        let m = fs::metadata(&f.abs)?;
+        items.push(Item {
+            header: frame::header_bytes(
+                &json!({"p": f.rel, "k": "f", "n": m.len(), "x": is_exec(&m)}),
+            ),
+            file: Some((f.abs.clone(), m.len())),
+        });
+    }
+    for p in &deletes {
+        items.push(Item {
+            header: frame::header_bytes(&json!({"p": p, "k": "rm"})),
+            file: None,
+        });
+    }
+    let len = (meta.len() + root_dir.len() + end.len()) as u64
+        + items
+            .iter()
+            .map(|i| i.header.len() as u64 + i.file.as_ref().map(|f| f.1).unwrap_or(0))
+            .sum::<u64>();
+    let r = client.upload("/v1/fs/put", len, TIMEOUT, |s| {
+        s.write_all(&meta)?;
+        s.write_all(&root_dir)?;
+        for it in &items {
+            s.write_all(&it.header)?;
+            if let Some((p, n)) = &it.file {
+                let mut f = File::open(p)?;
+                frame::copy_exact(&mut f, s, *n).map_err(|e| {
+                    AppError::io(format!(
+                        "{} was modified during upload: {}",
+                        p.display(),
+                        e.message
+                    ))
+                })?;
+            }
+        }
+        s.write_all(&end)?;
+        Ok(())
+    })?;
+    v["bytes"] = r["bytes"].clone();
+    if r.get("deleted").is_some() {
+        v["deleted"] = r["deleted"].clone();
+    }
+    v["op_id"] = r["op_id"].clone();
+    Ok(v)
+}
+
+/// 本地 .gitignore / .ignore 规则：判断对端多出的文件按本地规则是否本就不该同步。
+#[derive(Default)]
+struct LocalIgnores {
+    /// (规则文件所在目录, 规则)，按目录深度从深到浅排列（深层规则优先）
+    rules: Vec<(PathBuf, ignore::gitignore::Gitignore)>,
+}
+
+impl LocalIgnores {
+    fn add(&mut self, file: &Path) {
+        let Some(dir) = file.parent() else { return };
+        let mut b = ignore::gitignore::GitignoreBuilder::new(dir);
+        if b.add(file).is_none() {
+            if let Ok(g) = b.build() {
+                self.rules.push((dir.to_path_buf(), g));
+                self.rules
+                    .sort_by_key(|(d, _)| std::cmp::Reverse(d.components().count()));
+            }
+        }
+    }
+
+    /// 同步根目录上层的 .gitignore（到仓库根为止），与遍历时的 `parents(true)` 一致。
+    fn add_parents(&mut self, root: &Path) {
+        let mut dir = root.parent();
+        while let Some(d) = dir {
+            let f = d.join(".gitignore");
+            if f.is_file() {
+                self.add(&f);
+            }
+            if d.join(".git").exists() {
+                break;
+            }
+            dir = d.parent();
+        }
+    }
+
+    fn ignored(&self, root: &Path, rel: &str) -> bool {
+        let abs = rel.split('/').fold(root.to_path_buf(), |p, c| p.join(c));
+        for (dir, g) in &self.rules {
+            if !abs.starts_with(dir) {
+                continue;
+            }
+            match g.matched_path_or_any_parents(&abs, false) {
+                ignore::Match::Ignore(_) => return true,
+                ignore::Match::Whitelist(_) => return false,
+                ignore::Match::None => {}
+            }
+        }
+        false
+    }
+}
+
+/// 并行计算本地文件的 sha256（按 CPU 数分块）。
+fn hash_all(files: &[LocalFile]) -> Result<Vec<String>> {
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 8);
+    let chunk = files.len().div_ceil(threads).max(1);
+    std::thread::scope(|s| {
+        let handles: Vec<_> = files
+            .chunks(chunk)
+            .map(|part| {
+                s.spawn(move || {
+                    part.iter()
+                        .map(|f| {
+                            crate::util::sha256_file(&f.abs).map_err(|e| {
+                                AppError::io(format!("cannot read {}: {e}", f.abs.display()))
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()
+                })
+            })
+            .collect();
+        let mut out = Vec::with_capacity(files.len());
+        for h in handles {
+            out.extend(
+                h.join()
+                    .map_err(|_| AppError::internal("hash thread panicked"))??,
+            );
+        }
+        Ok(out)
+    })
+}

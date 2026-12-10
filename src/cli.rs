@@ -164,6 +164,9 @@ enum Cmd {
         /// Run contents of a local script file (`-` = stdin), avoids quote escaping; not allowed with a command
         #[arg(long, value_name = "FILE", conflicts_with = "command")]
         script: Option<PathBuf>,
+        /// Feed a local file (`-` = this stdin) to the remote command's stdin (max 8MB; not with --detach)
+        #[arg(long, value_name = "FILE", conflicts_with = "detach")]
+        stdin: Option<PathBuf>,
         /// Command to run (multiple args are joined by spaces)
         #[arg(
             required_unless_present = "script",
@@ -185,6 +188,42 @@ Only programs honoring HTTP_PROXY/HTTPS_PROXY use it (npm, pnpm, pip, uv, cargo,
         /// Command to run here (after `--`)
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
+    },
+    /// Map TCP ports on a peer's loopback to 127.0.0.1 here (dev servers, debuggers, databases)
+    #[command(
+        after_help = "Examples: agent-cli-x forward B 5173 -- curl -s http://127.0.0.1:5173/   (forwarding lasts while the command runs)\n          agent-cli-x forward B 15432:5432 9229              (until stopped)\nPORT maps the same port; LOCAL:REMOTE picks another local port. Peer needs policy.port_forward (default on)."
+    )]
+    Forward {
+        peer: String,
+        /// PORT or LOCAL:REMOTE, one or more
+        #[arg(required = true, value_name = "PORT")]
+        ports: Vec<String>,
+        /// Command to run here while forwarding (after `--`); without it, forward until stopped
+        #[arg(last = true)]
+        command: Vec<String>,
+    },
+    /// Mirror a local dir into a peer dir: uploads only new/changed files (sha256), --delete removes extras
+    #[command(
+        after_help = "Example: agent-cli-x sync B ./web proj:web --delete\nHonors local .gitignore (--no-ignore to include ignored files), skips .git and symlinks. --delete only touches files the peer's .gitignore doesn't ignore; deletions are backed up (rollback <op_id>)."
+    )]
+    Sync {
+        peer: String,
+        /// Local directory
+        local: PathBuf,
+        /// Remote directory (workspace:relative/path); its contents mirror `local`
+        dest: String,
+        /// Files/dirs to exclude, repeatable
+        #[arg(long)]
+        exclude: Vec<String>,
+        /// Delete remote files that don't exist locally
+        #[arg(long)]
+        delete: bool,
+        /// Only show what would change
+        #[arg(long)]
+        dry_run: bool,
+        /// Include files ignored by .gitignore
+        #[arg(long)]
+        no_ignore: bool,
     },
     /// List a directory (honors .gitignore, hides denied paths)
     Ls {
@@ -836,6 +875,32 @@ pub fn run() -> Result<i32> {
         }
         Cmd::Desktop(cmd) => desktop_command(cmd, json),
         Cmd::Proxy { peer, command } => client::proxy::run(Client::load(&peer)?, &command, json),
+        Cmd::Forward {
+            peer,
+            ports,
+            command,
+        } => client::forward::run(Client::load(&peer)?, &ports, &command, json),
+        Cmd::Sync {
+            peer,
+            local,
+            dest,
+            exclude,
+            delete,
+            dry_run,
+            no_ignore,
+        } => {
+            let v = client::transfer::sync(
+                &Client::load(&peer)?,
+                &local,
+                &dest,
+                &exclude,
+                delete,
+                dry_run,
+                no_ignore,
+            )?;
+            print_sync(&peer, &v, json);
+            Ok(0)
+        }
         Cmd::Exec {
             peer,
             cwd,
@@ -845,13 +910,23 @@ pub fn run() -> Result<i32> {
             detach,
             full,
             script,
+            stdin,
             command,
         } => {
+            let dash = |p: &Option<PathBuf>| p.as_ref().is_some_and(|f| f.as_os_str() == "-");
+            if dash(&script) && dash(&stdin) {
+                return Err(AppError::bad_request(
+                    "--script - and --stdin - both read this stdin; pass one of them as a file",
+                ));
+            }
             let cmd = match &script {
                 Some(f) => script_text(f, shell.as_deref())?,
                 None => command.join(" "),
             };
-            let body = exec_body(cwd, shell, timeout, envs, cmd)?;
+            let mut body = exec_body(cwd, shell, timeout, envs, cmd)?;
+            if let Some(f) = &stdin {
+                body["stdin_b64"] = json!(util::base64(&stdin_bytes(f)?));
+            }
             if multi::is_multi(&peer) {
                 if detach {
                     return Err(AppError::bad_request("--detach works with one peer only"));
@@ -2127,6 +2202,7 @@ fn peer(cmd: PeerCmd, json: bool) -> Result<i32> {
                             "os": p.os,
                             "arch": p.arch,
                             "shell": p.shell,
+                            "posix": p.posix,
                             "fingerprint": p.fingerprint,
                         });
                         if let Some(remark) = &p.remark {
@@ -2153,7 +2229,9 @@ fn peer(cmd: PeerCmd, json: bool) -> Result<i32> {
                         p.addr,
                         p.node_name.as_deref().unwrap_or("-"),
                         p.node_id.as_deref().unwrap_or("-"),
-                        p.shell.as_deref().unwrap_or("-"),
+                        p.shell
+                            .as_deref()
+                            .map_or("-".into(), |sh| config::shell_label(sh, p.posix.as_deref())),
                         p.remark
                             .as_ref()
                             .map_or(String::new(), |r| format!("\t{r}"))
@@ -2210,13 +2288,42 @@ fn script_text(f: &std::path::Path, shell: Option<&str>) -> Result<String> {
     Ok(text)
 }
 
+/// `exec --stdin` 的数据上限（Base64 后仍在对端默认请求体上限之内）。
+const STDIN_MAX: u64 = 8 * 1024 * 1024;
+
+fn stdin_bytes(f: &std::path::Path) -> Result<Vec<u8>> {
+    let mut data = Vec::new();
+    if f.as_os_str() == "-" {
+        if std::io::stdin().is_terminal() {
+            return Err(AppError::bad_request(
+                "--stdin - needs piped input (e.g. `cat f | agent-cli-x exec ...`) or a file path",
+            ));
+        }
+        std::io::stdin()
+            .take(STDIN_MAX + 1)
+            .read_to_end(&mut data)?;
+    } else {
+        std::fs::File::open(f)
+            .map_err(|e| AppError::not_found(format!("cannot open {}: {e}", f.display())))?
+            .take(STDIN_MAX + 1)
+            .read_to_end(&mut data)?;
+    }
+    if data.len() as u64 > STDIN_MAX {
+        return Err(AppError::bad_request(format!(
+            "--stdin data exceeds {} MB; upload it with put and redirect the file in the command",
+            STDIN_MAX >> 20
+        )));
+    }
+    Ok(data)
+}
+
 fn exec(peer: &str, body: &Value, timeout: Option<u64>, full: bool, json: bool) -> Result<i32> {
     let client = Client::load(peer)?;
     // 读超时要覆盖远端命令的最长运行时间
     let read_timeout = Duration::from_secs(timeout.unwrap_or(3600) + 60);
     let mut out = ExecOutput::new(json, full, peer);
     let mut exit: Option<Value> = None;
-    client.stream("/v1/exec", body, read_timeout, |v| {
+    client.stream(multi::exec_path(body), body, read_timeout, |v| {
         match v["t"].as_str() {
             Some("out") => out.feed(false, v["d"].as_str().unwrap_or_default()),
             Some("err") => out.feed(true, v["d"].as_str().unwrap_or_default()),
@@ -2699,8 +2806,12 @@ fn print_info(name: &str, v: &Value) {
         } else {
             String::new()
         },
-        v["shell"].as_str().unwrap_or("?")
+        config::shell_label(
+            v["shell"].as_str().unwrap_or("?"),
+            v["posix"]["mode"].as_str()
+        )
     );
+    print_toolchain(name, v);
     if let Some(user) = v["exec_user"].as_str() {
         let elevated = match (v["exec_elevated"] == true, v["os"] == "windows") {
             (true, true) => ", admin",
@@ -2728,6 +2839,9 @@ fn print_info(name: &str, v: &Value) {
     }
     if v["net_proxy"] == true {
         println!("  network proxy: enabled (agent-cli-x proxy {name} -- <command>)");
+    }
+    if v["port_forward"] == false {
+        println!("  port forward: disabled (policy.port_forward = true to enable)");
     }
     if v["caller_no_relay"] == true {
         println!(
@@ -2775,6 +2889,111 @@ fn print_info(name: &str, v: &Value) {
             "  path permissions (r read, c create, u update, d delete): {}",
             rules.join(", ")
         );
+    }
+}
+
+/// info 里的开发工具、POSIX 工具与 bash（旧版本对端没有这些字段时不输出）。
+fn print_toolchain(name: &str, v: &Value) {
+    let list = |k: &str| -> Vec<String> {
+        v[k].as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|x| x.as_str().map(str::to_string))
+            .collect()
+    };
+    if v.get("tools").is_some() {
+        let tools = list("tools");
+        println!(
+            "  tools: {}",
+            if tools.is_empty() {
+                "none of the common ones on PATH".to_string()
+            } else {
+                tools.join(" ")
+            }
+        );
+    }
+    let p = &v["posix"];
+    if let (Some(kind), Some(dir)) = (p["kind"].as_str(), p["dir"].as_str()) {
+        let how = if p["mode"] == "full" {
+            "ls/cat/cp/mv/rm/sort/tee/diff/find/timeout are POSIX too (PowerShell: Get-ChildItem, Get-Content, Remove-Item ...)"
+        } else {
+            "grep/sed/head/tail/wc/xargs ... on PATH; ls/cat/cp/mv/rm/sort stay PowerShell"
+        };
+        println!("  posix tools: {kind} ({dir}); {how}");
+    } else if v["os"] == "windows" && v.get("tools").is_some() {
+        println!("  posix tools: none (install WinuxCmd or uutils coreutils, or set policy.posix_dir; restart serve after installing)");
+    }
+    if v["os"] == "windows" {
+        match v["bash"].as_str() {
+            Some("git") => println!("  --shell bash: Git Bash"),
+            Some(k) if v.get("bash").is_some() => println!("  --shell bash: {k}"),
+            _ if v.get("bash").is_some() => {
+                println!(
+                    "  --shell bash: unavailable (install Git for Windows; WSL's bash is not used)"
+                )
+            }
+            _ => {}
+        }
+    }
+    for (k, what) in [
+        ("posix_error", "posix tools"),
+        ("login_env_error", "login env"),
+    ] {
+        if let Some(e) = v[k].as_str() {
+            println!("  {what} problem: {e} (fix on {name}, then `agent-cli-x restart {name}`)");
+        }
+    }
+}
+
+/// sync 结果：一行摘要，列出最多 SYNC_LIST 条变更（+ 上传，- 删除）。
+fn print_sync(peer: &str, v: &Value, json: bool) {
+    if json {
+        println!("{v}");
+        return;
+    }
+    let dry = v["dry_run"] == true;
+    let (up, del) = (
+        v["uploaded"].as_u64().unwrap_or(0),
+        v["deleted"].as_u64().unwrap_or(0),
+    );
+    let bytes = human_size(v["bytes"].as_u64().unwrap_or(0));
+    let dest = v["dest"].as_str().unwrap_or_default();
+    let unchanged = v["unchanged"].as_u64().unwrap_or(0);
+    if up == 0 && del == 0 {
+        println!("{dest} is up to date ({unchanged} files unchanged)");
+    } else if dry {
+        println!("Would upload {up} files ({bytes}), delete {del} in {dest}; {unchanged} unchanged (dry run)");
+    } else {
+        println!("Synced {dest}: {up} uploaded ({bytes}), {del} deleted, {unchanged} unchanged");
+    }
+    for c in v["changed"].as_array().into_iter().flatten() {
+        println!("{}", c.as_str().unwrap_or_default().escape_debug());
+    }
+    let omitted = v["changed_omitted"].as_u64().unwrap_or(0);
+    if omitted > 0 {
+        println!("... {omitted} more (all of them: --dry-run --json before syncing)");
+    }
+    if let Some(op) = v["op_id"].as_str() {
+        println!("  op_id={op} (undo: agent-cli-x rollback {peer} {op})");
+    }
+    if let Some(n) = v["denied_count"].as_u64() {
+        let list: Vec<&str> = v["denied"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|x| x.as_str())
+            .collect();
+        eprintln!(
+            "[agent-cli-x: skipped {n} files the peer's path rules don't allow writing: {}{}]",
+            list.join(", "),
+            if n as usize > list.len() { ", ..." } else { "" }
+        );
+    }
+    if let Some(n) = v["delete_denied"].as_u64() {
+        eprintln!("[agent-cli-x: kept {n} remote files that path rules don't allow deleting]");
+    }
+    if let Some(n) = v["skipped_symlinks"].as_u64() {
+        eprintln!("[agent-cli-x: skipped {n} symlinks]");
     }
 }
 

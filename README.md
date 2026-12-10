@@ -8,7 +8,7 @@ Run a build or test on another machine, inspect its logs, or edit files in a reg
 
 ## Install
 
-Prebuilt binaries for Linux (x86_64, statically linked) and Windows (x86_64) are on the [releases page](https://github.com/Fracizz/agent-cli-x/releases).
+Prebuilt binaries for Linux (x86_64 and aarch64, statically linked) and Windows (x86_64) are on the [releases page](https://github.com/Fracizz/agent-cli-x/releases).
 
 ```bash
 cargo install --git https://github.com/Fracizz/agent-cli-x
@@ -76,11 +76,12 @@ Each host can run the same binary as a client and server. Pairing authorises a c
 | `firewall status\|open\|close` | inbound firewall rule for this machine. `serve` checks it once at startup: when the rule is missing it adds it if running as admin/root, otherwise prints one line with the command to run. `open` adds it by hand (Windows: a per-program rule `agent-cli-x`, valid for any port and across restarts and upgrades; asks for UAC in an interactive terminal. Linux: allows the listen port in ufw/firewalld, needs root: `sudo agent-cli-x firewall open --port N`). `close` removes what agent-cli-x added. Set `AGENT_CLI_X_FIREWALL=off` to keep `serve` from touching the firewall |
 | `token add\|list\|set\|remove\|rotate` | per-caller tokens for this machine (`rotate default` replaces the config token); `add <name> --no-relay` / `set <name> --no-relay\|--allow-relay` stops that caller from hopping to other machines through this one; `add <name> --code [--ttl 8h]` issues an authorization code: a full-access temporary token valid 4h by default (or 8h), rejected with 101 once expired; when every code has expired and no permanent caller token exists (the default token does not count), `serve` stops itself (exit 0); `rotate <name> [--ttl 8h]` renews it |
 | `peer add\|set\|list\|remove` | manage peers (`~/.agent-cli-x/peers.toml`); `list` shows the cached OS/arch and shell, refreshed by `peer add`, `info`, `upgrade` and `cp`; `set <name> --addr <ip:port>` / `--token <t>` changes a peer's address or token after checking it against the registered fingerprint; peers with no cached OS (registered by an older version) are looked up automatically (an unreachable one is retried at most once a day) |
-| `info <peer>` | OS, shell, the user `exec` runs as, workspaces, deny rules; `info @all` is a one-line-per-peer overview |
+| `info <peer>` | OS, shell, the user `exec` runs as, installed dev tools (git, rg, python, node, cargo, go, docker ...), Windows POSIX tools and Git Bash, workspaces, deny rules; `info @all` is a one-line-per-peer overview |
 | `desktop windows <peer> [--title text] [--max N] [--offset N]` | visible Windows top-level windows, IDs, physical rectangles and per-window DPI |
 | `desktop screenshot <peer> [--window foreground\|ID\|--screen\|--region X,Y,W,H] [--out local.png]` | native PNG capture, automatically downloaded to this machine; foreground window by default |
 | `exec <peer> [--cwd] [--shell] [--timeout] [--env K=V] <cmd>` | run a command, streamed; `A,B` or `@all` runs on several peers in parallel |
 | `exec <peer> --script <file>` | run the contents of a local script file (`-` = stdin) with the peer's shell: no nested quoting; CRLF and BOM are normalized |
+| `exec <peer> --stdin <file> <cmd>` | feed a local file (`-` = this process's stdin) to the remote command's stdin, e.g. `exec db --stdin dump.sql "psql app"`; at most 8MB and the peer's `max_write_kb`; not with `--detach`. Without it the command's stdin is empty. In PowerShell read it with `[Console]::In.ReadToEnd()` (`$input` stays empty) |
 | `upgrade <peer> [--binary <file> \| --latest] [--force]` | replace the peer's binary and restart its `serve` (`A,B` / `@all` allowed); `--latest` downloads the newest GitHub release for the peer's OS/arch (sha256-checked, cached in `~/.agent-cli-x/downloads/`) and skips peers already on it |
 | `self-update [--check]` | replace this machine's binary with the latest GitHub release (`--check` only compares versions); a running local `serve` keeps the old version until restarted |
 | `restart <peer> [--force]` | restart the peer's `serve` without replacing the binary (`A,B` / `@all` allowed) |
@@ -91,9 +92,11 @@ Each host can run the same binary as a client and server. Pairing authorises a c
 | `rm <peer> <path> [-r] [--permanent]` | delete a file or directory: moved to the peer's recycle bin by default (undo with `rollback`); `--permanent` deletes for good |
 | `purge <peer> <op_id>` | permanently remove what an operation left behind (its recycle-bin entries and backups) to free space; it can no longer be rolled back |
 | `put <peer> <local> <dest>` / `get <peer> <src> <local>` | transfer files or directories (`--exclude`) |
+| `sync <peer> <local-dir> <dest> [--delete] [--dry-run]` | mirror a local directory into a peer directory: sends a manifest (path, size, sha256), the peer compares and only new or changed files are uploaded. Honors `.gitignore` (`--no-ignore` to include ignored files) and `--exclude`, skips `.git` and symlinks. `--delete` removes peer files that no longer exist locally, except files ignored by the peer's or the local `.gitignore` (build output, dependencies) and denied paths. Uploads and deletions form one operation: `rollback <op_id>` undoes all of it. Files the peer's path rules don't allow are skipped and listed |
 | `cp <src-peer> <src> <dst-peer> <dest>` | copy between two peers: streamed through this machine without touching its disk (`--exclude`; undo on the destination with `rollback`). The destination needs 0.0.4+; with an older one it falls back to a temporary local copy that is deleted afterwards |
 | `rollback <peer> <op_id>` | undo a write/edit/put/rm |
 | `proxy <peer> -- <command>` | run a **local** command with its HTTP(S) downloads going out through the peer; see [Network proxy](#network-proxy) |
+| `forward <peer> <port\|local:remote>... [-- <command>]` | reach TCP ports on the peer's loopback from `127.0.0.1` here (dev servers, debuggers, databases); see [Port forwarding](#port-forwarding) |
 | `skill` | print the agent guide |
 
 Paths use `workspace:relative/path`. See `agent-cli-x --help`.
@@ -114,6 +117,7 @@ The same data budgets apply to ordinary output and JSON. JSON escaping, metadata
 | `ls` | 500 entries; up to 60KB of serialized entries, reserving space for metadata within 64KB | `--offset N` / JSON `next_offset`; `--max` changes the entry count |
 | `find` | 200 paths, newest first; scan stops after 100000 matches (`total_capped`) | Narrow the pattern/dir or raise `--max` |
 | `grep` | 200 matches (files with `-l`/`-c`) / 300 characters per line; up to 60KB of serialized entries including `-C/-A/-B` context lines | Same pagination as `ls`; narrow with `--glob` |
+| `sync` | Lists 30 changed paths (`+` upload, `-` delete) after the totals | `--dry-run --json` before syncing shows the same plan; totals are always complete |
 | `desktop windows` | 50 windows / 32KB of entries; titles clipped to 200 characters | `--offset` / `next_offset`, `--max`; `--full` preserves titles and raises the page byte cap to 8MB, while `--max` still applies |
 | `desktop screenshot` | PNG preview: longest edge <=1600 pixels and <=1MB; shrinks further if needed | `--max-edge N`, a smaller `--region`, or `--full` for original pixels (hard cap 64M pixels / 32MB PNG) |
 
@@ -163,6 +167,33 @@ How it works: while the command runs, this machine listens on a random `127.0.0.
 - Tokens issued with `--no-relay` are refused. Every target `host:port` is written to the peer's audit log.
 - Limits: 48 simultaneous connections (further ones wait), idle connections close after 5 minutes. Revoking a token doesn't cut connections already open.
 
+### Port forwarding
+
+Open a dev server, debugger or database running on a peer from this machine:
+
+```bash
+agent-cli-x forward dev 5173 -- curl -s http://127.0.0.1:5173/    # only while the command runs
+agent-cli-x forward dev 15432:5432 9229                            # until stopped (Ctrl+C)
+```
+
+`PORT` listens on the same port here; `LOCAL:REMOTE` picks another local port. Several mappings can be given at once. This machine listens on `127.0.0.1` (and `::1` when available) only. Each connection is a separate tunnel over the pinned TLS connection to the peer, which connects to `127.0.0.1` / `::1` on its side. With `-- <command>` the forwarding lasts while the command runs, its exit code is passed through and one summary line goes to stderr; without a command it runs until stopped.
+
+- On by default because `exec` can reach the same ports anyway; the peer owner can refuse it with `[policy] port_forward = false` (102). Only loopback targets are allowed; other hosts belong to [Network proxy](#network-proxy).
+- A peer port with nothing listening is reported once as a warning and the command still runs (the service may start later). A local port already in use is refused (105) with a suggested alternative.
+- Idle connections close after 1 hour; 48 tunnels per peer at once (shared with `proxy`). Every connection is written to the peer's audit log.
+
+### Remote development on Windows
+
+AI agents mostly write POSIX commands. On a Windows peer, `exec` defaults to PowerShell, so `info` and `peer list` say what else works:
+
+- **POSIX tools.** `serve` detects WinuxCmd, uutils coreutils, busybox, Git for Windows (`usr\bin`) or MSYS2, in that order, and appends that directory to the end of `exec`'s PATH (`posix_tools = "path"`, the default). `grep`, `sed`, `head`, `tail`, `wc`, `xargs` and friends then work in `pwsh`; Windows programs (`find.exe`, `sort.exe`) and PowerShell aliases (`ls`, `cat`, `rm`, `cp`, `mv`, `sort`) keep priority. The shell shows as `pwsh+tools`.
+- With `posix_tools = "full"` the aliases `ls cat cp mv rm sort tee diff find timeout` (and `curl`/`wget` where provided) point to the POSIX programs as well, so `ls -la`, `rm -rf build`, `find . -name '*.rs'` behave as on Linux, while the cmdlets stay available by name (`Get-ChildItem`, `Remove-Item` ...). The shell shows as `pwsh+posix`. Exit codes and pipes between programs work normally.
+- A multi-call program without per-command links (`coreutils.exe`, `busybox.exe`, or `posix_dir` pointing at one) gets hard links for each of its commands under `~/.agent-cli-x/posix/` once. `posix_dir` overrides detection; `posix_tools = "off"` leaves PATH alone. Restart `serve` after installing tools.
+- **bash.** `--shell bash` / `--shell sh` use Git Bash (or MSYS2), never `System32\bash.exe`, which is WSL's launcher and would run the command in Linux. Without Git for Windows these shells fail with 113.
+- **Fresh PATH.** With `login_env = true` (default) every `exec` appends PATH entries that were added to the registry after `serve` started, so tools installed by an earlier `exec` (winget, scoop, installers) are found without a restart.
+
+On Linux, `login_env = true` makes `serve` run the user's login shell once in the background at startup (`$SHELL -l -i`, 10 s limit) and gives `exec` its environment: PATH from `~/.profile` / `~/.bashrc` (nvm, rustup, Go, pyenv), so a `serve` started by systemd finds the same tools as an SSH session. Variables that `serve` sets itself and `--env` still win. If the shell fails, `info` reports it and `exec` keeps the service environment.
+
 ## Multiple machines
 
 Every machine runs `serve` and registers the others as peers, so A, B and C can all call each other. A full mesh of N machines needs N×(N−1) `peer add` commands. `token add <caller>` prints each one for you.
@@ -170,7 +201,7 @@ Every machine runs `serve` and registers the others as peers, so A, B and C can 
 - **One command, many peers.** `exec A,B,C <cmd>` or `exec @all <cmd>` runs in parallel and prints the output grouped by peer, followed by a summary line. The exit code is 0 when every peer succeeded, otherwise the first failing peer's code. `--json` returns one result per peer. `info @all` shows which peers are online, their versions and latency.
 - **Per-caller tokens.** `token add <name>` issues a token for one caller. `token remove <name>` revokes it without affecting the others, and `token rotate <name>` replaces it. Only the sha256 of these tokens is stored, in `~/.agent-cli-x/tokens.toml`. Changes take effect immediately, with no `serve` restart. The audit log records which token made each request (`"caller"`). The original `token` in `config.toml` remains valid under the name `default`.
 - **Version check.** Every response carries the server version. When a peer runs a different version, the client prints a one-time hint to run `agent-cli-x upgrade <peer>`.
-- **New-version reminder.** At most once a day, a detached background process asks GitHub for the latest stable release (the `releases/latest` redirect, no API rate limit) and caches it in `~/.agent-cli-x/update-check.json`. The next command prints one stderr line per new version. Commands never wait for the network. Set `AGENT_CLI_X_NO_UPDATE_CHECK=1` to turn it off; it is also skipped inside `--no-relay` execs and for `serve`. Downloads honor `HTTPS_PROXY` (`http://host:port`), so `agent-cli-x proxy <peer> -- agent-cli-x upgrade <peer> --latest` goes out through a peer's network. Prebuilt releases exist for Linux x86_64 and Windows x86_64 only; other platforms use `--binary`.
+- **New-version reminder.** At most once a day, a detached background process asks GitHub for the latest stable release (the `releases/latest` redirect, no API rate limit) and caches it in `~/.agent-cli-x/update-check.json`. The next command prints one stderr line per new version. Commands never wait for the network. Set `AGENT_CLI_X_NO_UPDATE_CHECK=1` to turn it off; it is also skipped inside `--no-relay` execs and for `serve`. Downloads honor `HTTPS_PROXY` (`http://host:port`), so `agent-cli-x proxy <peer> -- agent-cli-x upgrade <peer> --latest` goes out through a peer's network. Prebuilt releases exist for Linux x86_64 / aarch64 and Windows x86_64; other platforms use `--binary`.
 - **Remote upgrade.** `upgrade <peer>` uploads the local binary, or `--binary <file>` for a peer with a different OS or architecture. The peer checks the sha256, runs the new file's `--version`, swaps it into place, and restarts. The client waits until the new process answers. Background jobs keep running (see below). Peers on 0.0.2 or earlier have no upgrade endpoint and must be upgraded by hand once.
   - Under **systemd**, `serve` exits with code 75 and the unit's `Restart=on-failure` brings it back.
   - Everywhere else (Task Scheduler, a terminal, `nohup`), it starts the new `serve` detached and exits.
@@ -228,6 +259,10 @@ max_jobs = 16              # concurrent background jobs
 job_timeout_secs = 86400
 rm_use_trash = true        # rm moves to the recycle bin; false = back up to ~/.agent-cli-x/backup then delete
 net_proxy = false          # true: callers may use this machine as a network exit (see Network proxy)
+port_forward = true        # callers may reach this machine's loopback ports (see Port forwarding)
+login_env = true           # exec gets the login environment (Linux) / registry PATH added after start (Windows)
+posix_tools = "path"       # Windows: "path" | "full" | "off" (see Remote development on Windows)
+# posix_dir = "D:/tools/winuxcmd/usr/bin"   # use these POSIX tools instead of detection
 # prewarm_shells = 2       # idle PowerShell kept ready for exec; unset = 1 (<16 GB RAM) or 2, set = capped at RAM in GB, 0 = off
 prewarm_idle_secs = 600    # release idle warm shells after this long without exec (next exec cold-starts and refills); 0 = keep forever
 
@@ -335,7 +370,7 @@ After a reboot, run `agent-cli-x doctor` on the machine. On Windows it flags a t
 
 ## Exit codes
 
-Remote exit codes pass through. agent-cli-x's own errors: 100 connect, 101 auth, 102 policy denied, 103 not found, 104 timeout, 105 conflict, 106 fingerprint, 107 local/remote I/O error, 108 other, 109 config (e.g. unknown peer, missing config), 110 bad arguments, 111 busy, 112 desktop unavailable, 113 unsupported OS. `grep` and `find` exit 1 when nothing matches; `job logs` exits 137 for a killed job. `upgrade` / `restart` exit 104 when the restart was issued but the peer hasn't come back yet.
+Remote exit codes pass through. agent-cli-x's own errors: 100 connect, 101 auth, 102 policy denied, 103 not found, 104 timeout, 105 conflict, 106 fingerprint, 107 local/remote I/O error, 108 other, 109 config (e.g. unknown peer, missing config), 110 bad arguments, 111 busy, 112 desktop unavailable, 113 unsupported (OS, or the peer is too old for this command: run `upgrade`). `grep` and `find` exit 1 when nothing matches; `job logs` exits 137 for a killed job. `upgrade` / `restart` exit 104 when the restart was issued but the peer hasn't come back yet.
 
 ## License
 

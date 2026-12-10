@@ -7,6 +7,7 @@ pub mod background;
 mod backup;
 mod desktop;
 mod exec;
+mod execenv;
 mod fs;
 mod jobs;
 pub mod log;
@@ -43,6 +44,9 @@ const CODE_WATCH: Duration = Duration::from_secs(5);
 /// - restart / set_port：`/v1/restart` 与 `/v1/port`
 /// - workspace：`/v1/workspace` 远程登记 / 删除工作区
 /// - net_proxy：`/v1/connect` 经本机访问网络（还需 policy.net_proxy = true）
+/// - exec_stdin：`/v1/exec/stdin` 带标准输入执行命令
+/// - forward：`/v1/forward` 转发本机回环端口（还需 policy.port_forward = true）
+/// - sync：`/v1/fs/sync` 比较清单，put 支持 `into` 与删除帧
 pub const FEATURES: &[&str] = &[
     "put_stream",
     "purge",
@@ -50,6 +54,9 @@ pub const FEATURES: &[&str] = &[
     "set_port",
     "workspace",
     "net_proxy",
+    "exec_stdin",
+    "forward",
+    "sync",
     #[cfg(windows)]
     "desktop_capture",
 ];
@@ -61,6 +68,7 @@ pub struct State {
     pub audit: audit::Audit,
     pub jobs: jobs::Jobs,
     pub warm: Arc<warm::WarmPool>,
+    pub execenv: Arc<execenv::ExecEnv>,
     pub auth: auth::Auth,
     /// 本进程启动时间（info 返回，供 upgrade 判断服务是否已重启）。
     pub started: String,
@@ -238,6 +246,10 @@ fn serve_inner(home: &Path, wait_port_secs: u64, background_child: bool) -> Resu
             shell.name()
         );
     }
+    let execenv = execenv::ExecEnv::new(&cfg.policy, home);
+    if let Some(line) = execenv.describe() {
+        crate::slog!("  {line}");
+    }
     if shell == platform::Shell::PowerShell {
         crate::slog!("  note: pwsh not found, using Windows PowerShell 5.1 (cold start ~2 s); installing PowerShell 7 speeds up exec noticeably");
     }
@@ -272,6 +284,7 @@ fn serve_inner(home: &Path, wait_port_secs: u64, background_child: bool) -> Resu
         audit: audit::Audit::new(home.join("audit")),
         jobs: jobs::Jobs::new(home.join("jobs")),
         warm: Arc::clone(&warm),
+        execenv,
         home: home.to_path_buf(),
         auth,
         started: util::now_iso(),
@@ -441,6 +454,9 @@ fn handle_conn(st: Arc<State>, tcp: TcpStream) {
             if req.path == "/v1/connect" {
                 return netproxy::serve(ctx, &req.body, conn);
             }
+            if req.path == "/v1/forward" {
+                return netproxy::forward(ctx, &req.body, conn);
+            }
             dispatch(ctx, req, &mut conn)
         }
     }
@@ -512,10 +528,12 @@ fn dispatch(ctx: Ctx, req: http::Request, conn: &mut Conn) {
             desktop::screenshot(&ctx, body, w);
             return;
         }
-        "/v1/exec" => {
+        // 带标准输入的请求走单独的路径：旧版本不认识它会报未知接口，而不是悄悄忽略输入
+        "/v1/exec" | "/v1/exec/stdin" => {
             exec::run(&ctx, body, w);
             return;
         }
+        "/v1/fs/sync" => transfer::sync_plan(&ctx, body),
         "/v1/fs/ls" => fs::ls(&ctx, body),
         "/v1/fs/read" => fs::read(&ctx, body),
         "/v1/fs/write" => fs::write(&ctx, body),
@@ -579,6 +597,9 @@ fn dispatch(ctx: Ctx, req: http::Request, conn: &mut Conn) {
 
 fn info(ctx: &Ctx) -> Value {
     let mut v = info_base(ctx);
+    if let (Some(obj), Value::Object(extra)) = (v.as_object_mut(), ctx.st.execenv.info()) {
+        obj.extend(extra);
+    }
     // 只在异常时出现，正常情况下不占 token
     if let Some(e) = &ctx.st.config_error {
         v["config_error"] = json!(e);
@@ -614,6 +635,7 @@ fn info_base(ctx: &Ctx) -> Value {
         "exec_elevated": platform::is_elevated(),
         "features": FEATURES,
         "net_proxy": ctx.st.cfg.policy.net_proxy,
+        "port_forward": ctx.st.cfg.policy.port_forward,
         "desktop": {"supported": crate::desktop::supported(), "capture_allowed": ctx.st.cfg.policy.desktop_capture},
         // 本次调用方及其限制：no_relay 时在本机 exec 里不能再调用 agent-cli-x 访问其他节点
         "caller": ctx.caller,

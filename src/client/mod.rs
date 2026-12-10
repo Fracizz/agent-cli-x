@@ -2,6 +2,7 @@
 
 pub mod admin;
 pub mod desktop;
+pub mod forward;
 pub mod multi;
 pub mod output;
 pub mod proxy;
@@ -215,9 +216,12 @@ impl Client {
                 .clone()
                 .unwrap_or_else(|| "?".into());
             if rv != http::VERSION {
+                // 对端太旧：退出码 113（unsupported），让调用方不读文本也知道该先升级
+                e.code = "unsupported".into();
                 e.message.push_str(&format!(
-                    " (peer version {rv} is older and does not support this; local {}. Upgrade the peer first)",
-                    http::VERSION
+                    " (peer version {rv} is older and does not support this; local {}. Run `agent-cli-x upgrade {}` first)",
+                    http::VERSION,
+                    self.name
                 ));
             }
         }

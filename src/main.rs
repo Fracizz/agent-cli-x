@@ -12,6 +12,7 @@ mod netif;
 mod platform;
 mod server;
 mod tls;
+mod toolchain;
 mod tunnel;
 mod update;
 mod util;

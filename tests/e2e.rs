@@ -89,6 +89,11 @@ fn setup_with(copy_bin: bool) -> Env {
 
 /// `replacements` 对生成的 config.toml 做文本替换（用于打开默认关闭的策略开关）。
 fn setup_options(copy_bin: bool, replacements: &[(&str, &str)]) -> Env {
+    setup_full(copy_bin, replacements, &[])
+}
+
+/// `serve_env` 为 serve 进程额外设置的环境变量。
+fn setup_full(copy_bin: bool, replacements: &[(&str, &str)], serve_env: &[(&str, &str)]) -> Env {
     let base = std::env::temp_dir().join(format!(
         "agent-cli-x-e2e-{}-{}",
         std::process::id(),
@@ -162,6 +167,7 @@ fn setup_options(copy_bin: bool, replacements: &[(&str, &str)]) -> Env {
             .env("AGENT_CLI_X_FIREWALL", "off")
             // CI 运行器本身可能在 systemd 下（带 INVOCATION_ID），强制用“自行拉起新进程”的重启方式
             .env("AGENT_CLI_X_RESTART", "spawn")
+            .envs(serve_env.iter().copied())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -2752,5 +2758,232 @@ fn update_reminder_once() {
         "{first}"
     );
     assert!(go(false).is_empty(), "同一版本只提示一次");
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// 远程开发：exec --stdin、sync 增量同步（含 --delete 与回滚）、forward 端口转发、info 工具清单。
+#[test]
+fn remote_dev_stdin_sync_forward() {
+    let env = setup();
+    let c = &env.client_home;
+    let base = env.server_home.parent().unwrap().to_path_buf();
+
+    // info：工具清单与 posix 字段总会出现（Linux 上 posix 为 null）
+    let info = json_of(&run(c, &["info", "--json", "b"]));
+    assert!(info["tools"].is_array(), "{info}");
+    assert!(info.get("posix").is_some(), "{info}");
+    assert!(info["features"].to_string().contains("sync"), "{info}");
+
+    // exec --stdin：远端命令读到本地文件内容
+    let input = base.join("stdin.txt");
+    fs::write(&input, "hello stdin\n").unwrap();
+    let read_cmd = if cfg!(windows) {
+        "$x=[Console]::In.ReadToEnd(); 'got:' + $x.Trim()"
+    } else {
+        "read x; echo \"got:$x\""
+    };
+    let o = run(
+        c,
+        &[
+            "exec",
+            "b",
+            "--stdin",
+            &input.display().to_string(),
+            read_cmd,
+        ],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    assert!(text(&o).contains("got:hello stdin"), "{}", text(&o));
+    // 不带 --stdin 时 stdin 仍是空输入，命令不会卡住
+    let o = run(c, &["exec", "b", "--timeout", "20", read_cmd]);
+    assert!(text(&o).contains("got:"), "{}", text(&o));
+
+    // sync：只传变化的文件，遵守 .gitignore，跳过 .git
+    let local = base.join("local-web");
+    fs::create_dir_all(local.join("src")).unwrap();
+    fs::create_dir_all(local.join("node_modules/x")).unwrap();
+    fs::create_dir_all(local.join(".git")).unwrap();
+    fs::write(local.join(".git/HEAD"), "ref").unwrap();
+    fs::write(local.join(".gitignore"), "node_modules/\n").unwrap();
+    fs::write(local.join("src/a.rs"), "a1").unwrap();
+    fs::write(local.join("src/b.rs"), "b1").unwrap();
+    fs::write(local.join("node_modules/x/i.js"), "nm").unwrap();
+    let l = local.display().to_string();
+    let o = run(c, &["sync", "b", &l, "proj:web", "--dry-run"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    assert!(text(&o).contains("Would upload 3 files"), "{}", text(&o));
+    assert!(!env.ws.join("web").exists(), "dry run 不应写入");
+    let o = run(c, &["sync", "b", &l, "proj:web"]);
+    assert!(text(&o).contains("3 uploaded"), "{}", text(&o));
+    assert_eq!(
+        fs::read_to_string(env.ws.join("web/src/a.rs")).unwrap(),
+        "a1"
+    );
+    assert!(!env.ws.join("web/node_modules").exists());
+    assert!(!env.ws.join("web/.git").exists());
+    let o = run(c, &["sync", "b", &l, "proj:web"]);
+    assert!(
+        text(&o).contains("up to date (3 files unchanged)"),
+        "{}",
+        text(&o)
+    );
+
+    // 改一个、删一个；远端多出的文件 --delete 删除，远端被忽略的构建产物保留
+    fs::write(local.join("src/a.rs"), "a2").unwrap();
+    fs::remove_file(local.join("src/b.rs")).unwrap();
+    fs::write(local.join(".gitignore"), "node_modules/\ntarget/\n").unwrap();
+    fs::write(env.ws.join("web/src/extra.rs"), "x").unwrap();
+    fs::create_dir_all(env.ws.join("web/target")).unwrap();
+    fs::write(env.ws.join("web/target/out.bin"), "bin").unwrap();
+    let o = run(c, &["sync", "--json", "b", &l, "proj:web", "--delete"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    let v = json_of(&o);
+    assert_eq!(v["uploaded"], 2, "{v}");
+    assert_eq!(v["deleted"], 2, "{v}");
+    assert_eq!(
+        fs::read_to_string(env.ws.join("web/src/a.rs")).unwrap(),
+        "a2"
+    );
+    assert!(!env.ws.join("web/src/b.rs").exists());
+    assert!(!env.ws.join("web/src/extra.rs").exists());
+    assert!(
+        env.ws.join("web/target/out.bin").exists(),
+        "本地忽略的目录不应删除"
+    );
+    // 一次回滚撤销全部上传与删除
+    let op = v["op_id"].as_str().unwrap().to_string();
+    let o = run(c, &["rollback", "b", &op]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    assert_eq!(
+        fs::read_to_string(env.ws.join("web/src/a.rs")).unwrap(),
+        "a1"
+    );
+    assert!(env.ws.join("web/src/extra.rs").exists());
+    // 黑名单里的文件跳过并报告；目标目录本身无权限时直接拒绝（docs 只读）
+    fs::write(local.join(".env"), "K=V").unwrap();
+    let o = run(c, &["sync", "b", &l, "proj:web"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    assert!(text(&o).contains("skipped 1 files"), "{}", text(&o));
+    assert!(text(&o).contains(".env"), "{}", text(&o));
+    let o = run(c, &["sync", "b", &l, "proj:docs/web"]);
+    assert_eq!(o.status.code(), Some(102), "{}", text(&o));
+    // 变更列表有上限，给出总数
+    let many = base.join("many");
+    fs::create_dir_all(&many).unwrap();
+    for i in 0..40 {
+        fs::write(many.join(format!("f{i:02}.txt")), "x").unwrap();
+    }
+    let o = run(c, &["sync", "b", &many.display().to_string(), "proj:many"]);
+    assert!(text(&o).contains("... 10 more"), "{}", text(&o));
+    assert_eq!(text(&o).lines().filter(|l| l.starts_with("+ ")).count(), 30);
+
+    // forward：本机端口 → 对端回环端口
+    assert!(
+        Command::new("curl").arg("--version").output().is_ok(),
+        "该测试需要 curl"
+    );
+    let (origin, _) = origin_server();
+    let local_port = free_port().to_string();
+    let spec = format!("{local_port}:{origin}");
+    let url = format!("http://127.0.0.1:{local_port}/");
+    let o = run(c, &["forward", "b", &spec, "--", "curl", "-sS", &url]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "small");
+    assert!(text(&o).contains("1 connections"), "{}", text(&o));
+    // 没有服务在监听：提示一次，命令照常运行（这里 curl 失败）
+    let dead = free_port();
+    let spec = format!("{local_port}:{dead}");
+    let o = run(c, &["forward", "b", &spec, "--", "curl", "-sS", &url]);
+    assert_ne!(o.status.code(), Some(0), "{}", text(&o));
+    assert_eq!(
+        text(&o).matches("nothing is listening").count(),
+        1,
+        "{}",
+        text(&o)
+    );
+    let o = run(c, &["forward", "b", "70000"]);
+    assert_eq!(o.status.code(), Some(110), "{}", text(&o));
+    drop(env);
+
+    // 关闭 port_forward 后拒绝（102）
+    let env = setup_options(false, &[("port_forward = true", "port_forward = false")]);
+    let o = run(
+        &env.client_home,
+        &["forward", "b", "1234", "--", "curl", "--version"],
+    );
+    assert_eq!(o.status.code(), Some(102), "{}", text(&o));
+    assert!(text(&o).contains("port_forward = true"), "{}", text(&o));
+}
+
+/// Windows：--shell bash 用 Git Bash（不是 WSL）；posix_tools = "full" 时 pwsh 里的 ls 是 POSIX 程序。
+#[cfg(windows)]
+#[test]
+fn windows_posix_tools_and_bash() {
+    let env = setup_options(
+        false,
+        &[("posix_tools = \"path\"", "posix_tools = \"full\"")],
+    );
+    let c = &env.client_home;
+    let info = json_of(&run(c, &["info", "--json", "b"]));
+    if info["bash"].is_string() {
+        let o = run(c, &["exec", "b", "--shell", "bash", "uname -o"]);
+        assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+        assert!(text(&o).contains("Msys"), "{}", text(&o));
+    }
+    if info["posix"].is_null() {
+        eprintln!("no POSIX tools on this machine; skipping alias checks");
+        return;
+    }
+    assert_eq!(info["posix"]["mode"], "full", "{info}");
+    // ls -d 是 POSIX 写法；失败时退出码照常传回
+    let o = run(c, &["exec", "b", "ls -d src"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "src");
+    let o = run(c, &["exec", "b", "ls acx-missing-dir"]);
+    assert_ne!(o.status.code(), Some(0), "{}", text(&o));
+    // 预热 shell 与后台任务同样生效
+    let o = run(c, &["exec", "b", "--json", "--detach", "ls -d src"]);
+    let id = json_of(&o)["job_id"].as_str().unwrap().to_string();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let logs = loop {
+        let o = run(c, &["job", "logs", "b", &id]);
+        if String::from_utf8_lossy(&o.stdout).contains("src") || Instant::now() > deadline {
+            break text(&o);
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    };
+    assert!(logs.contains("src"), "{logs}");
+    let o = run(c, &["peer", "list"]);
+    assert!(text(&o).contains("+posix"), "{}", text(&o));
+}
+
+/// Linux：exec 拿到登录 shell 的环境（`~/.bashrc` 里 nvm 一类的设置），serve 自己设置的变量不被覆盖。
+#[cfg(unix)]
+#[test]
+fn login_env_reaches_exec() {
+    let home = std::env::temp_dir().join(format!("acx-login-home-{}", std::process::id()));
+    fs::create_dir_all(&home).unwrap();
+    // 交互段之后的设置（nvm 安装器的写法）也要生效
+    fs::write(
+        home.join(".bashrc"),
+        "case $- in *i*) ;; *) return;; esac\nexport ACX_LOGIN_TEST=from-bashrc\nexport CI=from-bashrc\necho noise\n",
+    )
+    .unwrap();
+    fs::write(home.join(".bash_profile"), ". ~/.bashrc\n").unwrap();
+    let h = home.display().to_string();
+    let env = setup_full(false, &[], &[("HOME", &h), ("SHELL", "/bin/bash")]);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let out = loop {
+        let o = run(
+            &env.client_home,
+            &["exec", "b", "echo \"$ACX_LOGIN_TEST/$CI\""],
+        );
+        let t = String::from_utf8_lossy(&o.stdout).to_string();
+        if t.contains("from-bashrc") || Instant::now() > deadline {
+            break t;
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    };
+    assert_eq!(out.trim(), "from-bashrc/1");
     let _ = fs::remove_dir_all(&home);
 }

@@ -2,6 +2,20 @@
 
 Chinese version: [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md). Every release needs an entry in both files; the release workflow combines them into bilingual release notes.
 
+## Unreleased
+
+- `sync <peer> <local-dir> <dest> [--delete] [--dry-run]`: incremental mirror of a local directory. A manifest (path, size, sha256) is compared on the peer and only new or changed files are uploaded; honors `.gitignore`, skips `.git`. `--delete` removes extra peer files except those ignored by either side's `.gitignore`; uploads and deletions are one operation for `rollback`. Lists at most 30 changed paths after the totals.
+- `forward <peer> <port|local:remote>... [-- <command>]`: reach TCP ports on the peer's loopback (dev servers, debuggers, databases) from `127.0.0.1` here, while a command runs or until stopped. On by default; the peer owner can refuse it with `[policy] port_forward = false`.
+- `exec --stdin <file|->`: feed local data (up to 8MB) to the remote command's stdin. Uses a new endpoint, so an older peer fails with 113 instead of silently ignoring the input.
+- Windows peers: POSIX tools (WinuxCmd, uutils coreutils, busybox, Git for Windows, MSYS2) are detected and appended to `exec`'s PATH (`posix_tools = "path"`); `"full"` also points `ls`, `cat`, `rm`, `cp`, `mv`, `sort`, `find` ... in PowerShell to them. Multi-call programs get per-command hard links. `peer list` / `info` show `pwsh+tools` / `pwsh+posix`.
+- Windows: `--shell bash` / `sh` use Git Bash or MSYS2 instead of WSL's `System32\bash.exe`; every `exec` sees PATH entries added to the registry after `serve` started.
+- Linux: `exec` gets the login shell's environment (PATH from `~/.profile` / `~/.bashrc`: nvm, rustup, Go ...), captured once at startup (`login_env = true`).
+- `info` lists installed dev tools (git, rg, python, node, cargo, go, docker ...).
+- A command the peer is too old for now exits 113 (unsupported) with the `upgrade` command, instead of 103.
+- PowerShell output piped to native programs no longer starts with a BOM on Windows PowerShell 5.1.
+- Prebuilt Linux aarch64 (musl) releases; `upgrade --latest` / `self-update` pick them up.
+- `init` writes `login_env`, `posix_tools` and `port_forward`; older versions can't read such a `config.toml`, so don't downgrade a peer after re-initializing it.
+
 ## 0.0.22
 
 - Online upgrade from GitHub releases: `upgrade <peer> --latest` downloads the newest release for the peer's OS/arch, verifies its sha256 and deploys it (peers already on that version are skipped); `self-update [--check]` does the same for this machine.

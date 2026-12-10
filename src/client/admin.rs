@@ -126,7 +126,7 @@ pub fn stop(force: bool) -> Result<Value> {
     let resp = match me.call("/v1/stop", &json!({"force": force}), CALL) {
         Ok(v) => v,
         Err(e) if e.code == "connect" => return Ok(json!({"addr": addr, "running": false})),
-        Err(e) if e.code == "not_found" => {
+        Err(e) if e.code == "not_found" || e.code == "unsupported" => {
             // 正在运行的是不认识 stop 的旧版本
             let info = me.info(CALL)?;
             let pid = &info["pid"];

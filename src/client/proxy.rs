@@ -132,7 +132,7 @@ pub fn run(client: Client, command: &[String], json_output: bool) -> Result<i32>
     Ok(exit_code(status))
 }
 
-fn exit_code(status: std::process::ExitStatus) -> i32 {
+pub(super) fn exit_code(status: std::process::ExitStatus) -> i32 {
     #[cfg(unix)]
     {
         use std::os::unix::process::ExitStatusExt;
@@ -143,7 +143,7 @@ fn exit_code(status: std::process::ExitStatus) -> i32 {
     status.code().unwrap_or(1)
 }
 
-fn size(n: u64) -> String {
+pub(super) fn size(n: u64) -> String {
     match n {
         0..=1023 => format!("{n}B"),
         1024..=1048575 => format!("{:.1}KB", n as f64 / 1024.0),
@@ -198,7 +198,7 @@ fn no_proxy(existing: Option<String>) -> String {
 
 /// Windows 上 `npm`、`pnpm` 等是 `.cmd`，系统只会自动补 `.exe`，这里按 PATHEXT 查找。
 #[cfg(windows)]
-fn resolve_program(name: &str) -> PathBuf {
+pub(super) fn resolve_program(name: &str) -> PathBuf {
     if name.contains(['/', '\\']) {
         return name.into();
     }
@@ -220,7 +220,7 @@ fn resolve_program(name: &str) -> PathBuf {
 }
 
 #[cfg(not(windows))]
-fn resolve_program(name: &str) -> PathBuf {
+pub(super) fn resolve_program(name: &str) -> PathBuf {
     name.into()
 }
 

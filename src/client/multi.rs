@@ -179,7 +179,7 @@ fn exec_one(peer: &str, body: &Value, read_timeout: Duration, full: bool) -> Exe
     let mut log = fs::File::create(&log_path).ok();
     let mut capture = Capture::new(full);
     let res = Client::load(peer).and_then(|c| {
-        c.stream("/v1/exec", body, read_timeout, |v| {
+        c.stream(exec_path(body), body, read_timeout, |v| {
             let is_err = match v["t"].as_str() {
                 Some("out") => false,
                 Some("err") => true,
@@ -228,6 +228,15 @@ fn print_output(r: &ExecResult) {
 }
 
 /// 在多个对端并行执行同一条命令。退出码：全部为 0 时为 0，否则为第一个失败对端的退出码。
+/// 带标准输入时走 `/v1/exec/stdin`：旧版本对端会报未知接口（退出码 113），而不是忽略输入照常执行。
+pub fn exec_path(body: &Value) -> &'static str {
+    if body.get("stdin_b64").is_some() {
+        "/v1/exec/stdin"
+    } else {
+        "/v1/exec"
+    }
+}
+
 pub fn exec_many(
     peers: &[String],
     body: &Value,

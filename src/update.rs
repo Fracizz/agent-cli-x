@@ -331,8 +331,8 @@ pub fn latest_version() -> Result<String> {
 /// release 工作流产出的归档名与其中二进制的文件名。
 fn asset_for(tag: &str, os: &str, arch: &str) -> Result<(String, &'static str)> {
     match (os, arch) {
-        ("linux", "x86_64") => Ok((
-            format!("agent-cli-x-{tag}-x86_64-linux-musl.tar.gz"),
+        ("linux", "x86_64" | "aarch64") => Ok((
+            format!("agent-cli-x-{tag}-{arch}-linux-musl.tar.gz"),
             "agent-cli-x",
         )),
         ("windows", "x86_64") => Ok((
@@ -633,7 +633,10 @@ mod tests {
         let (a, b) = asset_for("v0.0.22", "windows", "x86_64").unwrap();
         assert_eq!(a, "agent-cli-x-v0.0.22-x86_64-windows-msvc.zip");
         assert_eq!(b, "agent-cli-x.exe");
+        let (a, _) = asset_for("v0.0.23", "linux", "aarch64").unwrap();
+        assert_eq!(a, "agent-cli-x-v0.0.23-aarch64-linux-musl.tar.gz");
         assert!(asset_for("v0.0.22", "macos", "aarch64").is_err());
+        assert!(asset_for("v0.0.22", "windows", "aarch64").is_err());
     }
 
     #[test]

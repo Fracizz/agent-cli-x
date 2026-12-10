@@ -76,9 +76,12 @@ pub fn which(exe: &str) -> Option<PathBuf> {
 }
 
 /// PowerShell 包装：强制 UTF-8 输出，并把最后一条语句的成败转换为退出码。
+/// 编码对象不带 BOM：Windows PowerShell 5.1 的 `[Text.Encoding]::UTF8` 会在传给原生程序的管道数据前加 BOM。
+/// `__AGENT_CLI_PRELUDE__` 为服务端插入的准备语句（POSIX 工具别名），没有时为空。
 const PS_WRAPPER: &str = "$ProgressPreference='SilentlyContinue'
-try { [Console]::OutputEncoding=[System.Text.Encoding]::UTF8 } catch {}
-$OutputEncoding=[System.Text.Encoding]::UTF8
+try { [Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false) } catch {}
+$OutputEncoding=[System.Text.UTF8Encoding]::new($false)
+__AGENT_CLI_PRELUDE__
 __AGENT_CLI_CMD__
 $__agentOk=$?
 if ($__agentOk) { exit 0 }
@@ -142,10 +145,18 @@ pub fn apply_spawn_flags(c: &mut Command) {
     }
 }
 
-pub fn build_command(shell: Shell, cmd: &str) -> Result<Command> {
+/// 包装后的 PowerShell 脚本：先替换准备语句，再替换命令（命令里出现占位符文本也不受影响）。
+fn ps_script(prelude: &str, cmd: &str) -> String {
+    PS_WRAPPER
+        .replace("__AGENT_CLI_PRELUDE__", prelude.trim_end())
+        .replace("__AGENT_CLI_CMD__", cmd)
+}
+
+/// 构造执行命令的进程。`prelude` 只用于 PowerShell（见 [`crate::toolchain::ps_prelude`]）。
+pub fn build_command(shell: Shell, cmd: &str, prelude: &str) -> Result<Command> {
     let mut c = match shell {
         Shell::Pwsh | Shell::PowerShell => {
-            let script = PS_WRAPPER.replace("__AGENT_CLI_CMD__", cmd);
+            let script = ps_script(prelude, cmd);
             // 不用 -EncodedCommand：Windows PowerShell 5.1 在该模式下会把 stderr
             // 序列化成 `#< CLIXML` 格式。改为经环境变量传入脚本、-Command 里 Invoke-Expression：
             // 错误输出保持纯文本，且报错回显的调用行很短；exit 退出码照常透传。
@@ -177,19 +188,37 @@ pub fn build_command(shell: Shell, cmd: &str) -> Result<Command> {
             c.arg(cmd);
             c
         }
-        Shell::Sh => {
-            let mut c = Command::new(if cfg!(windows) { "sh" } else { "/bin/sh" });
-            c.arg("-c").arg(cmd);
-            c
-        }
-        Shell::Bash => {
-            let mut c = Command::new("bash");
+        Shell::Sh | Shell::Bash => {
+            let mut c = Command::new(posix_shell_program(shell)?);
             c.arg("-c").arg(cmd);
             c
         }
     };
     apply_spawn_flags(&mut c);
     Ok(c)
+}
+
+/// sh / bash 的程序。Windows 上按名字启动会先命中 System32 里 WSL 的 bash.exe（命令会跑进 Linux），
+/// 因此显式选 Git Bash / MSYS2，找不到时给出明确错误。
+fn posix_shell_program(shell: Shell) -> Result<PathBuf> {
+    if !cfg!(windows) {
+        return Ok(PathBuf::from(if shell == Shell::Sh {
+            "/bin/sh"
+        } else {
+            "bash"
+        }));
+    }
+    crate::toolchain::windows_bash(shell == Shell::Sh)
+        .map(|(p, _)| p)
+        .ok_or_else(|| {
+            AppError::new(
+                "unsupported",
+                format!(
+                    "no {} on this Windows peer (WSL's bash launcher is not used); install Git for Windows, or use --shell pwsh",
+                    shell.name()
+                ),
+            )
+        })
 }
 
 /// 预热 shell 的引导脚本：先完成启动和 Invoke-Expression 的首次初始化，
@@ -211,7 +240,12 @@ pub fn build_warm_command(shell: Shell) -> Option<Command> {
 
 /// 交给预热 shell 的任务：设置环境变量与工作目录后执行命令（与冷启动同一个包装脚本）。
 /// 所有动态内容都经 Base64 传入，无需处理 PowerShell 引号转义。返回一行（含换行）。
-pub fn warm_payload(cwd: &Path, env: &BTreeMap<String, String>, cmd: &str) -> String {
+pub fn warm_payload(
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    cmd: &str,
+    prelude: &str,
+) -> String {
     let lit = |s: &str| {
         format!(
             "([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{}')))",
@@ -231,7 +265,7 @@ pub fn warm_payload(cwd: &Path, env: &BTreeMap<String, String>, cmd: &str) -> St
         "Set-Location -LiteralPath {}\n[Environment]::CurrentDirectory=(Get-Location).ProviderPath\n",
         lit(&cwd.to_string_lossy())
     ));
-    script.push_str(&PS_WRAPPER.replace("__AGENT_CLI_CMD__", cmd));
+    script.push_str(&ps_script(prelude, cmd));
     let mut line = crate::util::base64(script.as_bytes());
     line.push('\n');
     line

@@ -26,6 +26,9 @@ struct ExecReq {
     timeout_secs: Option<u64>,
     #[serde(default)]
     env: BTreeMap<String, String>,
+    /// 命令的标准输入（Base64）；未给出时为空输入。
+    #[serde(default)]
+    stdin_b64: Option<String>,
 }
 
 /// 主进程退出后，等待后台孙进程释放输出管道的最长时间。
@@ -76,6 +79,10 @@ pub(super) struct Prepared {
     pub command: Command,
     pub cwd: PathBuf,
     pub env: BTreeMap<String, String>,
+    /// PowerShell 命令前的准备语句（POSIX 工具别名），其他 shell 为空
+    pub prelude: String,
+    /// 要写入命令标准输入的数据；有数据时不使用预热 shell（它的 stdin 用来接收任务）
+    pub stdin: Option<Vec<u8>>,
 }
 
 /// 所有命令共用的环境：尽量让工具以非交互、无颜色、无分页的方式运行。
@@ -95,8 +102,19 @@ pub(super) fn apply_base_env(c: &mut Command) {
 
 /// 启动命令：优先使用预热 shell，否则冷启动。返回子进程以及是否用了预热 shell。
 pub(super) fn spawn(ctx: &Ctx, p: &mut Prepared) -> std::io::Result<(Child, bool)> {
+    if let Some(data) = p.stdin.take() {
+        p.command.stdin(Stdio::piped());
+        let mut child = p.command.spawn()?;
+        if let Some(mut si) = child.stdin.take() {
+            // 单独线程写入：命令不读 stdin 时写满管道会阻塞；写完（或命令退出）即关闭，命令读到 EOF
+            thread::spawn(move || {
+                let _ = si.write_all(&data);
+            });
+        }
+        return Ok((child, false));
+    }
     if let Some(mut child) = ctx.st.warm.take(p.shell) {
-        let payload = platform::warm_payload(&p.cwd, &p.env, &p.cmd);
+        let payload = platform::warm_payload(&p.cwd, &p.env, &p.cmd, &p.prelude);
         let sent = child
             .stdin
             .take()
@@ -152,14 +170,36 @@ pub(super) fn prepare(
         .timeout_secs
         .unwrap_or(default_timeout)
         .clamp(1, max_timeout.max(1));
-    let mut command = platform::build_command(shell, &req.cmd)?;
+    let stdin = match &req.stdin_b64 {
+        None => None,
+        Some(b) => {
+            let data = crate::util::base64_decode(b)
+                .ok_or_else(|| AppError::bad_request("stdin_b64 is not valid Base64"))?;
+            let max = policy.max_write_kb * 1024;
+            if data.len() as u64 > max {
+                return Err(AppError::bad_request(format!(
+                    "stdin exceeds this peer's max_write_kb ({} KB); upload it with put and redirect the file in the command",
+                    policy.max_write_kb
+                )));
+            }
+            Some(data)
+        }
+    };
+    let prelude = if shell.is_powershell() {
+        ctx.st.execenv.prelude().to_string()
+    } else {
+        String::new()
+    };
+    let mut command = platform::build_command(shell, &req.cmd, &prelude)?;
     command
         .current_dir(&cwd.abs)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     apply_base_env(&mut command);
-    let mut env = req.env;
+    // 登录环境 / 新增 PATH / POSIX 工具在前，用户 --env 可以覆盖
+    let mut env = ctx.st.execenv.vars();
+    env.extend(req.env);
     // 禁止借道的调用方：放在用户 --env 之后，不能被覆盖或清空；同时进入预热 shell 的载荷
     env.retain(|k, _| !k.eq_ignore_ascii_case(crate::config::NO_RELAY_ENV));
     if ctx.no_relay {
@@ -176,6 +216,8 @@ pub(super) fn prepare(
         command,
         cwd: cwd.abs.clone(),
         env,
+        prelude,
+        stdin,
     })
 }
 

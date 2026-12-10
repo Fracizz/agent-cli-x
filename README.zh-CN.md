@@ -8,7 +8,7 @@
 
 ## 安装
 
-在调用端和目标主机上安装。发布页提供 Windows x64 和 Linux x64 的预编译二进制。解压后把可执行文件加入 PATH，例如 Windows 的用户 `%USERPROFILE%\bin` 或 Linux 的 `~/.local/bin`。
+在调用端和目标主机上安装。发布页提供 Windows x64、Linux x64 与 Linux ARM64（aarch64）的预编译二进制。解压后把可执行文件加入 PATH，例如 Windows 的用户 `%USERPROFILE%\bin` 或 Linux 的 `~/.local/bin`。
 
 源码安装需要 Rust 1.88 或更新版本。
 
@@ -54,9 +54,24 @@ agent-cli-x exec build-01 --cwd proj: cargo test
 | 读取文件的指定行 | `agent-cli-x read build-01 proj:Cargo.toml --lines 1:40` |
 | 按文件名查找 | `agent-cli-x find build-01 '*.rs' proj:` |
 | 将远端文件下载到本机 | `agent-cli-x get build-01 proj:Cargo.toml ./remote-Cargo.toml` |
+| 把本地目录增量同步到远端（只传有变化的文件） | `agent-cli-x sync build-01 ./web proj:web --delete` |
+| 在本机访问远端的开发服务 / 调试 / 数据库端口 | `agent-cli-x forward build-01 5173 -- curl -s http://127.0.0.1:5173/` |
+| 把本地文件作为远端命令的标准输入 | `agent-cli-x exec build-01 --stdin dump.sql "psql app"` |
 | 诊断本机服务与已登记的对端 | `agent-cli-x doctor` |
 
 路径用 `工作区名:相对路径`。使用 `exec --detach` 可运行后台任务，再通过 `job list`、`job logs` 或 `job kill` 管理。可用 `rollback` 撤销支持回滚的写入、编辑、上传与删除操作。完整语法见[命令参考](README.md#commands)。
+
+## 远程开发
+
+- **`sync`**：先发清单（路径、大小、sha256），对端比对后只上传新增或变化的文件；遵守 `.gitignore`（`--no-ignore` 关闭）与 `--exclude`，跳过 `.git` 和符号链接。`--delete` 删除本地已不存在的远端文件，但远端或本地 `.gitignore` 忽略的文件（构建产物、依赖目录）和受保护路径不删。上传与删除是同一次操作，`rollback <op_id>` 全部撤销；`--dry-run` 只看计划。
+- **`forward`**：本机 `127.0.0.1` 上的端口映射到对端回环地址上的端口，`PORT` 两端同号，`LOCAL:REMOTE` 换本机端口。带 `-- 命令` 时只在命令运行期间转发并透传退出码，否则一直转发到 Ctrl+C。对端默认允许（`exec` 本来也能访问这些端口），可用 `[policy] port_forward = false` 关闭；只能连对端回环地址。
+- **`exec --stdin`**：本地文件（`-` 为管道）作为远端命令的标准输入，最多 8 MB，不能与 `--detach` 同用。PowerShell 里用 `[Console]::In.ReadToEnd()` 读取。
+- **Windows 对端的 POSIX 命令**：`serve` 依次探测 WinuxCmd、uutils coreutils、busybox、Git for Windows（`usr\bin`）、MSYS2，默认（`posix_tools = "path"`）把目录追加到 `exec` 的 PATH 末尾，`grep`、`sed`、`head`、`tail`、`wc`、`xargs` 等可直接用，`ls`、`cat`、`rm`、`cp`、`mv`、`sort` 仍是 PowerShell 命令，`peer list` / `info` 显示 `pwsh+tools`。设为 `"full"` 后这些名字也指向 POSIX 程序（显示 `pwsh+posix`），cmdlet 仍可用全名调用。只有 `coreutils.exe` / `busybox.exe` 这类多调用程序时，会在 `~/.agent-cli-x/posix/` 为每个子命令建一次硬链接；`posix_dir` 可指定目录或程序。装好工具后重启 `serve`。
+- **bash**：Windows 上 `--shell bash` / `sh` 使用 Git Bash（或 MSYS2），不会用 `System32\bash.exe`（那是 WSL 启动器）。
+- **登录环境**（`login_env = true`，默认）：Linux 上 `serve` 启动后在后台运行一次登录 shell，把 `~/.profile`、`~/.bashrc` 里的 PATH（nvm、rustup、Go 等）交给 `exec`，systemd 启动的服务也能找到这些工具；Windows 上每次 `exec` 补上 `serve` 启动后才写进注册表的 PATH，之前 `exec` 里新装的工具无需重启即可使用。
+- `info` 列出对端已安装的常用开发工具（git、rg、python、node、cargo、go、docker 等）。
+
+详见 [Port forwarding](README.md#port-forwarding) 与 [Remote development on Windows](README.md#remote-development-on-windows)。
 
 ## 经对端下载（代理）
 
@@ -81,6 +96,7 @@ agent-cli-x proxy build-01 -- git clone https://github.com/owner/repo
 | `ls` | 500 条 / 60 KB 条目 JSON。用 `--offset` 分页，用 `--max` 调整条数 |
 | `find` | 按修改时间倒序，默认 200 条。缩小范围或调整 `--max` |
 | `grep` | 200 条匹配或文件 / 60 KB 条目 JSON（含上下文），单行 300 字符。可分页或用 `--glob` 缩小范围 |
+| `sync` | 总数之后最多列出 30 条变更路径（`+` 上传，`-` 删除）。同步前用 `--dry-run --json` 查看同一份计划 |
 
 Windows 桌面查看功能默认关闭。目标主机启用后，可只读列出窗口或捕获屏幕可见区域，常规截图预览最长边为 1600 像素、PNG 最多 1 MB。会话、权限和其他输出上限见[桌面查看](README.md#native-windows-desktop-observation)与[输出参考](README.md#output-limits)。
 

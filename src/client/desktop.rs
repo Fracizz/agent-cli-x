@@ -9,7 +9,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub fn upgrade_hint(mut error: AppError) -> AppError {
-    if error.code == "not_found" && error.message.contains("unknown endpoint") {
+    if matches!(error.code.as_str(), "not_found" | "unsupported")
+        && error.message.contains("unknown endpoint")
+    {
         error.message.push_str(
             "; this peer does not support desktop capture; upgrade its agent-cli-x binary first",
         );
