@@ -2,7 +2,7 @@
 
 Chinese version: [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md). Every release needs an entry in both files; the release workflow combines them into bilingual release notes.
 
-## Unreleased
+## 0.0.23
 
 - `sync <peer> <local-dir> <dest> [--delete] [--dry-run]`: incremental mirror of a local directory. A manifest (path, size, sha256) is compared on the peer and only new or changed files are uploaded; honors `.gitignore`, skips `.git`. `--delete` removes extra peer files except those ignored by either side's `.gitignore`; uploads and deletions are one operation for `rollback`. Lists at most 30 changed paths after the totals.
 - `forward <peer> <port|local:remote>... [-- <command>]`: reach TCP ports on the peer's loopback (dev servers, debuggers, databases) from `127.0.0.1` here, while a command runs or until stopped. On by default; the peer owner can refuse it with `[policy] port_forward = false`.
