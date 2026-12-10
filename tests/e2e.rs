@@ -158,9 +158,9 @@ fn setup_full(copy_bin: bool, replacements: &[(&str, &str)], serve_env: &[(&str,
     // free_port 释放端口后到 serve 绑定前，并行的其他测试可能占用同一端口；这时连接检查会连到别人的
     // serve。以本进程写入日志的 `serving (pid N)` 作为就绪信号，绑定失败（进程退出）就换端口重试。
     let mut listen = listen;
-    let mut attempts = 0;
+    let (mut attempts, mut busy) = (0, 0);
     let child = loop {
-        let mut child = Command::new(&server_bin)
+        let child = Command::new(&server_bin)
             .args(["serve", "--foreground"])
             .env("AGENT_CLI_X_HOME", &server_home)
             .env("AGENT_CLI_X_NO_UPDATE_CHECK", "1")
@@ -170,8 +170,17 @@ fn setup_full(copy_bin: bool, replacements: &[(&str, &str)], serve_env: &[(&str,
             .envs(serve_env.iter().copied())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+            .spawn();
+        // Linux：刚复制的程序可能仍被并行测试 fork 出的子进程持有写句柄（ETXTBSY），稍后重试
+        let mut child = match child {
+            Ok(c) => c,
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && busy < 20 => {
+                busy += 1;
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+            Err(e) => panic!("cannot start serve: {e}"),
+        };
         let ready = format!("serving (pid {})", child.id());
         let deadline = Instant::now() + Duration::from_secs(10);
         let started = loop {
@@ -2828,7 +2837,7 @@ fn remote_dev_stdin_sync_forward() {
         text(&o)
     );
 
-    // 改一个、删一个；远端多出的文件 --delete 删除，远端被忽略的构建产物保留
+    // 改一个、删一个：本地删掉的 --delete 跟着删；对端新建的文件和被忽略的构建产物保留
     fs::write(local.join("src/a.rs"), "a2").unwrap();
     fs::remove_file(local.join("src/b.rs")).unwrap();
     fs::write(local.join(".gitignore"), "node_modules/\ntarget/\n").unwrap();
@@ -2839,26 +2848,93 @@ fn remote_dev_stdin_sync_forward() {
     assert_eq!(o.status.code(), Some(0), "{}", text(&o));
     let v = json_of(&o);
     assert_eq!(v["uploaded"], 2, "{v}");
-    assert_eq!(v["deleted"], 2, "{v}");
-    assert_eq!(
-        fs::read_to_string(env.ws.join("web/src/a.rs")).unwrap(),
-        "a2"
-    );
+    assert_eq!(v["deleted"], 1, "{v}");
+    assert_eq!(v["ahead"], serde_json::json!(["src/extra.rs"]), "{v}");
+    let op = v["op_id"].as_str().unwrap().to_string();
+    let read = |p: &Path| fs::read_to_string(p).unwrap();
+    assert_eq!(read(&env.ws.join("web/src/a.rs")), "a2");
     assert!(!env.ws.join("web/src/b.rs").exists());
-    assert!(!env.ws.join("web/src/extra.rs").exists());
+    assert!(
+        env.ws.join("web/src/extra.rs").exists(),
+        "对端新建的文件不应删除"
+    );
     assert!(
         env.ws.join("web/target/out.bin").exists(),
         "本地忽略的目录不应删除"
     );
-    // 一次回滚撤销全部上传与删除
-    let op = v["op_id"].as_str().unwrap().to_string();
+    // --pull 取回对端的改动（被忽略的 target/ 不取）
+    let o = run(c, &["sync", "b", &l, "proj:web", "--pull"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    assert!(text(&o).contains("1 downloaded"), "{}", text(&o));
+    assert_eq!(read(&local.join("src/extra.rs")), "x");
+    assert!(!local.join("target").exists());
+    // 只有一侧改过：推送不覆盖对端的改动，提示用 --pull
+    fs::write(env.ws.join("web/src/extra.rs"), "x2").unwrap();
+    let o = run(c, &["sync", "b", &l, "proj:web"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    assert!(text(&o).contains("--pull"), "{}", text(&o));
+    assert_eq!(read(&env.ws.join("web/src/extra.rs")), "x2");
+    // 两侧都改过：冲突，什么都不改（退出码 105）；dry run 列出冲突
+    fs::write(local.join("src/extra.rs"), "x-local").unwrap();
+    let o = run(c, &["sync", "b", &l, "proj:web"]);
+    assert_eq!(o.status.code(), Some(105), "{}", text(&o));
+    assert!(
+        text(&o).contains("src/extra.rs (changed on both sides)"),
+        "{}",
+        text(&o)
+    );
+    assert_eq!(read(&env.ws.join("web/src/extra.rs")), "x2");
+    let o = run(c, &["sync", "b", &l, "proj:web", "--pull", "--dry-run"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    assert!(text(&o).contains("! src/extra.rs"), "{}", text(&o));
+    // --pull --force 以对端为准，本地被覆盖的文件有备份
+    let o = run(
+        c,
+        &["sync", "--json", "b", &l, "proj:web", "--pull", "--force"],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    let v = json_of(&o);
+    assert_eq!(read(&local.join("src/extra.rs")), "x2");
+    let backup = Path::new(v["backup"].as_str().unwrap()).join("src/extra.rs");
+    assert_eq!(read(&backup), "x-local");
+    let o = run(c, &["sync", "b", &l, "proj:web"]);
+    assert!(text(&o).contains("up to date"), "{}", text(&o));
+    // 一次回滚撤销那次推送的全部上传与删除
     let o = run(c, &["rollback", "b", &op]);
     assert_eq!(o.status.code(), Some(0), "{}", text(&o));
-    assert_eq!(
-        fs::read_to_string(env.ws.join("web/src/a.rs")).unwrap(),
-        "a1"
+    assert_eq!(read(&env.ws.join("web/src/a.rs")), "a1");
+    assert!(env.ws.join("web/src/b.rs").exists());
+    // exec --out：stdout 完整写入本地文件，屏幕上只有一行汇总
+    let out = base.join("out.txt");
+    let o = run(
+        c,
+        &[
+            "exec",
+            "b",
+            "--out",
+            &out.display().to_string(),
+            "echo one; echo two",
+        ],
     );
-    assert!(env.ws.join("web/src/extra.rs").exists());
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    assert!(o.stdout.is_empty(), "{}", text(&o));
+    assert!(text(&o).contains("(2 lines"), "{}", text(&o));
+    assert_eq!(read(&out).lines().collect::<Vec<_>>(), ["one", "two"]);
+    let o = run(
+        c,
+        &[
+            "exec",
+            "--json",
+            "b",
+            "--out",
+            &out.display().to_string(),
+            "echo three",
+        ],
+    );
+    let v = json_of(&o);
+    assert_eq!(v["out_lines"], 1, "{v}");
+    assert_eq!(v["stdout"], "", "{v}");
+    assert_eq!(read(&out).trim(), "three");
     // 黑名单里的文件跳过并报告；目标目录本身无权限时直接拒绝（docs 只读）
     fs::write(local.join(".env"), "K=V").unwrap();
     let o = run(c, &["sync", "b", &l, "proj:web"]);

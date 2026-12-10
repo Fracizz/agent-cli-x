@@ -2,6 +2,14 @@
 
 Chinese version: [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md). Every release needs an entry in both files; the release workflow combines them into bilingual release notes.
 
+## 0.0.24
+
+- `sync --pull`: bring a peer directory's changes back into the local directory (only changed files; replaced or deleted local files are backed up in `~/.agent-cli-x/sync-backup/` for 7 days).
+- `sync` remembers each sync and compares three ways: a file changed only on the receiving side is left alone and reported, a file changed on both sides is a conflict (exit 105, nothing is changed). `--force` makes the receiving side match the sending side. Peers before 0.0.24 still accept plain pushes, with a hint that they can't detect their own changes.
+- `exec --out <file>`: the command's stdout goes completely into a local file (no head/tail cut) and only a one-line summary is printed, e.g. `exec B --out fix.patch "git diff"`.
+- `info` lists AI coding CLIs (`codex`, `claude`, `gemini`); README describes delegating a task to an agent on a peer.
+- The agent guide (`SKILL.md`) is shorter: about 4KB instead of 7KB.
+
 ## 0.0.23
 
 - `sync <peer> <local-dir> <dest> [--delete] [--dry-run]`: incremental mirror of a local directory. A manifest (path, size, sha256) is compared on the peer and only new or changed files are uploaded; honors `.gitignore`, skips `.git`. `--delete` removes extra peer files except those ignored by either side's `.gitignore`; uploads and deletions are one operation for `rollback`. Lists at most 30 changed paths after the totals.

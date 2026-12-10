@@ -26,6 +26,10 @@ const DEV_TOOLS: &[&[&str]] = &[
     &["make"],
     &["docker"],
     &["kubectl"],
+    // 能接收委派任务的 AI 编程 CLI
+    &["codex"],
+    &["claude"],
+    &["gemini"],
 ];
 
 /// Windows exec 中 POSIX 工具的用法（`policy.posix_tools`）。

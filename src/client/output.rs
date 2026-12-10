@@ -295,9 +295,15 @@ pub struct ExecOutput {
     full_omitted_lines: usize,
     log: Option<File>,
     log_path: PathBuf,
+    /// 附加到 JSON 结果的字段（如 exec --out 的文件信息）
+    extra: serde_json::Map<String, Value>,
 }
 
 impl ExecOutput {
+    pub fn set_extra(&mut self, key: &str, v: Value) {
+        self.extra.insert(key.to_string(), v);
+    }
+
     pub fn new(json: bool, full: bool, peer: &str) -> Self {
         let dir = config::home_dir().join("logs");
         let _ = fs::create_dir_all(&dir);
@@ -319,6 +325,7 @@ impl ExecOutput {
             full_omitted_lines: 0,
             log,
             log_path,
+            extra: serde_json::Map::new(),
         }
     }
 
@@ -383,15 +390,16 @@ impl ExecOutput {
                     self.json_out.push_str(&text);
                 }
             }
-            println!(
-                "{}",
-                json!({
-                    "exit_code": code, "timed_out": timed_out, "ms": exit["ms"],
-                    "stdout": self.json_out, "stderr": self.json_err, "truncated": truncated,
-                    "omitted_lines": omitted, "omitted_bytes": omitted_bytes,
-                    "log": truncated.then_some(log_str),
-                })
-            );
+            let mut v = json!({
+                "exit_code": code, "timed_out": timed_out, "ms": exit["ms"],
+                "stdout": self.json_out, "stderr": self.json_err, "truncated": truncated,
+                "omitted_lines": omitted, "omitted_bytes": omitted_bytes,
+                "log": truncated.then_some(log_str),
+            });
+            if let Some(o) = v.as_object_mut() {
+                o.extend(std::mem::take(&mut self.extra));
+            }
+            println!("{v}");
         } else {
             if truncated {
                 eprintln!("\n{}", omit_note(omitted, omitted_bytes, Some(&log_str)));
@@ -612,6 +620,7 @@ mod tests {
             full_omitted_lines: 0,
             log: Some(log),
             log_path: log_path.clone(),
+            extra: serde_json::Map::new(),
         };
         let text = "x".repeat(5000) + "\n";
         output.feed(false, &text);

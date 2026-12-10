@@ -18,7 +18,8 @@ agent-cli-x 的主要使用者是 AI agent，它的每一行输出都会进入�
   | `ls` | 500 条 / 60KB 条目 JSON（`--max` / `--offset`） | `src/cli.rs` / `src/server/fs.rs` |
 | `find` | 200 条（`--max`），按修改时间倒序 | `src/server/fs.rs` |
   | `grep` | 200 条匹配或文件 / 60KB 条目 JSON（含上下文）、单行 300 字符（`--max` / `--offset`） | `src/server/fs.rs` |
-  | `sync` 变更列表 | 30 条（总数完整给出） | `src/client/transfer.rs` `SYNC_LIST` |
+  | `sync` 变更列表 / 冲突 | 各 30 条（总数完整给出） | `src/client/transfer.rs` `SYNC_LIST` |
+  | `sync` 保持不动 / 无权限的文件 | 各 10 个文件名（另给总数） | `src/client/transfer.rs` `SYNC_AHEAD_LIST` |
 
 - `desktop windows` 默认 50 条 / 32KB 条目 JSON、标题 200 字符（`--max` / `--offset` / `--full`）；`desktop screenshot` 默认最长边 1600 像素 / 1MB PNG，`--full` 仍限制 64M 像素 / 32MB。
 

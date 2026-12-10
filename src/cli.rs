@@ -167,6 +167,9 @@ enum Cmd {
         /// Feed a local file (`-` = this stdin) to the remote command's stdin (max 8MB; not with --detach)
         #[arg(long, value_name = "FILE", conflicts_with = "detach")]
         stdin: Option<PathBuf>,
+        /// Write the command's stdout to this local file instead of the screen (full text, not truncated; overwrites); stderr stays bounded
+        #[arg(long, value_name = "FILE", conflicts_with = "detach")]
+        out: Option<PathBuf>,
         /// Command to run (multiple args are joined by spaces)
         #[arg(
             required_unless_present = "script",
@@ -202,9 +205,9 @@ Only programs honoring HTTP_PROXY/HTTPS_PROXY use it (npm, pnpm, pip, uv, cargo,
         #[arg(last = true)]
         command: Vec<String>,
     },
-    /// Mirror a local dir into a peer dir: uploads only new/changed files (sha256), --delete removes extras
+    /// Sync a local dir with a peer dir: only new/changed files (sha256); --pull brings the peer's changes back
     #[command(
-        after_help = "Example: agent-cli-x sync B ./web proj:web --delete\nHonors local .gitignore (--no-ignore to include ignored files), skips .git and symlinks. --delete only touches files the peer's .gitignore doesn't ignore; deletions are backed up (rollback <op_id>)."
+        after_help = "Examples: agent-cli-x sync B ./web proj:web --delete      (push)\n          agent-cli-x sync B ./web proj:web --pull        (bring back what changed on B)\nRemembers the last sync: a file changed only on the other side is left alone (reported), one changed on both sides is a conflict (exit 105, nothing changed). --force ignores that record and makes the receiving side match the sending side.\nHonors local .gitignore (--no-ignore to include ignored files), skips .git and symlinks. --delete only touches files the peer's .gitignore doesn't ignore. Pushed changes undo with rollback <op_id>; pulled-over local files are backed up in ~/.agent-cli-x/sync-backup/."
     )]
     Sync {
         peer: String,
@@ -215,7 +218,7 @@ Only programs honoring HTTP_PROXY/HTTPS_PROXY use it (npm, pnpm, pip, uv, cargo,
         /// Files/dirs to exclude, repeatable
         #[arg(long)]
         exclude: Vec<String>,
-        /// Delete remote files that don't exist locally
+        /// Delete files on the receiving side that the sending side doesn't have
         #[arg(long)]
         delete: bool,
         /// Only show what would change
@@ -224,6 +227,12 @@ Only programs honoring HTTP_PROXY/HTTPS_PROXY use it (npm, pnpm, pip, uv, cargo,
         /// Include files ignored by .gitignore
         #[arg(long)]
         no_ignore: bool,
+        /// Reverse direction: bring the peer's changes into the local dir
+        #[arg(long)]
+        pull: bool,
+        /// Ignore the last-sync record: make the receiving side match the sending side (overwrites its changes)
+        #[arg(long)]
+        force: bool,
     },
     /// List a directory (honors .gitignore, hides denied paths)
     Ls {
@@ -888,16 +897,18 @@ pub fn run() -> Result<i32> {
             delete,
             dry_run,
             no_ignore,
+            pull,
+            force,
         } => {
-            let v = client::transfer::sync(
-                &Client::load(&peer)?,
-                &local,
-                &dest,
-                &exclude,
+            let opts = client::transfer::SyncOpts {
+                exclude: &exclude,
                 delete,
                 dry_run,
                 no_ignore,
-            )?;
+                pull,
+                force,
+            };
+            let v = client::transfer::sync(&Client::load(&peer)?, &local, &dest, &opts)?;
             print_sync(&peer, &v, json);
             Ok(0)
         }
@@ -911,6 +922,7 @@ pub fn run() -> Result<i32> {
             full,
             script,
             stdin,
+            out,
             command,
         } => {
             let dash = |p: &Option<PathBuf>| p.as_ref().is_some_and(|f| f.as_os_str() == "-");
@@ -928,8 +940,10 @@ pub fn run() -> Result<i32> {
                 body["stdin_b64"] = json!(util::base64(&stdin_bytes(f)?));
             }
             if multi::is_multi(&peer) {
-                if detach {
-                    return Err(AppError::bad_request("--detach works with one peer only"));
+                if detach || out.is_some() {
+                    return Err(AppError::bad_request(
+                        "--detach and --out work with one peer only",
+                    ));
                 }
                 let peers = multi::resolve(&peer)?;
                 return Ok(multi::exec_many(&peers, &body, timeout, full, json));
@@ -937,7 +951,7 @@ pub fn run() -> Result<i32> {
             if detach {
                 start_job(&peer, &body, json)
             } else {
-                exec(&peer, &body, timeout, full, json)
+                exec(&peer, &body, timeout, full, json, out.as_deref())
             }
         }
         Cmd::Job(j) => job(j, json),
@@ -2317,15 +2331,43 @@ fn stdin_bytes(f: &std::path::Path) -> Result<Vec<u8>> {
     Ok(data)
 }
 
-fn exec(peer: &str, body: &Value, timeout: Option<u64>, full: bool, json: bool) -> Result<i32> {
+/// `out_file`：stdout 完整写入该本地文件（不进上下文），结束时只报告字节数与行数。
+fn exec(
+    peer: &str,
+    body: &Value,
+    timeout: Option<u64>,
+    full: bool,
+    json: bool,
+    out_file: Option<&std::path::Path>,
+) -> Result<i32> {
     let client = Client::load(peer)?;
     // 读超时要覆盖远端命令的最长运行时间
     let read_timeout = Duration::from_secs(timeout.unwrap_or(3600) + 60);
     let mut out = ExecOutput::new(json, full, peer);
     let mut exit: Option<Value> = None;
+    let mut file = match out_file {
+        Some(p) => Some(std::io::BufWriter::new(std::fs::File::create(p).map_err(
+            |e| AppError::io(format!("cannot create {}: {e}", p.display())),
+        )?)),
+        None => None,
+    };
+    let (mut bytes, mut lines, mut last) = (0u64, 0u64, b'\n');
     client.stream(multi::exec_path(body), body, read_timeout, |v| {
         match v["t"].as_str() {
-            Some("out") => out.feed(false, v["d"].as_str().unwrap_or_default()),
+            Some("out") => {
+                let d = v["d"].as_str().unwrap_or_default();
+                match file.as_mut() {
+                    Some(f) => {
+                        std::io::Write::write_all(f, d.as_bytes())?;
+                        bytes += d.len() as u64;
+                        lines += d.matches('\n').count() as u64;
+                        if let Some(b) = d.as_bytes().last() {
+                            last = *b;
+                        }
+                    }
+                    None => out.feed(false, d),
+                }
+            }
             Some("err") => out.feed(true, v["d"].as_str().unwrap_or_default()),
             Some("exit") => exit = Some(v),
             _ => {}
@@ -2334,7 +2376,27 @@ fn exec(peer: &str, body: &Value, timeout: Option<u64>, full: bool, json: bool) 
     })?;
     let exit = exit
         .ok_or_else(|| AppError::connect("Connection lost before the exit code arrived (command may still be running on the peer)"))?;
-    Ok(out.finish(&exit))
+    let mut summary = None;
+    if let (Some(mut f), Some(p)) = (file, out_file) {
+        std::io::Write::flush(&mut f)?;
+        if last != b'\n' {
+            lines += 1;
+        }
+        let path = dunce::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        out.set_extra("out", json!(path.to_string_lossy()));
+        out.set_extra("out_bytes", json!(bytes));
+        out.set_extra("out_lines", json!(lines));
+        summary = Some(format!(
+            "[agent-cli-x: stdout → {} ({lines} lines, {})]",
+            path.display(),
+            human_size(bytes)
+        ));
+    }
+    let code = out.finish(&exit);
+    if let (Some(s), false) = (summary, json) {
+        eprintln!("{s}");
+    }
+    Ok(code)
 }
 
 fn start_job(peer: &str, body: &Value, json: bool) -> Result<i32> {
@@ -2945,55 +3007,91 @@ fn print_toolchain(name: &str, v: &Value) {
     }
 }
 
-/// sync 结果：一行摘要，列出最多 SYNC_LIST 条变更（+ 上传，- 删除）。
+/// sync 结果：一行摘要，列出最多 SYNC_LIST 条变更（+ 写入，- 删除）；
+/// 另一侧较新而未动的文件、冲突（dry run）、无权限的文件在 stderr 提示。
 fn print_sync(peer: &str, v: &Value, json: bool) {
     if json {
         println!("{v}");
         return;
     }
+    let pull = v["pull"] == true;
     let dry = v["dry_run"] == true;
-    let (up, del) = (
-        v["uploaded"].as_u64().unwrap_or(0),
-        v["deleted"].as_u64().unwrap_or(0),
+    let n = |k: &str| v[k].as_u64().unwrap_or(0);
+    let (sent, del) = (
+        n(if pull { "downloaded" } else { "uploaded" }),
+        n("deleted"),
     );
-    let bytes = human_size(v["bytes"].as_u64().unwrap_or(0));
-    let dest = v["dest"].as_str().unwrap_or_default();
-    let unchanged = v["unchanged"].as_u64().unwrap_or(0);
-    if up == 0 && del == 0 {
-        println!("{dest} is up to date ({unchanged} files unchanged)");
-    } else if dry {
-        println!("Would upload {up} files ({bytes}), delete {del} in {dest}; {unchanged} unchanged (dry run)");
+    let bytes = human_size(n("bytes"));
+    let unchanged = n("unchanged");
+    let (target, verb, verb_past) = if pull {
+        (
+            v["local"].as_str().unwrap_or_default(),
+            "download",
+            "downloaded",
+        )
     } else {
-        println!("Synced {dest}: {up} uploaded ({bytes}), {del} deleted, {unchanged} unchanged");
+        (v["dest"].as_str().unwrap_or_default(), "upload", "uploaded")
+    };
+    if sent == 0 && del == 0 {
+        println!("{target} is up to date ({unchanged} files unchanged)");
+    } else if dry {
+        println!("Would {verb} {sent} files ({bytes}), delete {del} in {target}; {unchanged} unchanged (dry run)");
+    } else {
+        println!(
+            "Synced {target}: {sent} {verb_past} ({bytes}), {del} deleted, {unchanged} unchanged"
+        );
     }
     for c in v["changed"].as_array().into_iter().flatten() {
         println!("{}", c.as_str().unwrap_or_default().escape_debug());
     }
-    let omitted = v["changed_omitted"].as_u64().unwrap_or(0);
+    let omitted = n("changed_omitted");
     if omitted > 0 {
         println!("... {omitted} more (all of them: --dry-run --json before syncing)");
     }
     if let Some(op) = v["op_id"].as_str() {
         println!("  op_id={op} (undo: agent-cli-x rollback {peer} {op})");
     }
-    if let Some(n) = v["denied_count"].as_u64() {
-        let list: Vec<&str> = v["denied"]
+    if let Some(dir) = v["backup"].as_str() {
+        println!("  replaced/deleted local files backed up in {dir}");
+    }
+    let names = |k: &str| -> String {
+        let list: Vec<&str> = v[k]
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(|x| x.as_str())
             .collect();
+        let more = n(&format!("{k}_count")) as usize > list.len();
+        format!("{}{}", list.join(", "), if more { ", ..." } else { "" })
+    };
+    if let Some(c) = v["conflicts_count"].as_u64() {
+        println!("{c} conflicts (changed on both sides; a real sync stops with exit 105):");
+        for x in v["conflicts"].as_array().into_iter().flatten() {
+            println!("! {}", x.as_str().unwrap_or_default().escape_debug());
+        }
+    }
+    if let Some(c) = v["ahead_count"].as_u64() {
+        if pull {
+            eprintln!("[agent-cli-x: left {c} local changes alone (newer here; push them with sync without --pull): {}]", names("ahead"));
+        } else {
+            eprintln!("[agent-cli-x: left {c} files alone that changed on the peer since the last sync (bring them here with --pull, or overwrite with --force): {}]", names("ahead"));
+        }
+    }
+    if let Some(c) = v["denied_count"].as_u64() {
+        let what = if pull { "reading" } else { "writing" };
         eprintln!(
-            "[agent-cli-x: skipped {n} files the peer's path rules don't allow writing: {}{}]",
-            list.join(", "),
-            if n as usize > list.len() { ", ..." } else { "" }
+            "[agent-cli-x: skipped {c} files the peer's path rules don't allow {what}: {}]",
+            names("denied")
         );
     }
-    if let Some(n) = v["delete_denied"].as_u64() {
-        eprintln!("[agent-cli-x: kept {n} remote files that path rules don't allow deleting]");
+    if let Some(c) = v["delete_denied"].as_u64() {
+        eprintln!("[agent-cli-x: kept {c} remote files that path rules don't allow deleting]");
     }
-    if let Some(n) = v["skipped_symlinks"].as_u64() {
-        eprintln!("[agent-cli-x: skipped {n} symlinks]");
+    if let Some(c) = v["skipped_symlinks"].as_u64() {
+        eprintln!("[agent-cli-x: skipped {c} symlinks]");
+    }
+    if v["old_peer"] == true {
+        eprintln!("[agent-cli-x: peer {peer} can't detect files changed on its side, so they may be overwritten; run `agent-cli-x upgrade {peer}`]");
     }
 }
 

@@ -81,6 +81,7 @@ Each host can run the same binary as a client and server. Pairing authorises a c
 | `desktop screenshot <peer> [--window foreground\|ID\|--screen\|--region X,Y,W,H] [--out local.png]` | native PNG capture, automatically downloaded to this machine; foreground window by default |
 | `exec <peer> [--cwd] [--shell] [--timeout] [--env K=V] <cmd>` | run a command, streamed; `A,B` or `@all` runs on several peers in parallel |
 | `exec <peer> --script <file>` | run the contents of a local script file (`-` = stdin) with the peer's shell: no nested quoting; CRLF and BOM are normalized |
+| `exec <peer> --out <file> <cmd>` | write the command's stdout to a local file instead of the screen, complete (no head/tail cut); only a summary line (lines, bytes) is printed, stderr stays bounded. For diffs and generated text (`exec dev --out fix.patch "git diff"`); binary files belong to `get`. Overwrites the file; not with `--detach` or several peers |
 | `exec <peer> --stdin <file> <cmd>` | feed a local file (`-` = this process's stdin) to the remote command's stdin, e.g. `exec db --stdin dump.sql "psql app"`; at most 8MB and the peer's `max_write_kb`; not with `--detach`. Without it the command's stdin is empty. In PowerShell read it with `[Console]::In.ReadToEnd()` (`$input` stays empty) |
 | `upgrade <peer> [--binary <file> \| --latest] [--force]` | replace the peer's binary and restart its `serve` (`A,B` / `@all` allowed); `--latest` downloads the newest GitHub release for the peer's OS/arch (sha256-checked, cached in `~/.agent-cli-x/downloads/`) and skips peers already on it |
 | `self-update [--check]` | replace this machine's binary with the latest GitHub release (`--check` only compares versions); a running local `serve` keeps the old version until restarted |
@@ -92,7 +93,7 @@ Each host can run the same binary as a client and server. Pairing authorises a c
 | `rm <peer> <path> [-r] [--permanent]` | delete a file or directory: moved to the peer's recycle bin by default (undo with `rollback`); `--permanent` deletes for good |
 | `purge <peer> <op_id>` | permanently remove what an operation left behind (its recycle-bin entries and backups) to free space; it can no longer be rolled back |
 | `put <peer> <local> <dest>` / `get <peer> <src> <local>` | transfer files or directories (`--exclude`) |
-| `sync <peer> <local-dir> <dest> [--delete] [--dry-run]` | mirror a local directory into a peer directory: sends a manifest (path, size, sha256), the peer compares and only new or changed files are uploaded. Honors `.gitignore` (`--no-ignore` to include ignored files) and `--exclude`, skips `.git` and symlinks. `--delete` removes peer files that no longer exist locally, except files ignored by the peer's or the local `.gitignore` (build output, dependencies) and denied paths. Uploads and deletions form one operation: `rollback <op_id>` undoes all of it. Files the peer's path rules don't allow are skipped and listed |
+| `sync <peer> <local-dir> <dest> [--pull] [--delete] [--dry-run] [--force]` | keep a local directory and a peer directory in step: sends a manifest (path, size, sha256) and only new or changed files move. Pushes by default; `--pull` brings the peer's changes into the local directory. Honors `.gitignore` (`--no-ignore` to include ignored files) and `--exclude`, skips `.git` and symlinks. Each sync is remembered (`~/.agent-cli-x/sync/`), so the next one is a three-way comparison: a file changed only on the receiving side is left alone and reported, a file changed on both sides is a conflict (exit 105, nothing is changed). `--delete` removes files the sending side no longer has, except files ignored by either side's `.gitignore` and files created on the receiving side since the last sync. `--force` ignores the record and makes the receiving side match the sending side. Pushed changes form one operation (`rollback <op_id>`); local files a pull replaces or deletes are copied to `~/.agent-cli-x/sync-backup/` (kept 7 days). Files the peer's path rules don't allow are skipped and listed |
 | `cp <src-peer> <src> <dst-peer> <dest>` | copy between two peers: streamed through this machine without touching its disk (`--exclude`; undo on the destination with `rollback`). The destination needs 0.0.4+; with an older one it falls back to a temporary local copy that is deleted afterwards |
 | `rollback <peer> <op_id>` | undo a write/edit/put/rm |
 | `proxy <peer> -- <command>` | run a **local** command with its HTTP(S) downloads going out through the peer; see [Network proxy](#network-proxy) |
@@ -117,7 +118,7 @@ The same data budgets apply to ordinary output and JSON. JSON escaping, metadata
 | `ls` | 500 entries; up to 60KB of serialized entries, reserving space for metadata within 64KB | `--offset N` / JSON `next_offset`; `--max` changes the entry count |
 | `find` | 200 paths, newest first; scan stops after 100000 matches (`total_capped`) | Narrow the pattern/dir or raise `--max` |
 | `grep` | 200 matches (files with `-l`/`-c`) / 300 characters per line; up to 60KB of serialized entries including `-C/-A/-B` context lines | Same pagination as `ls`; narrow with `--glob` |
-| `sync` | Lists 30 changed paths (`+` upload, `-` delete) after the totals | `--dry-run --json` before syncing shows the same plan; totals are always complete |
+| `sync` | Lists 30 changed paths (`+` written, `-` deleted) and 30 conflicts after the totals; files left alone and skipped files: 10 names each, plus counts | `--dry-run --json` before syncing shows the same plan; totals are always complete |
 | `desktop windows` | 50 windows / 32KB of entries; titles clipped to 200 characters | `--offset` / `next_offset`, `--max`; `--full` preserves titles and raises the page byte cap to 8MB, while `--max` still applies |
 | `desktop screenshot` | PNG preview: longest edge <=1600 pixels and <=1MB; shrinks further if needed | `--max-edge N`, a smaller `--region`, or `--full` for original pixels (hard cap 64M pixels / 32MB PNG) |
 
@@ -193,6 +194,24 @@ AI agents mostly write POSIX commands. On a Windows peer, `exec` defaults to Pow
 - **Fresh PATH.** With `login_env = true` (default) every `exec` appends PATH entries that were added to the registry after `serve` started, so tools installed by an earlier `exec` (winget, scoop, installers) are found without a restart.
 
 On Linux, `login_env = true` makes `serve` run the user's login shell once in the background at startup (`$SHELL -l -i`, 10 s limit) and gives `exec` its environment: PATH from `~/.profile` / `~/.bashrc` (nvm, rustup, Go, pyenv), so a `serve` started by systemd finds the same tools as an SSH session. Variables that `serve` sets itself and `--env` still win. If the shell fails, `info` reports it and `exec` keeps the service environment.
+
+### Delegating work to an agent on a peer
+
+A peer with an AI coding CLI (`info` lists `codex`, `claude`, `gemini`) can take a self-contained task while this machine's agent keeps only the brief, the answer and the diff in its context. The other agent's tokens are billed to its own account.
+
+```bash
+agent-cli-x sync dev . home:code/app --delete              # push the current tree
+agent-cli-x exec dev --detach --cwd home:code/app --script task.sh
+#   task.sh: codex exec -s workspace-write -o .agent-answer.md "<task>" > .agent.log 2>&1
+agent-cli-x job logs dev <id> --follow                     # wait; prints only head/tail
+agent-cli-x read dev home:code/app/.agent-answer.md        # the agent's short answer
+agent-cli-x exec dev --cwd home:code/app --out task.patch "git diff"   # review the change locally
+agent-cli-x sync dev . home:code/app --pull                # bring it back
+```
+
+- Write the brief so it stands alone: the remote agent doesn't see this conversation. Ask for a short final answer in a file instead of reading its log.
+- Sandboxed agents often have no network: build or fetch dependencies on the peer first.
+- Pull before pushing again. If both sides changed a file, `sync` stops with 105 instead of overwriting either version.
 
 ## Multiple machines
 

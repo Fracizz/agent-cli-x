@@ -55,6 +55,7 @@ agent-cli-x exec build-01 --cwd proj: cargo test
 | 按文件名查找 | `agent-cli-x find build-01 '*.rs' proj:` |
 | 将远端文件下载到本机 | `agent-cli-x get build-01 proj:Cargo.toml ./remote-Cargo.toml` |
 | 把本地目录增量同步到远端（只传有变化的文件） | `agent-cli-x sync build-01 ./web proj:web --delete` |
+| 把远端的改动取回本地 | `agent-cli-x sync build-01 ./web proj:web --pull` |
 | 在本机访问远端的开发服务 / 调试 / 数据库端口 | `agent-cli-x forward build-01 5173 -- curl -s http://127.0.0.1:5173/` |
 | 把本地文件作为远端命令的标准输入 | `agent-cli-x exec build-01 --stdin dump.sql "psql app"` |
 | 诊断本机服务与已登记的对端 | `agent-cli-x doctor` |
@@ -63,7 +64,9 @@ agent-cli-x exec build-01 --cwd proj: cargo test
 
 ## 远程开发
 
-- **`sync`**：先发清单（路径、大小、sha256），对端比对后只上传新增或变化的文件；遵守 `.gitignore`（`--no-ignore` 关闭）与 `--exclude`，跳过 `.git` 和符号链接。`--delete` 删除本地已不存在的远端文件，但远端或本地 `.gitignore` 忽略的文件（构建产物、依赖目录）和受保护路径不删。上传与删除是同一次操作，`rollback <op_id>` 全部撤销；`--dry-run` 只看计划。
+- **`sync`**：先发清单（路径、大小、sha256），只传新增或变化的文件；默认推送到对端，`--pull` 把对端的改动取回本地。遵守 `.gitignore`（`--no-ignore` 关闭）与 `--exclude`，跳过 `.git` 和符号链接。每次同步都会记录在 `~/.agent-cli-x/sync/`，下次按三方比对：只在接收一侧改过的文件保持不动并提示，两侧都改过的是冲突（退出码 105，什么都不改）；`--force` 不看记录，让接收一侧与发送一侧一致。`--delete` 删除发送一侧已没有的文件，但任一侧 `.gitignore` 忽略的、接收一侧上次同步后新建的不删。推送是同一次操作，`rollback <op_id>` 全部撤销；取回时被覆盖或删除的本地文件备份在 `~/.agent-cli-x/sync-backup/`（保留 7 天）。`--dry-run` 只看计划。
+- **`exec --out <文件>`**：stdout 完整写入本地文件（不截头尾），屏幕上只有一行汇总，适合取 `git diff` 补丁或生成的文本。
+- **委派给对端的 AI**：对端装有 codex / claude / gemini 时（`info` 会列出），可以 `sync` 过去，`exec --detach --script` 运行它，读它写在文件里的结论，`exec --out` 取 diff 审阅，再 `sync --pull` 取回。本机上下文只有任务说明、结论和 diff，对方的 token 记在它自己的账号上。详见 [Delegating work to an agent on a peer](README.md#delegating-work-to-an-agent-on-a-peer)。
 - **`forward`**：本机 `127.0.0.1` 上的端口映射到对端回环地址上的端口，`PORT` 两端同号，`LOCAL:REMOTE` 换本机端口。带 `-- 命令` 时只在命令运行期间转发并透传退出码，否则一直转发到 Ctrl+C。对端默认允许（`exec` 本来也能访问这些端口），可用 `[policy] port_forward = false` 关闭；只能连对端回环地址。
 - **`exec --stdin`**：本地文件（`-` 为管道）作为远端命令的标准输入，最多 8 MB，不能与 `--detach` 同用。PowerShell 里用 `[Console]::In.ReadToEnd()` 读取。
 - **Windows 对端的 POSIX 命令**：`serve` 依次探测 WinuxCmd、uutils coreutils、busybox、Git for Windows（`usr\bin`）、MSYS2，默认（`posix_tools = "path"`）把目录追加到 `exec` 的 PATH 末尾，`grep`、`sed`、`head`、`tail`、`wc`、`xargs` 等可直接用，`ls`、`cat`、`rm`、`cp`、`mv`、`sort` 仍是 PowerShell 命令，`peer list` / `info` 显示 `pwsh+tools`。设为 `"full"` 后这些名字也指向 POSIX 程序（显示 `pwsh+posix`），cmdlet 仍可用全名调用。只有 `coreutils.exe` / `busybox.exe` 这类多调用程序时，会在 `~/.agent-cli-x/posix/` 为每个子命令建一次硬链接；`posix_dir` 可指定目录或程序。装好工具后重启 `serve`。
@@ -96,7 +99,7 @@ agent-cli-x proxy build-01 -- git clone https://github.com/owner/repo
 | `ls` | 500 条 / 60 KB 条目 JSON。用 `--offset` 分页，用 `--max` 调整条数 |
 | `find` | 按修改时间倒序，默认 200 条。缩小范围或调整 `--max` |
 | `grep` | 200 条匹配或文件 / 60 KB 条目 JSON（含上下文），单行 300 字符。可分页或用 `--glob` 缩小范围 |
-| `sync` | 总数之后最多列出 30 条变更路径（`+` 上传，`-` 删除）。同步前用 `--dry-run --json` 查看同一份计划 |
+| `sync` | 总数之后最多列出 30 条变更路径（`+` 写入，`-` 删除）和 30 条冲突；保持不动、跳过的文件各列 10 个并给总数。同步前用 `--dry-run --json` 查看同一份计划 |
 
 Windows 桌面查看功能默认关闭。目标主机启用后，可只读列出窗口或捕获屏幕可见区域，常规截图预览最长边为 1600 像素、PNG 最多 1 MB。会话、权限和其他输出上限见[桌面查看](README.md#native-windows-desktop-observation)与[输出参考](README.md#output-limits)。
 

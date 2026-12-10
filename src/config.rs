@@ -963,6 +963,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shell_label_for_posix_modes() {
+        // 仅在启用 POSIX 工具时附加后缀
+        assert_eq!(shell_label("pwsh", Some("path")), "pwsh+tools");
+        assert_eq!(shell_label("pwsh", Some("full")), "pwsh+posix");
+        assert_eq!(shell_label("pwsh", Some("off")), "pwsh");
+        assert_eq!(shell_label("pwsh", None), "pwsh");
+    }
+
+    #[test]
+    fn peer_absorb_info_refreshes_posix() {
+        let mut peer = Peer::default();
+        let info = serde_json::json!({"posix": {"mode": "path"}});
+        assert!(peer.absorb_info(&info));
+        assert_eq!(peer.posix.as_deref(), Some("path"));
+        assert!(!peer.absorb_info(&info));
+
+        // 旧版本对端缺少 posix 字段时保留原值
+        assert!(!peer.absorb_info(&serde_json::json!({})));
+        assert_eq!(peer.posix.as_deref(), Some("path"));
+
+        // 对端显式返回 null 时清除旧值
+        assert!(peer.absorb_info(&serde_json::json!({"posix": null})));
+        assert!(peer.posix.is_none());
+    }
+
+    #[test]
     fn template_parses() {
         let t = template(
             "dev-01",

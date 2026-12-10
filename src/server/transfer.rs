@@ -284,6 +284,15 @@ struct SyncReq {
     delete: bool,
     #[serde(default)]
     exclude: Vec<String>,
+    /// 2：只返回远端状态，由调用方按上次同步记录做三方比对（0.0.24 起）
+    #[serde(default)]
+    v: u8,
+    /// 方向为对端 → 本地
+    #[serde(default)]
+    pull: bool,
+    /// 调用方有上次同步的记录：需要远端文件的完整 sha256
+    #[serde(default)]
+    known: bool,
 }
 
 /// Windows 文件名不区分大小写：比较清单与远端文件时统一键。
@@ -316,8 +325,16 @@ pub fn sync_plan(ctx: &Ctx, body: Value) -> Result<Value> {
     }
     if dest.exists {
         ctx.st.ws.check(&dest, Access::Read)?;
+    } else if req.pull {
+        return Err(AppError::not_found(format!(
+            "not found: {}",
+            dest.display()
+        )));
     } else {
         ctx.st.ws.check(&dest, Access::Create)?;
+    }
+    if req.v >= 2 {
+        return sync_state(ctx, &req, &dest);
     }
     let mut upload = Vec::new();
     let mut denied = Vec::new();
@@ -410,6 +427,116 @@ pub fn sync_plan(ctx: &Ctx, body: Value) -> Result<Value> {
     }))
 }
 
+/// 远端文件的 sha256；`hash` 为假且大小与清单不同时只标记 "~"（内容必然不同）。
+fn remote_hash(path: &Path, want_size: Option<u64>, hash: bool) -> Value {
+    let Ok(m) = fs::metadata(path) else {
+        return json!("!");
+    };
+    if !hash && want_size.is_some_and(|n| n != m.len()) {
+        return json!("~");
+    }
+    match util::sha256_file(path) {
+        Ok(h) => json!(h),
+        Err(_) => json!("!"),
+    }
+}
+
+/// sync v2：返回清单中每个文件在对端的状态（与 files 对齐：null 不存在，sha256，"~" 大小不同，
+/// "!" 无权限或不可读），以及对端多出的文件 `[路径, 大小, sha256|"~", 可删除]`。
+/// 是否上传、下载、删除或报冲突由调用方结合上次同步记录决定，服务端只做事实查询。
+fn sync_state(ctx: &Ctx, req: &SyncReq, dest: &super::workspace::Resolved) -> Result<Value> {
+    let mut remote = Vec::with_capacity(req.files.len());
+    let mut wanted = std::collections::HashSet::new();
+    for (p, n, sha) in &req.files {
+        let parts = frame::safe_rel(p)?;
+        if parts.is_empty() {
+            return Err(AppError::bad_request("empty path in sync manifest"));
+        }
+        let rel = parts.join("/");
+        wanted.insert(sync_key(&rel));
+        let spec = format!("{}:{}", dest.ws, join_rel(&dest.rel, &rel));
+        let Ok(r) = ctx.st.ws.resolve_unchecked(&spec) else {
+            remote.push(json!("!"));
+            continue;
+        };
+        if !r.exists {
+            let ok = req.pull || ctx.st.ws.check(&r, Access::Create).is_ok();
+            remote.push(if ok { Value::Null } else { json!("!") });
+            continue;
+        }
+        if !r.abs.is_file() || ctx.st.ws.check(&r, Access::Read).is_err() {
+            remote.push(json!("!"));
+            continue;
+        }
+        let h = remote_hash(&r.abs, Some(*n), req.known);
+        // 推送时内容不同又不能覆盖：按无权限处理
+        let writable = req.pull
+            || h.as_str().is_some_and(|x| x.eq_ignore_ascii_case(sha))
+            || ctx.st.ws.check(&r, Access::Update).is_ok();
+        remote.push(if writable { h } else { json!("!") });
+    }
+    let mut extra = Vec::new();
+    if dest.exists && (req.delete || req.pull || req.known) {
+        let ex = exclude_set(&req.exclude)?;
+        let st = std::sync::Arc::clone(&ctx.st);
+        let (ws, root) = (dest.ws.clone(), dest.root.clone());
+        let walker = ignore::WalkBuilder::new(&dest.abs)
+            .hidden(false)
+            .git_ignore(true)
+            .git_exclude(true)
+            .git_global(false)
+            .require_git(false)
+            .parents(true)
+            .sort_by_file_name(|a, b| a.cmp(b))
+            .filter_entry(move |e| {
+                e.file_name() != ".git" && st.ws.denied_by(&ws, &root, e.path()).is_none()
+            })
+            .build();
+        // 推送且不删除时只需知道有哪些新文件，不必计算哈希
+        let hash = req.known && (req.delete || req.pull);
+        for item in walker.flatten() {
+            if !item.file_type().is_some_and(|t| t.is_file()) {
+                continue;
+            }
+            let rel = item
+                .path()
+                .strip_prefix(&dest.abs)
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_default();
+            if rel.is_empty() || wanted.contains(&sync_key(&rel)) || excluded(&ex, &rel) {
+                continue;
+            }
+            if extra.len() >= SYNC_MAX_FILES {
+                return Err(AppError::bad_request(format!(
+                    "the peer directory has more than {SYNC_MAX_FILES} extra files; narrow with --exclude or sync subdirectories"
+                )));
+            }
+            let display = format!("{}:{}", dest.ws, join_rel(&dest.rel, &rel));
+            let access = if req.pull {
+                Access::Read
+            } else {
+                Access::Delete
+            };
+            let allowed = ctx
+                .st
+                .ws
+                .check_abs(&dest.ws, &dest.root, item.path(), &display, access)
+                .is_ok();
+            if req.pull && !allowed {
+                continue;
+            }
+            let size = item.metadata().map(|m| m.len()).unwrap_or(0);
+            let h = if hash {
+                remote_hash(item.path(), None, true)
+            } else {
+                json!("~")
+            };
+            extra.push(json!([rel, size, h, allowed]));
+        }
+    }
+    Ok(json!({"v": 2, "dest": dest.display(), "remote": remote, "extra": extra}))
+}
+
 // ---------------- get ----------------
 
 #[derive(Deserialize)]
@@ -417,6 +544,9 @@ struct GetReq {
     src: String,
     #[serde(default)]
     exclude: Vec<String>,
+    /// 只取目录 `src` 下的这些文件（相对路径，sync --pull 用）；缺失或被拒绝的跳过
+    #[serde(default)]
+    files: Option<Vec<String>>,
 }
 
 struct Entry {
@@ -463,6 +593,26 @@ pub fn get<W: Write>(ctx: &Ctx, body: Value, w: &mut W) {
             abs: r.abs.clone(),
             dir: true,
         });
+        if let Some(list) = &req.files {
+            for p in list {
+                let parts = frame::safe_rel(p)?;
+                let abs = parts.iter().fold(r.abs.clone(), |a, c| a.join(c));
+                let rel = parts.join("/");
+                if rel.is_empty()
+                    || !abs.is_file()
+                    || excluded(&ex, &rel)
+                    || ctx.st.ws.denied_by(&r.ws, &r.root, &abs).is_some()
+                {
+                    continue;
+                }
+                entries.push(Entry {
+                    rel,
+                    abs,
+                    dir: false,
+                });
+            }
+            return Ok(("d".into(), name, entries));
+        }
         let mut stack = vec![(r.abs.clone(), String::new())];
         while let Some((dir, rel)) = stack.pop() {
             let mut children: Vec<_> = fs::read_dir(&dir)?.flatten().collect();
