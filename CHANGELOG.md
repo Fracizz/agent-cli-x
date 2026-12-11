@@ -2,6 +2,10 @@
 
 Chinese version: [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md). Every release needs an entry in both files; the release workflow combines them into bilingual release notes.
 
+## 0.0.25
+
+- `upgrade --latest` / `self-update` no longer hang on a slow or stuck download: the release download stops after 30 s without data or 5 minutes in total, says how far it got and suggests `agent-cli-x proxy <peer> -- ...` or `--binary`. A slow download prints a progress line every minute. Errors name the release URL instead of GitHub's long signed redirect.
+
 ## 0.0.24
 
 - `sync --pull`: bring a peer directory's changes back into the local directory (only changed files; replaced or deleted local files are backed up in `~/.agent-cli-x/sync-backup/` for 7 days).

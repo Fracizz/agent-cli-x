@@ -23,7 +23,12 @@ pub const NO_CHECK_ENV: &str = "AGENT_CLI_X_NO_UPDATE_CHECK";
 const CHECK_INTERVAL_SECS: u64 = 24 * 3600;
 const CHECK_FILE: &str = "update-check.json";
 const LATEST_TIMEOUT: Duration = Duration::from_secs(15);
+/// 下载发布包的总时长上限（约 50KB/s 以下的 15MB 包会超时）。
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
+/// 连续这么久收不到任何数据即判定下载卡住（也是单次 socket 读超时）。
+const STALL_TIMEOUT: Duration = Duration::from_secs(30);
+/// 慢速下载时 stderr 进度行的间隔。
+const PROGRESS_EVERY: Duration = Duration::from_secs(60);
 const MAX_ARCHIVE: u64 = 128 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 5;
 /// 下载缓存目录里超过这么多天没动过的版本会被清理。
@@ -183,6 +188,81 @@ struct Response {
     body: Vec<u8>,
 }
 
+/// 响应体读取：整个请求不超过 `deadline`；socket 读超时（STALL_TIMEOUT）表示卡住。
+/// `progress` 时下载超过 PROGRESS_EVERY 仍未完成，每隔这么久在 stderr 报一次进度。
+struct Body<R> {
+    inner: R,
+    deadline: Instant,
+    started: Instant,
+    got: u64,
+    total: Option<u64>,
+    progress: bool,
+    last_report: Instant,
+}
+
+impl<R: Read> Read for Body<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if Instant::now() > self.deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "deadline",
+            ));
+        }
+        let n = self.inner.read(buf)?;
+        self.got += n as u64;
+        if self.progress && self.last_report.elapsed() >= PROGRESS_EVERY {
+            self.last_report = Instant::now();
+            eprintln!("[agent-cli-x: downloaded {}]", self.status());
+        }
+        Ok(n)
+    }
+}
+
+impl<R> Body<R> {
+    /// `3.1MB of 15.6MB, 105KB/s`
+    fn status(&self) -> String {
+        let secs = self.started.elapsed().as_secs_f64().max(0.001);
+        let of = self
+            .total
+            .map(|t| format!(" of {}", human(t)))
+            .unwrap_or_default();
+        format!(
+            "{}{of}, {}/s",
+            human(self.got),
+            human((self.got as f64 / secs) as u64)
+        )
+    }
+
+    /// 读响应体出错时的说明：超过总时长、卡住或其他 I/O 错误。
+    fn error(&self, e: std::io::Error, limit: Duration) -> AppError {
+        let timed_out = matches!(
+            e.kind(),
+            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+        );
+        if !timed_out {
+            return AppError::io(format!("download failed after {}: {e}", self.status()));
+        }
+        let why = if Instant::now() > self.deadline {
+            format!("too slow: {} in {}s", self.status(), limit.as_secs())
+        } else {
+            format!(
+                "stalled: no data for {}s after {}",
+                STALL_TIMEOUT.as_secs(),
+                self.status()
+            )
+        };
+        AppError::new("timeout", format!("download {why}"))
+    }
+}
+
+fn human(n: u64) -> String {
+    match n {
+        n if n >= 1 << 20 => format!("{:.1}MB", n as f64 / (1u64 << 20) as f64),
+        n if n >= 1 << 10 => format!("{}KB", n >> 10),
+        n => format!("{n}B"),
+    }
+}
+
 /// 读到 EOF；对端不发 close_notify 就关连接时（UnexpectedEof）视为正常结束。
 fn read_to_end_lenient<R: Read>(r: &mut R, out: &mut Vec<u8>) -> std::io::Result<()> {
     match r.read_to_end(out) {
@@ -191,23 +271,20 @@ fn read_to_end_lenient<R: Read>(r: &mut R, out: &mut Vec<u8>) -> std::io::Result
     }
 }
 
-fn read_chunked<R: BufRead>(r: &mut R, max: u64, deadline: Instant) -> Result<Vec<u8>> {
+/// 总时长由底层 `Body` 控制。
+fn read_chunked<R: BufRead>(r: &mut R, max: u64) -> std::io::Result<Vec<u8>> {
     let mut out = Vec::new();
     loop {
-        if Instant::now() > deadline {
-            return Err(AppError::new("timeout", "download timed out"));
-        }
         let mut line = String::new();
         r.read_line(&mut line)?;
+        let invalid = |m: String| std::io::Error::new(std::io::ErrorKind::InvalidData, m);
         let size = u64::from_str_radix(line.trim().split(';').next().unwrap_or(""), 16)
-            .map_err(|_| AppError::internal(format!("invalid chunk size: {}", line.trim())))?;
+            .map_err(|_| invalid(format!("invalid chunk size: {}", line.trim())))?;
         if size == 0 {
             return Ok(out);
         }
         if out.len() as u64 + size > max {
-            return Err(AppError::bad_request(format!(
-                "response larger than {max} bytes"
-            )));
+            return Err(invalid(format!("response larger than {max} bytes")));
         }
         let start = out.len();
         out.resize(start + size as usize, 0);
@@ -218,11 +295,21 @@ fn read_chunked<R: BufRead>(r: &mut R, max: u64, deadline: Instant) -> Result<Ve
 }
 
 /// 发一次 GET，不跟随重定向。3xx 只返回 Location，不读响应体。
-fn get_once(url: &str, max_body: u64, timeout: Duration) -> Result<Response> {
-    let deadline = Instant::now() + timeout;
+/// 整个请求不超过 `timeout`，连续 STALL_TIMEOUT 收不到数据即失败；`progress` 见 `Body`。
+fn get_once(url: &str, max_body: u64, timeout: Duration, progress: bool) -> Result<Response> {
+    let started = Instant::now();
     let u = parse_url(url)?;
-    let mut s = open(&u, timeout.min(Duration::from_secs(30)))?;
-    s.write_all(
+    let s = open(&u, timeout.min(STALL_TIMEOUT))?;
+    let mut s = Body {
+        inner: s,
+        deadline: started + timeout,
+        started,
+        got: 0,
+        total: None,
+        progress,
+        last_report: started,
+    };
+    s.inner.write_all(
         format!(
             "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: agent-cli-x/{}\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
             u.path,
@@ -231,7 +318,7 @@ fn get_once(url: &str, max_body: u64, timeout: Duration) -> Result<Response> {
         )
         .as_bytes(),
     )?;
-    s.flush()?;
+    s.inner.flush()?;
     let mut r = BufReader::new(s);
     let head = http::read_response_head(&mut r)?;
     let location = head.header("location").map(str::to_string);
@@ -249,23 +336,36 @@ fn get_once(url: &str, max_body: u64, timeout: Duration) -> Result<Response> {
         .header("content-length")
         .and_then(|v| v.trim().parse::<u64>().ok());
     let too_big = || AppError::bad_request(format!("response larger than {max_body} bytes"));
-    let body = if chunked {
-        read_chunked(&mut r, max_body, deadline)?
-    } else if let Some(n) = len {
-        if n > max_body {
-            return Err(too_big());
+    if len.is_some_and(|n| n > max_body) {
+        return Err(too_big());
+    }
+    // 进度只算响应体
+    let buffered = r.buffer().len() as u64;
+    r.get_mut().got = buffered;
+    r.get_mut().total = len;
+    let read = (|| -> std::io::Result<Vec<u8>> {
+        if chunked {
+            return read_chunked(&mut r, max_body);
         }
-        let mut b = vec![0u8; n as usize];
-        r.read_exact(&mut b)?;
-        b
-    } else {
+        if let Some(n) = len {
+            let mut b = vec![0u8; n as usize];
+            r.read_exact(&mut b)?;
+            return Ok(b);
+        }
         let mut b = Vec::new();
         read_to_end_lenient(&mut r.by_ref().take(max_body + 1), &mut b)?;
-        if b.len() as u64 > max_body {
-            return Err(too_big());
+        Ok(b)
+    })();
+    let body = match read {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+            return Err(AppError::bad_request(e.to_string()))
         }
-        b
+        Err(e) => return Err(r.get_ref().error(e, timeout)),
     };
+    if body.len() as u64 > max_body {
+        return Err(too_big());
+    }
     Ok(Response {
         status: head.status,
         location,
@@ -273,12 +373,21 @@ fn get_once(url: &str, max_body: u64, timeout: Duration) -> Result<Response> {
     })
 }
 
-/// GET 并跟随重定向（至多 5 次，只跟 https），要求最终 200。
-fn get(url: &str, max_body: u64, timeout: Duration) -> Result<Vec<u8>> {
+/// GET 并跟随重定向（至多 5 次，只跟 https），要求最终 200。整个过程不超过 `timeout`。
+/// 出错信息只带原始地址（跳转后的签名地址很长，没有信息量）。
+fn get(url: &str, max_body: u64, timeout: Duration, progress: bool) -> Result<Vec<u8>> {
+    let deadline = Instant::now() + timeout;
     let mut cur = url.to_string();
     for _ in 0..=MAX_REDIRECTS {
-        let r = get_once(&cur, max_body, timeout)
-            .map_err(|e| AppError::new(&e.code, format!("{cur}: {}", e.message)))?;
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(AppError::new(
+                "timeout",
+                format!("{url}: download timed out"),
+            ));
+        }
+        let r = get_once(&cur, max_body, left, progress)
+            .map_err(|e| AppError::new(&e.code, format!("{url}: {}", e.message)))?;
         if (300..400).contains(&r.status) {
             let loc = r
                 .location
@@ -293,7 +402,7 @@ fn get(url: &str, max_body: u64, timeout: Duration) -> Result<Vec<u8>> {
         }
         if r.status != 200 {
             return Err(AppError::not_found(format!(
-                "{cur}: HTTP {} (is the release published with this platform's asset?)",
+                "{url}: HTTP {} (is the release published with this platform's asset?)",
                 r.status
             )));
         }
@@ -311,7 +420,7 @@ pub fn latest_version() -> Result<String> {
         return Ok(v.clone());
     }
     let url = format!("https://github.com/{REPO}/releases/latest");
-    let r = get_once(&url, 64 * 1024, LATEST_TIMEOUT)?;
+    let r = get_once(&url, 64 * 1024, LATEST_TIMEOUT, false)?;
     let tag = r
         .location
         .as_deref()
@@ -395,8 +504,20 @@ pub fn fetch_binary(version: &str, os: &str, arch: &str) -> Result<PathBuf> {
     }
     let base = format!("https://github.com/{REPO}/releases/download/{tag}/{asset}");
     eprintln!("[agent-cli-x: downloading {asset} ...]");
-    let archive = get(&base, MAX_ARCHIVE, DOWNLOAD_TIMEOUT)?;
-    let sums = get(&format!("{base}.sha256"), 4096, LATEST_TIMEOUT)?;
+    let slow = |e: AppError| {
+        if e.code != "timeout" {
+            return e;
+        }
+        AppError::new(
+            "timeout",
+            format!(
+                "{}; retry through a peer with a faster network: agent-cli-x proxy <peer> -- agent-cli-x <this command>, or download it yourself and pass --binary <file>",
+                e.message
+            ),
+        )
+    };
+    let archive = get(&base, MAX_ARCHIVE, DOWNLOAD_TIMEOUT, true).map_err(slow)?;
+    let sums = get(&format!("{base}.sha256"), 4096, LATEST_TIMEOUT, false).map_err(slow)?;
     let want = String::from_utf8_lossy(&sums)
         .split_whitespace()
         .next()
@@ -678,10 +799,75 @@ mod tests {
     #[test]
     fn chunked_body() {
         let mut r = Cursor::new(b"4\r\nabcd\r\n3;x=y\r\nefg\r\n0\r\n\r\n".to_vec());
-        let body = read_chunked(&mut r, 100, Instant::now() + Duration::from_secs(5)).unwrap();
+        let body = read_chunked(&mut r, 100).unwrap();
         assert_eq!(body, b"abcdefg");
         let mut r = Cursor::new(b"10\r\n0123456789abcdef\r\n0\r\n\r\n".to_vec());
-        assert!(read_chunked(&mut r, 8, Instant::now() + Duration::from_secs(5)).is_err());
+        assert!(read_chunked(&mut r, 8).is_err());
+    }
+
+    /// 每次只给 1 字节、间隔 20ms 的慢速源。
+    struct Trickle;
+    impl Read for Trickle {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            std::thread::sleep(Duration::from_millis(20));
+            buf[0] = b'x';
+            Ok(1)
+        }
+    }
+
+    fn body<R>(inner: R, limit: Duration) -> Body<R> {
+        let now = Instant::now();
+        Body {
+            inner,
+            deadline: now + limit,
+            started: now,
+            got: 0,
+            total: Some(15 << 20),
+            progress: false,
+            last_report: now,
+        }
+    }
+
+    #[test]
+    fn slow_download_hits_the_total_deadline() {
+        // 一直有数据但太慢：总时长到了就失败，而不是无限等下去
+        let limit = Duration::from_millis(150);
+        let mut b = body(Trickle, limit);
+        let mut out = Vec::new();
+        let e = b.read_to_end(&mut out).unwrap_err();
+        let e = b.error(e, limit);
+        assert_eq!(e.code, "timeout");
+        assert!(
+            e.message.starts_with("download too slow: "),
+            "{}",
+            e.message
+        );
+        assert!(e.message.contains(" of 15.0MB"), "{}", e.message);
+    }
+
+    #[test]
+    fn stalled_download_is_reported_as_stalled() {
+        struct Stuck;
+        impl Read for Stuck {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::WouldBlock.into())
+            }
+        }
+        let mut b = body(Stuck, Duration::from_secs(60));
+        let e = b.read(&mut [0u8; 8]).unwrap_err();
+        let e = b.error(e, Duration::from_secs(60));
+        assert_eq!(e.code, "timeout");
+        assert!(
+            e.message
+                .starts_with("download stalled: no data for 30s after 0B of 15.0MB"),
+            "{}",
+            e.message
+        );
+        let e = b.error(
+            std::io::ErrorKind::ConnectionReset.into(),
+            Duration::from_secs(60),
+        );
+        assert_eq!(e.code, "io");
     }
 
     #[test]
