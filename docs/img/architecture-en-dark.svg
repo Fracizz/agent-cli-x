@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 310" width="900" height="310" role="img" aria-label="agent-cli-x: agents on your machine call peers over pinned TLS">
+<title>agent-cli-x: agents on your machine call peers over pinned TLS</title>
+<defs><marker id="a" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" orient="auto"><path d="M0 0L8 4L0 8z" fill="#4493f8"/></marker><marker id="b" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" orient="auto"><path d="M0 0L8 4L0 8z" fill="#3fb950"/></marker></defs>
+<rect x="1" y="1" width="338" height="308" rx="12" fill="#151b23" stroke="#3d444d"/>
+<text x="20" y="31" font-family="-apple-system,'Segoe UI','PingFang SC','Microsoft YaHei',Helvetica,Arial,sans-serif" font-size="14" fill="#9198a1" text-anchor="start" font-weight="600">Your machine</text>
+<rect x="20" y="60" width="116" height="56" rx="8" fill="#0d1117" stroke="#3d444d"/>
+<text x="78" y="93" font-family="-apple-system,'Segoe UI','PingFang SC','Microsoft YaHei',Helvetica,Arial,sans-serif" font-size="14" fill="#f0f6fc" text-anchor="middle" font-weight="600">Claude Code</text>
+<path d="M136 88 C164 88 164 164 190 164" fill="none" stroke="#3d444d" stroke-width="1.5"/>
+<rect x="20" y="136" width="116" height="56" rx="8" fill="#0d1117" stroke="#3d444d"/>
+<text x="78" y="169" font-family="-apple-system,'Segoe UI','PingFang SC','Microsoft YaHei',Helvetica,Arial,sans-serif" font-size="14" fill="#f0f6fc" text-anchor="middle" font-weight="600">Codex</text>
+<path d="M136 164 C164 164 164 164 190 164" fill="none" stroke="#3d444d" stroke-width="1.5"/>
+<rect x="20" y="212" width="116" height="56" rx="8" fill="#0d1117" stroke="#3d444d"/>
+<text x="78" y="245" font-family="-apple-system,'Segoe UI','PingFang SC','Microsoft YaHei',Helvetica,Arial,sans-serif" font-size="14" fill="#f0f6fc" text-anchor="middle" font-weight="600">Any shell</text>
+<path d="M136 240 C164 240 164 164 190 164" fill="none" stroke="#3d444d" stroke-width="1.5"/>
+<rect x="190" y="128" width="130" height="72" rx="8" fill="#121d2f" stroke="#4493f8"/>
+<text x="255" y="160" font-family="ui-monospace,SFMono-Regular,Consolas,'Liberation Mono','Microsoft YaHei',monospace" font-size="15" fill="#f0f6fc" text-anchor="middle" font-weight="600">agent-cli-x</text>
+<text x="255" y="181" font-family="-apple-system,'Segoe UI','PingFang SC','Microsoft YaHei',Helvetica,Arial,sans-serif" font-size="12" fill="#9198a1" text-anchor="middle" font-weight="400">client</text>
+<path d="M340 148 H552" fill="none" stroke="#4493f8" stroke-width="1.5" marker-end="url(#a)"/>
+<path d="M560 184 H348" fill="none" stroke="#3fb950" stroke-width="1.5" marker-end="url(#b)"/>
+<text x="450" y="116" font-family="-apple-system,'Segoe UI','PingFang SC','Microsoft YaHei',Helvetica,Arial,sans-serif" font-size="12" fill="#9198a1" text-anchor="middle" font-weight="400">Pinned TLS · token</text>
+<text x="450" y="138" font-family="-apple-system,'Segoe UI','PingFang SC','Microsoft YaHei',Helvetica,Arial,sans-serif" font-size="13" fill="#4493f8" text-anchor="middle" font-weight="600">command</text>
+<text x="450" y="206" font-family="-apple-system,'Segoe UI','PingFang SC','Microsoft YaHei',Helvetica,Arial,sans-serif" font-size="13" fill="#3fb950" text-anchor="middle" font-weight="600">trimmed output + exit code</text>
+<rect x="561" y="1" width="338" height="308" rx="12" fill="#151b23" stroke="#3d444d"/>
+<text x="580" y="31" font-family="-apple-system,'Segoe UI','PingFang SC','Microsoft YaHei',Helvetica,Arial,sans-serif" font-size="14" fill="#9198a1" text-anchor="start" font-weight="600">Your other machines (peers)</text>
+<rect x="580" y="48" width="300" height="72" rx="8" fill="#0d1117" stroke="#3d444d"/>
+<text x="596" y="76" font-family="ui-monospace,SFMono-Regular,Consolas,'Liberation Mono','Microsoft YaHei',monospace" font-size="14" fill="#f0f6fc" text-anchor="start" font-weight="600">build-01</text>
+<text x="864" y="76" font-family="-apple-system,'Segoe UI','PingFang SC','Microsoft YaHei',Helvetica,Arial,sans-serif" font-size="12" fill="#9198a1" text-anchor="end" font-weight="400">Linux build server</text>
+<text x="596" y="101" font-family="ui-monospace,SFMono-Regular,Consolas,'Liberation Mono','Microsoft YaHei',monospace" font-size="12" fill="#9198a1" text-anchor="start" font-weight="400">proj:  ·  cargo test</text>
+<rect x="580" y="132" width="300" height="72" rx="8" fill="#0d1117" stroke="#3d444d"/>
+<text x="596" y="160" font-family="ui-monospace,SFMono-Regular,Consolas,'Liberation Mono','Microsoft YaHei',monospace" font-size="14" fill="#f0f6fc" text-anchor="start" font-weight="600">win-01</text>
+<text x="864" y="160" font-family="-apple-system,'Segoe UI','PingFang SC','Microsoft YaHei',Helvetica,Arial,sans-serif" font-size="12" fill="#9198a1" text-anchor="end" font-weight="400">Windows packaging host</text>
+<text x="596" y="185" font-family="ui-monospace,SFMono-Regular,Consolas,'Liberation Mono','Microsoft YaHei',monospace" font-size="12" fill="#9198a1" text-anchor="start" font-weight="400">app:  ·  pnpm build</text>
+<rect x="580" y="216" width="300" height="72" rx="8" fill="#0d1117" stroke="#3d444d"/>
+<text x="596" y="244" font-family="ui-monospace,SFMono-Regular,Consolas,'Liberation Mono','Microsoft YaHei',monospace" font-size="14" fill="#f0f6fc" text-anchor="start" font-weight="600">db-test</text>
+<text x="864" y="244" font-family="-apple-system,'Segoe UI','PingFang SC','Microsoft YaHei',Helvetica,Arial,sans-serif" font-size="12" fill="#9198a1" text-anchor="end" font-weight="400">Test host with a database</text>
+<text x="596" y="269" font-family="ui-monospace,SFMono-Regular,Consolas,'Liberation Mono','Microsoft YaHei',monospace" font-size="12" fill="#9198a1" text-anchor="start" font-weight="400">port 5432  →  localhost</text>
+</svg>

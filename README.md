@@ -1,395 +1,198 @@
+<div align="center">
+
 # agent-cli-x
 
-**English** · [简体中文](README.zh-CN.md)
+### Your AI agent, on every machine you own.
 
-Run a build or test on another machine, inspect its logs, or edit files in a registered project from your current terminal. `agent-cli-x` is a single binary for the caller and the remote host, with output limits designed for AI coding agents.
+**Build on the Linux server, package on the Windows box, query the test database, all from the Claude Code or Codex session you already have open.**<br>
+One small binary per machine. Output is trimmed before it reaches the model, and file changes can be undone.
 
-[Download for Windows or Linux](https://github.com/Fracizz/agent-cli-x/releases/latest) · [Quick start](#quick-start) · [Agent Skill](skills/agent-cli-x/SKILL.md) · [Security model](#security-model)
+[![Release](https://img.shields.io/github/v/release/Fracizz/agent-cli-x?label=release&color=111111)](https://github.com/Fracizz/agent-cli-x/releases/latest) [![CI](https://github.com/Fracizz/agent-cli-x/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/Fracizz/agent-cli-x/actions/workflows/ci.yml) [![License](https://img.shields.io/badge/license-MIT-111111)](LICENSE) ![Windows](https://img.shields.io/badge/Windows-x64-0078D4) ![Linux](https://img.shields.io/badge/Linux-x64%20%7C%20ARM64-FCC624)
 
-## Install
+**[Download](https://github.com/Fracizz/agent-cli-x/releases/latest)** &nbsp;·&nbsp; **[Quick start](#quick-start)** &nbsp;·&nbsp; **[Full reference](docs/reference.md)** &nbsp;·&nbsp; **[Agent Skill](skills/agent-cli-x/SKILL.md)** &nbsp;·&nbsp; **[Changelog](CHANGELOG.md)** &nbsp;·&nbsp; **English** · [简体中文](README.zh-CN.md)
 
-Prebuilt binaries for Linux (x86_64 and aarch64, statically linked) and Windows (x86_64) are on the [releases page](https://github.com/Fracizz/agent-cli-x/releases).
+<br>
 
-```bash
-cargo install --git https://github.com/Fracizz/agent-cli-x
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/architecture-en-dark.svg">
+  <img src="docs/img/architecture-en-light.svg" width="900" alt="Claude Code, Codex or any shell on your machine calls agent-cli-x, which sends commands over pinned TLS to your other machines and returns trimmed output with the exit code.">
+</picture>
+
+</div>
+
+<br>
+
+## Is agent-cli-x for you?
+
+Your agent runs on one machine, but the project often needs another. An agent can use SSH for that, but nested quoting breaks commands, one build log can fill the context window, and Windows hosts need different handling from Linux ones. agent-cli-x is a remote command line designed for an agent to use:
+
+- **Output that fits the context.** Logs, file reads and listings are limited by default and say how to get the rest. A command that prints 5,000 lines returns the first and last 100; the full log is saved on your machine.
+- **Fewer wasted turns.** Exit codes are stable, errors name the next command to run, and `exec --script` sends a local file so nothing needs nested quoting.
+- **The same on Windows and Linux.** Same commands, same `workspace:path` syntax. Windows needs no SSH server.
+- **Changes you can take back.** Writes, edits, uploads and deletions return an operation ID for `rollback`.
+
+It is for you if your agent has to work on machines other than the one it runs on. If everything happens on one machine, you don't need it. If you only log in to servers by hand, SSH is enough.
+
+It is **not a sandbox**: `exec` runs with the full rights of the user who started `serve`. Use it on machines you own, over a trusted network.
+
+## See it work
+
+A test fails on `build-01`. The agent finds the code, fixes it and runs the test again:
+
+```console
+$ agent-cli-x exec build-01 --cwd proj: "python test_pager.py"
+Traceback (most recent call last):
+  ...
+AssertionError: got 10 pages, want 11
+
+$ agent-cli-x grep build-01 "def page_count" proj: -A 2
+proj:src/pager.py:1:def page_count(total, size):
+proj:src/pager.py-2-    """Number of pages needed to show `total` items."""
+proj:src/pager.py-3-    return total // size
+
+$ agent-cli-x edit build-01 proj:src/pager.py --old "return total // size" --new "return -(-total // size)"
+edited proj:src/pager.py, 1 replacements, starting at line 3
+  op_id=20261216-121657-296966 (undo: agent-cli-x rollback <peer> 20261216-121657-296966)
+
+$ agent-cli-x exec build-01 --cwd proj: "python test_pager.py"
+2 checks passed
 ```
-
-Building from source requires Rust 1.88 or newer.
-
-Or build with `cargo build --locked --release` and put `target/release/agent-cli-x(.exe)` on your `PATH`:
-
-- **Windows:** copy to e.g. `%USERPROFILE%\bin` and add that folder to the user `Path` (System Properties → Environment Variables).
-- **Linux:** `install -m 755 target/release/agent-cli-x ~/.local/bin/`
-
-Having it on `PATH` lets agents call `agent-cli-x` from any working directory.
 
 ## Quick start
 
-Install the binary on both machines. On the host where the project lives, run these commands as the user who should run builds. Replace the workspace path with your project directory and make the listener reachable on your trusted network.
+**1 · Install** on both machines: the one your agent runs on and the one it should reach.
+
+Linux (x64 or ARM64, static binary):
+
+```bash
+R=https://github.com/Fracizz/agent-cli-x/releases
+V=$(curl -fsSI $R/latest | tr -d '\r' | sed -n 's#^[Ll]ocation: .*/tag/##p')
+mkdir -p ~/.local/bin
+curl -fsSL "$R/download/$V/agent-cli-x-$V-$(uname -m)-linux-musl.tar.gz" | tar xz -C ~/.local/bin
+```
+
+Windows (x64): download the zip from the [releases page](https://github.com/Fracizz/agent-cli-x/releases/latest) and put `agent-cli-x.exe` in a folder on your `PATH`.
+
+<sub>Each archive has a `.sha256` file next to it. With Rust 1.88 or newer you can also run `cargo install --git https://github.com/Fracizz/agent-cli-x`. Later, `agent-cli-x self-update` updates this machine.</sub>
+
+**2 · Share a project.** On the machine that has the project, as the user who runs the builds:
 
 ```bash
 agent-cli-x init --name build-01 --workspace proj=/home/me/proj
-agent-cli-x serve
-agent-cli-x token add dev-workstation
+agent-cli-x serve                  # runs in the background
+agent-cli-x token add my-laptop    # prints the pairing command
 ```
 
-Without `--workspace`, the host's home directory is served as workspace `home` (read/write), so an authorized caller can work right away. To register more directories, run `agent-cli-x workspace add proj /home/me/proj --default` on the host, or `agent-cli-x workspace add build-01 proj /home/me/proj --default` from an authorized caller. Either way, `config.toml` is edited with its comments kept, validated the way `serve` does it, and `serve` is restarted. No hand-editing is needed. Workspace names need at least 2 characters. Once any workspace is configured, the automatic `home` workspace goes away.
+<sub>On Windows, use `--workspace proj=D:/code/proj`. Drive `C:` is read-only by default, so for a project there run `init` without `--workspace`, then `agent-cli-x workspace add proj C:/code/proj --allow rcud`. The default port is 47821; if `serve` reports a missing firewall rule, run `agent-cli-x firewall open`.</sub>
 
-Verify the fingerprint on the build host with `agent-cli-x fingerprint`. On the calling machine, run the pairing command printed by `token add`, using the verified fingerprint and a reachable address. Then check the connection and run a test in the registered workspace.
-
-For one-off access you can skip `init`: `agent-cli-x token add guest --code` initializes the machine with defaults if needed, and warns when `serve` is not running yet.
+**3 · Pair.** Run the printed `agent-cli-x peer add …` command on your agent's machine, after comparing its fingerprint with `agent-cli-x fingerprint` on the host. Then try it:
 
 ```bash
 agent-cli-x info build-01
-agent-cli-x exec build-01 --cwd proj: cargo test
+agent-cli-x exec build-01 --cwd proj: "git status"
 ```
 
-`build-01` is the peer name in the pairing command. Use the name you registered if it differs. A managed host can print its original pairing command again with `agent-cli-x whoami --pair`.
-
-`serve` starts in the background by default and survives closing the terminal. It prints the PID after the listener is ready (`--json`: `{"pid":1234}`). Use `serve --foreground` for troubleshooting or service managers. Logs live in `~/.agent-cli-x/serve-logs/`. To keep the host reachable after a reboot, [set up start at boot](#start-at-boot-recommended) and run `agent-cli-x doctor`.
-
-To give an agent the command reference, install [the Skill](skills/agent-cli-x/SKILL.md) in its skills folder or print it with `agent-cli-x skill`.
-
-## How it works
-
-```text
-Caller (Codex, Claude Code, or shell) → agent-cli-x → pinned TLS → agent-cli-x serve → project
-```
-
-Each host can run the same binary as a client and server. Pairing authorises a caller in one direction. See [Multiple machines](#multiple-machines) to set up access in both directions.
-
-- **One binary, both roles.** Every machine runs `agent-cli-x serve`, and every machine can call its peers.
-- **Lightweight.** Synchronous std + rustls, no async runtime, no OpenSSL. Short-lived HTTPS request per call.
-- **Machine identity.** Every node has a configurable `node_name` and a random short `node_id` (6 hex chars), so agents know exactly which machine they are talking to.
-- **Built for agents.** Exit codes pass through, long output is trimmed to head/tail (also with `--json`) with the full log saved locally, `read` and `ls` return bounded windows by default (several files per `read`), `edit` with exact match first and a whitespace/quote-tolerant fallback, `rollback`.
-- **Many machines.** Run one command on several peers at once (`exec A,B,C` / `@all`), issue a separate revocable token per caller, push upgrades remotely, and check everything with `doctor`.
-- **Guard rails.** Token auth, self-signed TLS with fingerprint pinning, workspace allow-list, path deny-list, command deny-list, automatic backups, audit log.
-
-## Commands
-
-| Command | Purpose |
-|---|---|
-| `init` / `serve [--foreground]` / `whoami [--pair]` / `fingerprint` | set up, run in background by default and identify this machine; `serve --check` only validates `config.toml` and the certificate (run it after editing the config by hand) |
-| `stop [--force]` | stop this machine's `serve` (local only: a peer can't be stopped remotely because nothing could start it again; use `restart`). Waits until the port is closed; exits 0 if it wasn't running. Background jobs keep running; `--force` is only needed under systemd without `KillMode=process`, where stopping would kill them |
-| `workspace add [peer] <name> <dir> [--default] [--allow rcud]` / `workspace remove [peer] <name>` | register or remove a directory callers may access, on this machine or (with a peer name) on that peer. Any authorized caller may do this remotely. Edits `config.toml` keeping comments, validates it, then restarts `serve` (`--force` as for `restart`). With no workspace configured, the user's home directory is served as `home`. Adding a second workspace without `--default` writes the first one as `default_workspace`, so unprefixed paths keep working. `--allow` writes a `[[policy.paths]]` rule `<name>:`, needed for workspaces under a read-only preset such as `C:/`. `remove` also drops the default setting and the `<name>:` rules |
-| `doctor [--no-peers]` | check config, local service, start at boot, firewall, peers and their versions |
-| `firewall status\|open\|close` | inbound firewall rule for this machine. `serve` checks it once at startup: when the rule is missing it adds it if running as admin/root, otherwise prints one line with the command to run. `open` adds it by hand (Windows: a per-program rule `agent-cli-x`, valid for any port and across restarts and upgrades; asks for UAC in an interactive terminal. Linux: allows the listen port in ufw/firewalld, needs root: `sudo agent-cli-x firewall open --port N`). `close` removes what agent-cli-x added. Set `AGENT_CLI_X_FIREWALL=off` to keep `serve` from touching the firewall |
-| `token add\|list\|set\|remove\|rotate` | per-caller tokens for this machine (`rotate default` replaces the config token); `add <name> --no-relay` / `set <name> --no-relay\|--allow-relay` stops that caller from hopping to other machines through this one; `add <name> --code [--ttl 8h]` issues an authorization code: a full-access temporary token valid 4h by default (or 8h), rejected with 101 once expired; when every code has expired and no permanent caller token exists (the default token does not count), `serve` stops itself (exit 0); `rotate <name> [--ttl 8h]` renews it |
-| `peer add\|set\|list\|remove` | manage peers (`~/.agent-cli-x/peers.toml`); `list` shows the cached OS/arch and shell, refreshed by `peer add`, `info`, `upgrade` and `cp`; `set <name> --addr <ip:port>` / `--token <t>` changes a peer's address or token after checking it against the registered fingerprint; peers with no cached OS (registered by an older version) are looked up automatically (an unreachable one is retried at most once a day) |
-| `info <peer>` | OS, shell, the user `exec` runs as, installed dev tools (git, rg, python, node, cargo, go, docker ...), Windows POSIX tools and Git Bash, workspaces, deny rules; `info @all` is a one-line-per-peer overview |
-| `desktop windows <peer> [--title text] [--max N] [--offset N]` | visible Windows top-level windows, IDs, physical rectangles and per-window DPI |
-| `desktop screenshot <peer> [--window foreground\|ID\|--screen\|--region X,Y,W,H] [--out local.png]` | native PNG capture, automatically downloaded to this machine; foreground window by default |
-| `exec <peer> [--cwd] [--shell] [--timeout] [--env K=V] <cmd>` | run a command, streamed; `A,B` or `@all` runs on several peers in parallel |
-| `exec <peer> --script <file>` | run the contents of a local script file (`-` = stdin) with the peer's shell: no nested quoting; CRLF and BOM are normalized |
-| `exec <peer> --out <file> <cmd>` | write the command's stdout to a local file instead of the screen, complete (no head/tail cut); only a summary line (lines, bytes) is printed, stderr stays bounded. For diffs and generated text (`exec dev --out fix.patch "git diff"`); binary files belong to `get`. Overwrites the file; not with `--detach` or several peers |
-| `exec <peer> --stdin <file> <cmd>` | feed a local file (`-` = this process's stdin) to the remote command's stdin, e.g. `exec db --stdin dump.sql "psql app"`; at most 8MB and the peer's `max_write_kb`; not with `--detach`. Without it the command's stdin is empty. In PowerShell read it with `[Console]::In.ReadToEnd()` (`$input` stays empty) |
-| `upgrade <peer> [--binary <file> \| --latest] [--force]` | replace the peer's binary and restart its `serve` (`A,B` / `@all` allowed); `--latest` downloads the newest GitHub release for the peer's OS/arch (sha256-checked, cached in `~/.agent-cli-x/downloads/`) and skips peers already on it |
-| `self-update [--check]` | replace this machine's binary with the latest GitHub release (`--check` only compares versions); a running local `serve` keeps the old version until restarted |
-| `restart <peer> [--force]` | restart the peer's `serve` without replacing the binary (`A,B` / `@all` allowed) |
-| `set-port <peer> <port>` | move the peer to another listen port without restarting it; also updates this machine's `peers.toml` |
-| `exec <peer> --detach <cmd>`, `job list\|logs\|kill` | background jobs (`job logs --follow` exits with the job's code); they keep running across `restart` / `upgrade` of the peer |
-| `ls` / `find` / `grep` / `read` / `write` / `edit` | file operations inside workspaces. `find <peer> '<glob>' [dir]` lists files by name, newest first (a pattern without `/` matches at any depth). `grep` takes `-C/-A/-B N` context, `-l` (files only) and `-c` (count per file). `edit --edits <file\|->` applies a JSON array `[{"old","new","all"?}]` in order, all or nothing. When `old` has no exact match, `edit` retries ignoring trailing whitespace and smart-quote / dash / special-space differences, replaces only the matched span and reports `fuzzy`. `read <peer> a b#100:200` reads several files in one call (per-file range after `#`); an image path (png/jpg/gif/webp/bmp) is downloaded to the local temp dir and its path printed. `write` creates missing parent dirs. Writes to the same file (`write`/`edit`/`rm`) are serialized on the peer |
-| Output limits | Bounded head/tail logs, file windows and list/search pages; see [Output limits](#output-limits) for budgets and continuation flags |
-| `rm <peer> <path> [-r] [--permanent]` | delete a file or directory: moved to the peer's recycle bin by default (undo with `rollback`); `--permanent` deletes for good |
-| `purge <peer> <op_id>` | permanently remove what an operation left behind (its recycle-bin entries and backups) to free space; it can no longer be rolled back |
-| `put <peer> <local> <dest>` / `get <peer> <src> <local>` | transfer files or directories (`--exclude`) |
-| `sync <peer> <local-dir> <dest> [--pull] [--delete] [--dry-run] [--force]` | keep a local directory and a peer directory in step: sends a manifest (path, size, sha256) and only new or changed files move. Pushes by default; `--pull` brings the peer's changes into the local directory. Honors `.gitignore` (`--no-ignore` to include ignored files) and `--exclude`, skips `.git` and symlinks. Each sync is remembered (`~/.agent-cli-x/sync/`), so the next one is a three-way comparison: a file changed only on the receiving side is left alone and reported, a file changed on both sides is a conflict (exit 105, nothing is changed). `--delete` removes files the sending side no longer has, except files ignored by either side's `.gitignore` and files created on the receiving side since the last sync. `--force` ignores the record and makes the receiving side match the sending side. Pushed changes form one operation (`rollback <op_id>`); local files a pull replaces or deletes are copied to `~/.agent-cli-x/sync-backup/` (kept 7 days). Files the peer's path rules don't allow are skipped and listed |
-| `cp <src-peer> <src> <dst-peer> <dest>` | copy between two peers: streamed through this machine without touching its disk (`--exclude`; undo on the destination with `rollback`). The destination needs 0.0.4+; with an older one it falls back to a temporary local copy that is deleted afterwards |
-| `rollback <peer> <op_id>` | undo a write/edit/put/rm |
-| `proxy <peer> -- <command>` | run a **local** command with its HTTP(S) downloads going out through the peer; see [Network proxy](#network-proxy) |
-| `forward <peer> <port\|local:remote>... [-- <command>]` | reach TCP ports on the peer's loopback from `127.0.0.1` here (dev servers, debuggers, databases); see [Port forwarding](#port-forwarding) |
-| `skill` | print the agent guide |
-
-Paths use `workspace:relative/path`. See `agent-cli-x --help`.
-
-`peer list [query...]` narrows the list by case-insensitive substring of name, node name, IP:port, OS or remark; several terms must all match (`peer list linux 10.0.0`, `peer list prod`). No match exits 1.
-
-Peer remarks are local to the caller and appear in `peer list` and `info` (including JSON). Use `peer add <name> <addr> --token <token> --fingerprint <fingerprint> --remark "production"` when registering, or `peer set <name> --remark "production"` to edit offline; `--remark ""` clears it. Remarks accept one line, at most 300 characters (1200 UTF-8 bytes), without control characters. Re-registering without `--remark` preserves the existing remark.
-
-### Output limits
-
-The same data budgets apply to ordinary output and JSON. JSON escaping, metadata and `read -n` line numbers add presentation overhead.
-
-| Command | Default budget | Retrieve omitted data |
-|---|---|---|
-| `exec`, `job logs` | stdout/stderr share first + last 100 lines / 16KB each; 2000 characters per line | Full local `log` retained after any cut; `--full` removes normal trimming |
-| Multi-peer `exec` | Each peer shares first + last 50 lines / 8KB each | Each peer has its own full local log |
-| `read` without an end line | 2000 lines / 64KB; 2000 characters per line. Several paths share this one window; files that no longer fit are listed as `skipped` | `--lines N:` (or `path#N:` with several paths) / JSON `next_start` continues; clipped lines give a `get` command for full text |
-| `ls` | 500 entries; up to 60KB of serialized entries, reserving space for metadata within 64KB | `--offset N` / JSON `next_offset`; `--max` changes the entry count |
-| `find` | 200 paths, newest first; scan stops after 100000 matches (`total_capped`) | Narrow the pattern/dir or raise `--max` |
-| `grep` | 200 matches (files with `-l`/`-c`) / 300 characters per line; up to 60KB of serialized entries including `-C/-A/-B` context lines | Same pagination as `ls`; narrow with `--glob` |
-| `sync` | Lists 30 changed paths (`+` written, `-` deleted) and 30 conflicts after the totals; files left alone and skipped files: 10 names each, plus counts | `--dry-run --json` before syncing shows the same plan; totals are always complete |
-| `desktop windows` | 50 windows / 32KB of entries; titles clipped to 200 characters | `--offset` / `next_offset`, `--max`; `--full` preserves titles and raises the page byte cap to 8MB, while `--max` still applies |
-| `desktop screenshot` | PNG preview: longest edge <=1600 pixels and <=1MB; shrinks further if needed | `--max-edge N`, a smaller `--region`, or `--full` for original pixels (hard cap 64M pixels / 32MB PNG) |
-
-- JSON reports `truncated`, omitted line/byte/character counts, and a log path or continuation cursor. List/search pages stop after detecting another result, so the remaining count is a lower bound. Ordinary output gives the equivalent retrieval command on stderr. Page order is stable while the tree and file contents remain unchanged.
-- `ls` / `grep --full` removes byte and row clipping; `--max` still applies. Old peers without pagination reject a requested nonzero offset with an upgrade hint rather than silently repeating the first page.
-- An explicit `read --lines START:END` permits long lines but remains capped by `max_read_kb`; a single line exceeding that cap returns an error with a download command.
-- Explicit large-output representations remain memory-bounded: single-peer `--full --json` keeps at most 1MB total, and multi-peer `--full` keeps 8MB per peer. Any remainder is available in the full local log. Single-peer ordinary `--full` streams all output.
-
-### Native Windows desktop observation
-
-Available from 0.0.11. The caller can run on any supported OS; the peer must run Windows 10 (1703+) or Windows 11 in an unlocked, connected user session. The feature is off by default. The peer owner enables all authenticated callers' read-only desktop observation with `[policy] desktop_capture = true`, then restarts `serve`. This gates the desktop API separately from workspace paths and command rules; arbitrary `exec` commands still run with the serve user's rights. A Windows service in session 0 cannot capture the interactive user's desktop.
+**4 · Tell your agent.** Install the [Skill](skills/agent-cli-x/SKILL.md), about 1k tokens, which is loaded only when needed. For Claude Code:
 
 ```bash
-agent-cli-x desktop windows win --title Codex --max 10
-agent-cli-x desktop screenshot win --out ./foreground.png
-agent-cli-x desktop screenshot win --window 0x123ABC --out ./window.png --json
-agent-cli-x desktop screenshot win --region -1920,0,800,600 --out ./region.png
+mkdir -p ~/.claude/skills/agent-cli-x
+agent-cli-x skill > ~/.claude/skills/agent-cli-x/SKILL.md
 ```
 
-PNG bytes travel directly over the pinned TLS connection; no capture scripts, remote image files, or Base64 stdout are used. `--out` is a **local file**, is returned as an absolute `path`, and never overwrites an existing file (105). Without `--out`, a unique PNG is saved under the caller's `~/.agent-cli-x/screenshots/`. Failed downloads remove their partial local file. Successful screenshots remain until the caller removes them.
+Then ask in plain words: *"Run the tests on build-01 and fix what fails."* Any other agent can read the same guide with `agent-cli-x skill`.
 
-Coordinates are physical virtual-desktop pixels, including negative monitor origins. JSON includes `rect`, image `width`/`height`, `scale_x`/`scale_y` (source pixels per image pixel), and UTC `captured_at`. For example, desktop X = `rect.x + image_x * scale_x`. Window captures also report `dpi`; screen/region captures report `null` because they may span monitors with different DPI settings.
+## Features
 
-Capture reads **displayed pixels**, including layered/overlapping windows. Selecting a window crops its visible desktop bounds; it does not activate it or recover covered content. Background targets and partly off-screen windows receive a warning. Hidden, minimized or wholly off-screen targets are rejected. Window enumeration order can change with the desktop's Z-order; rerun the title filter when a window disappears. No keyboard, mouse, activation, or accessibility controls are included in this phase.
-
-`info` exposes native support and the permission state. Errors use 102 for disabled desktop permission, 103 for a vanished window, 105 for an unusable window/local file conflict, 112 for a locked/disconnected/non-interactive desktop, and 113 for an unsupported peer OS. Images are not stored on the peer; the audit log records metadata, not image bytes or window titles.
-
-Interactive validation on Windows: `cargo test --test e2e native_desktop_roundtrip -- --ignored --test-threads=1`. This uses isolated client/server profiles and only reads pixels; it does not activate windows or upgrade an existing service.
-
-### Network proxy
-
-When this machine downloads slowly and a peer has a better network, run the command here and let its traffic leave through the peer:
+### Run commands
 
 ```bash
-agent-cli-x proxy dev -- pnpm install
-agent-cli-x proxy dev -- git clone https://github.com/owner/repo
-agent-cli-x proxy dev -- curl -fLO https://example.com/big.zip
+agent-cli-x exec build-01 --cwd proj:web --timeout 1200 "pnpm build"
+agent-cli-x exec build-01 --script ./release.sh          # a local script, no quoting problems
+agent-cli-x exec build-01 --out fix.patch "git diff"     # complete stdout into a local file
+agent-cli-x exec build-01 --detach "cargo test"          # background job: job logs / list / kill
+agent-cli-x exec build-01,win-01 "git pull"              # several machines at once, or @all
 ```
 
-**Enable it on the peer** (off by default): set `net_proxy = true` under `[policy]` in its `config.toml`, run `agent-cli-x serve --check`, then restart `serve`. `info` then shows `network proxy: enabled`.
+The remote exit code passes through. Background jobs keep running when `serve` is restarted or upgraded (under systemd, with the unit from the reference).
 
-How it works: while the command runs, this machine listens on a random `127.0.0.1` port with a random password and sets `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, the npm proxy variables and `NODE_USE_ENV_PROXY=1` for the command only. Each connection travels over the usual pinned TLS to the peer, which connects to the target with its own network settings (VPN or TUN included) and resolves the name itself. The peer needs no extra port or firewall rule and stores nothing. The command's exit code is passed through, and one summary line on stderr reports connections and bytes.
+### Work on files
 
-- Only programs that honor the proxy variables use it: npm, pnpm, pip, uv, cargo, git over HTTPS, curl, Go, PowerShell 7 web cmdlets. SSH, Java build tools and some download scripts don't; the summary says `no connections` when the proxy was bypassed. A proxy set in a program's own config (git `http.proxy`, pip `proxy`) may take precedence.
-- `NO_PROXY` entries you already have stay direct, and `localhost` is always direct. Mirrors close to this machine can be faster without the proxy.
-- The peer refuses loopback, link-local and its own addresses unless `net_proxy_local = true`. Other LAN addresses the peer can reach **are** reachable.
-- Tokens issued with `--no-relay` are refused. Every target `host:port` is written to the peer's audit log.
-- Limits: 48 simultaneous connections (further ones wait), idle connections close after 5 minutes. Revoking a token doesn't cut connections already open.
+| | |
+| :-- | :-- |
+| **Find** | `find` by name, `grep` by content with context lines; both honor limits and page through the rest |
+| **Read** | `read` takes several files and line ranges in one call |
+| **Change** | `edit` replaces text that must match once, or applies a batch all-or-nothing; `write` creates files |
+| **Undo** | `rollback <peer> <op_id>` reverts a write, edit, upload, sync push or deletion; `rm` uses the recycle bin |
+| **Transfer** | `put`, `get`, and `cp` directly between two peers |
 
-### Port forwarding
-
-Open a dev server, debugger or database running on a peer from this machine:
+### Sync a project both ways
 
 ```bash
-agent-cli-x forward dev 5173 -- curl -s http://127.0.0.1:5173/    # only while the command runs
-agent-cli-x forward dev 15432:5432 9229                            # until stopped (Ctrl+C)
+agent-cli-x sync build-01 . proj: --dry-run    # show the plan
+agent-cli-x sync build-01 . proj:              # send only new and changed files
+agent-cli-x sync build-01 . proj: --pull       # bring the peer's changes back
 ```
 
-`PORT` listens on the same port here; `LOCAL:REMOTE` picks another local port. Several mappings can be given at once. This machine listens on `127.0.0.1` (and `::1` when available) only. Each connection is a separate tunnel over the pinned TLS connection to the peer, which connects to `127.0.0.1` / `::1` on its side. With `-- <command>` the forwarding lasts while the command runs, its exit code is passed through and one summary line goes to stderr; without a command it runs until stopped.
+`sync` honors `.gitignore` and remembers the last sync. A file changed only on the receiving side is left alone. If both sides changed the same file, it stops and changes nothing.
 
-- On by default because `exec` can reach the same ports anyway; the peer owner can refuse it with `[policy] port_forward = false` (102). Only loopback targets are allowed; other hosts belong to [Network proxy](#network-proxy).
-- A peer port with nothing listening is reported once as a warning and the command still runs (the service may start later). A local port already in use is refused (105) with a suggested alternative.
-- Idle connections close after 1 hour; 48 tunnels per peer at once (shared with `proxy`). Every connection is written to the peer's audit log.
-
-### Remote development on Windows
-
-AI agents mostly write POSIX commands. On a Windows peer, `exec` defaults to PowerShell, so `info` and `peer list` say what else works:
-
-- **POSIX tools.** `serve` detects WinuxCmd, uutils coreutils, busybox, Git for Windows (`usr\bin`) or MSYS2, in that order, and appends that directory to the end of `exec`'s PATH (`posix_tools = "path"`, the default). `grep`, `sed`, `head`, `tail`, `wc`, `xargs` and friends then work in `pwsh`; Windows programs (`find.exe`, `sort.exe`) and PowerShell aliases (`ls`, `cat`, `rm`, `cp`, `mv`, `sort`) keep priority. The shell shows as `pwsh+tools`.
-- With `posix_tools = "full"` the aliases `ls cat cp mv rm sort tee diff find timeout` (and `curl`/`wget` where provided) point to the POSIX programs as well, so `ls -la`, `rm -rf build`, `find . -name '*.rs'` behave as on Linux, while the cmdlets stay available by name (`Get-ChildItem`, `Remove-Item` ...). The shell shows as `pwsh+posix`. Exit codes and pipes between programs work normally.
-- A multi-call program without per-command links (`coreutils.exe`, `busybox.exe`, or `posix_dir` pointing at one) gets hard links for each of its commands under `~/.agent-cli-x/posix/` once. `posix_dir` overrides detection; `posix_tools = "off"` leaves PATH alone. Restart `serve` after installing tools.
-- **bash.** `--shell bash` / `--shell sh` use Git Bash (or MSYS2), never `System32\bash.exe`, which is WSL's launcher and would run the command in Linux. Without Git for Windows these shells fail with 113.
-- **Fresh PATH.** With `login_env = true` (default) every `exec` appends PATH entries that were added to the registry after `serve` started, so tools installed by an earlier `exec` (winget, scoop, installers) are found without a restart.
-
-On Linux, `login_env = true` makes `serve` run the user's login shell once in the background at startup (`$SHELL -l -i`, 10 s limit) and gives `exec` its environment: PATH from `~/.profile` / `~/.bashrc` (nvm, rustup, Go, pyenv), so a `serve` started by systemd finds the same tools as an SSH session. Variables that `serve` sets itself and `--env` still win. If the shell fails, `info` reports it and `exec` keeps the service environment.
-
-### Delegating work to an agent on a peer
-
-A peer with an AI coding CLI (`info` lists `codex`, `claude`, `gemini`) can take a self-contained task while this machine's agent keeps only the brief, the answer and the diff in its context. The other agent's tokens are billed to its own account.
+### Use the other machine's network
 
 ```bash
-agent-cli-x sync dev . home:code/app --delete              # push the current tree
-agent-cli-x exec dev --detach --cwd home:code/app --script task.sh
-#   task.sh: codex exec -s workspace-write -o .agent-answer.md "<task>" > .agent.log 2>&1
-agent-cli-x job logs dev <id> --follow                     # wait; prints only head/tail
-agent-cli-x read dev home:code/app/.agent-answer.md        # the agent's short answer
-agent-cli-x exec dev --cwd home:code/app --out task.patch "git diff"   # review the change locally
-agent-cli-x sync dev . home:code/app --pull                # bring it back
+agent-cli-x forward build-01 5173 -- curl -s http://127.0.0.1:5173/   # its dev server, on your localhost
+agent-cli-x proxy build-01 -- pnpm install                            # runs here, downloads through it
 ```
 
-- Write the brief so it stands alone: the remote agent doesn't see this conversation. Ask for a short final answer in a file instead of reading its log.
-- Sandboxed agents often have no network: build or fetch dependencies on the peer first.
-- Pull before pushing again. If both sides changed a file, `sync` stops with 105 instead of overwriting either version.
+`forward` reaches only the peer's loopback ports. `proxy` is off until the peer's owner enables it.
 
-## Multiple machines
+### At home on Windows
 
-Every machine runs `serve` and registers the others as peers, so A, B and C can all call each other. A full mesh of N machines needs N×(N−1) `peer add` commands. `token add <caller>` prints each one for you.
+Agents tend to write POSIX commands. On a Windows peer, agent-cli-x detects WinuxCmd, coreutils, busybox, Git for Windows or MSYS2 and makes `grep`, `sed`, `head` and similar tools available to PowerShell. `--shell bash` uses Git Bash, not WSL. Idle PowerShell processes are kept ready, so a short command took about 170 ms instead of 520 ms in our local test.
 
-- **One command, many peers.** `exec A,B,C <cmd>` or `exec @all <cmd>` runs in parallel and prints the output grouped by peer, followed by a summary line. The exit code is 0 when every peer succeeded, otherwise the first failing peer's code. `--json` returns one result per peer. `info @all` shows which peers are online, their versions and latency.
-- **Per-caller tokens.** `token add <name>` issues a token for one caller. `token remove <name>` revokes it without affecting the others, and `token rotate <name>` replaces it. Only the sha256 of these tokens is stored, in `~/.agent-cli-x/tokens.toml`. Changes take effect immediately, with no `serve` restart. The audit log records which token made each request (`"caller"`). The original `token` in `config.toml` remains valid under the name `default`.
-- **Version check.** Every response carries the server version. When a peer runs a different version, the client prints a one-time hint to run `agent-cli-x upgrade <peer>`.
-- **New-version reminder.** At most once a day, a detached background process asks GitHub for the latest stable release (the `releases/latest` redirect, no API rate limit) and caches it in `~/.agent-cli-x/update-check.json`. The next command prints one stderr line per new version. Commands never wait for the network. Set `AGENT_CLI_X_NO_UPDATE_CHECK=1` to turn it off; it is also skipped inside `--no-relay` execs and for `serve`. Downloads honor `HTTPS_PROXY` (`http://host:port`), so `agent-cli-x proxy <peer> -- agent-cli-x upgrade <peer> --latest` goes out through a peer's network. A release download gives up after 30 s without data or 5 minutes in total (exit 104, with how far it got); slow downloads print progress every minute. Prebuilt releases exist for Linux x86_64 / aarch64 and Windows x86_64; other platforms use `--binary`.
-- **Remote upgrade.** `upgrade <peer>` uploads the local binary, or `--binary <file>` for a peer with a different OS or architecture. The peer checks the sha256, runs the new file's `--version`, swaps it into place, and restarts. The client waits until the new process answers. Background jobs keep running (see below). Peers on 0.0.2 or earlier have no upgrade endpoint and must be upgraded by hand once.
-  - Under **systemd**, `serve` exits with code 75 and the unit's `Restart=on-failure` brings it back.
-  - Everywhere else (Task Scheduler, a terminal, `nohup`), it starts the new `serve` detached and exits.
-  - Set `AGENT_CLI_X_RESTART=exit` to force the exit-and-restart behaviour for another supervisor.
-  - The client waits up to 60 seconds for the new process (150 seconds for a Windows peer, because Task Scheduler restarts a task no sooner than one minute after it exits), then checks once more. If the peer still isn't back it exits with 104: the restart was issued but not confirmed yet, so check later with `info`.
-- **Restart.** `restart <peer>` restarts `serve` the same way without uploading anything.
-- **Background jobs survive restarts.** Each `exec --detach` job runs under its own small supervisor process (`agent-cli-x job-run`, started detached from `serve`). The supervisor runs the command, writes its output and result into `~/.agent-cli-x/jobs/<id>/` and enforces the timeout. `serve` only reads those files, so a restarted or upgraded `serve` keeps showing, following and killing jobs started before. A job shows as `lost` only if its supervisor is gone (the machine rebooted, or someone killed it). The one exception is systemd with the default `KillMode=control-group`: when `serve` exits for a restart, systemd kills every process in the unit, jobs included. Add `KillMode=process` to the unit as shown in [Start at boot](#start-at-boot-recommended). Until you do, `upgrade` / `restart` refuse while jobs are running unless you pass `--force`, and `doctor` warns about it.
-- **Config check before restarting.** Before `upgrade` or `restart`, the peer validates its own `config.toml`, workspaces and certificate exactly as a fresh `serve` would. If anything is wrong it refuses with exit 109 and says why, instead of restarting into a process that can't start.
-- **Broken config at startup.** Every time `serve` starts successfully it saves a copy as `~/.agent-cli-x/config.toml.last-good`. If `config.toml` later fails to parse or validate, `serve` logs the error and runs on that copy instead of exiting, so the machine stays reachable. `info` then shows a `配置异常` line (`config_error` in `--json`), `info @all` marks the peer, and `doctor` on the machine reports the config as failed. Fix the file and run `restart <peer>`. Note that the old copy may carry looser rules than the ones you were trying to set. A missing `config.toml` does not fall back.
-- **Change the listen port.** `set-port <peer> <port>` asks the peer to listen on the new port as well, confirms through the new port that this machine can reach it, and only then writes `listen` into the peer's `config.toml` and closes the old port. No restart is needed. If the new port can't be reached (a firewall or cloud security group), the change is rolled back and the old port keeps working. Other machines that registered the peer must run `peer set <name> --addr <ip:new-port>`, and the command prints that line for you. Firewall: when the peer's `serve` runs as admin/root it opens the new port itself (Windows: the per-program rule covers every port; Linux: allows the new port in ufw/firewalld) and, once switched, removes the rule it had added for the old port (on Windows, an old per-port `agent-cli-x` rule once the per-program rule exists; on Linux, only ports agent-cli-x opened itself). A rolled-back or expired switch removes the rule for the new port again. Without those rights the error tells you to run `agent-cli-x firewall open` on the peer.
-- **Handshake failures.** When TCP connects but TLS fails, the error says why. A dropped connection usually means something other than `serve` is on that port, for example a port forwarder whose backend `serve` has exited. Check the peer's `~/.agent-cli-x/serve-logs/`.
-- **Not supported:** relaying through another machine (A → B → C) or automatic discovery. Every pair of machines must reach each other directly on the listen port. ([`proxy`](#network-proxy) only forwards a local command's internet traffic; it doesn't forward agent-cli-x calls.)
+With the owner's permission, `desktop screenshot` and `desktop windows` let an agent see the Windows desktop. They are read-only and off by default.
 
-### One-way access
+### Hand a task to another agent
 
-Access is per direction: A can call B only with a token B issued. B never calls back on its own, so if A issues no token to B, B cannot call A directly.
+If a peer has Codex, Claude Code or Gemini CLI installed, your agent can push the project, start the other agent in the background, then read its answer and review the diff. Only the brief, the answer and the diff enter your agent's context. See the [walkthrough](docs/reference.md#delegating-work-to-an-agent-on-a-peer).
 
-B can still go **through a third machine**. If B may `exec` on C and C holds a token for A, B can run `agent-cli-x exec A …` on C, because commands run as C's user with C's credentials. To stop this, issue B's token on C with `--no-relay`:
+### Look after the machines
+
+`info @all` shows which peers are online and their versions, `doctor` checks this machine's setup, and `upgrade <peer> --latest` updates a peer remotely.
+
+## Start at boot
+
+Nobody can restart `serve` remotely once it is down, so set up autostart on every machine you share. The reference has ready-to-use [systemd and Task Scheduler setups](docs/reference.md#start-at-boot-recommended). Run `agent-cli-x doctor` afterwards to check them.
+
+## Security and privacy
+
+- **Connections** use TLS with a pinned certificate fingerprint. If the fingerprint changes, the call is refused.
+- **Access** needs a token. Each caller can have its own, revocable at any time; `token add guest --code` issues one that expires after 4 hours. Pairing works in one direction only.
+- **File commands** stay inside registered workspaces and follow per-path read, create, update and delete rules. `.env` files and private keys are denied by default.
+- **`exec` is not covered by those file rules.** For hard isolation, run `serve` as a separate low-privilege user.
+- **Every request** is written to an audit log on the machine being accessed.
+- **No relay server and no telemetry.** Machines connect to each other directly. The only request agent-cli-x makes on its own is a daily check for a new GitHub release; set `AGENT_CLI_X_NO_UPDATE_CHECK=1` to turn it off.
+
+Details are in the [security model](docs/reference.md#security-model).
+
+## Documentation
+
+| | |
+| :-- | :-- |
+| **[Commands](docs/reference.md#commands)** | Every command and option |
+| **[Output limits](docs/reference.md#output-limits)** | Default budgets and how to get omitted data |
+| **[Multiple machines](docs/reference.md#multiple-machines)** | Tokens, remote upgrades, port changes, one-way access |
+| **[Configuration](docs/reference.md#configuration)** | `config.toml`, path permissions, performance |
+| **[Remote development on Windows](docs/reference.md#remote-development-on-windows)** | POSIX tools, bash, environment |
+| **[Exit codes](docs/reference.md#exit-codes)** | What each code means |
+| **[Agent Skill](skills/agent-cli-x/SKILL.md)** | The short guide agents read |
+
+## Development
 
 ```bash
-# On C
-agent-cli-x token add B --no-relay      # new token
-agent-cli-x token set B --no-relay      # or restrict an existing one (no new token needed)
+cargo build --locked --release
+cargo fmt --check && cargo clippy --all-targets && cargo test
 ```
 
-B's `exec` and background jobs on C then carry `AGENT_CLI_X_NO_RELAY=B`. Inside them, `agent-cli-x` refuses everything that talks to peers or touches credentials (exit 102): `exec`/`info`/file commands to any peer, `peer`, `token`, `whoami --pair`, `upgrade`, `init`, `serve`. Local read-only commands (`whoami`, `fingerprint`, `doctor` without peer checks, `skill`) still work. B cannot clear the variable with `--env`, and `info C` tells B about the restriction. Only C needs this version; A and B need no change. The default token from `config.toml` cannot be restricted, so give restricted callers their own token.
-
-**This prevents mistakes, not attacks.** A command can unset the variable or read C's `~/.agent-cli-x/peers.toml` directly. For a hard boundary, run a second `serve` on C as a separate low-privilege OS user with its own `AGENT_CLI_X_HOME`, port and binary copy. Give B only that instance, and make sure that user cannot read your home directory and that you never run code B can write.
-
-## Configuration
-
-`~/.agent-cli-x/config.toml` (override the folder with `AGENT_CLI_X_HOME`). The generated file is fully commented. Key parts:
-
-```toml
-node_name = "build-01"     # shown to peers; defaults to the hostname
-node_id = "4f0c…"          # random 6-hex short ID generated by init
-listen = "0.0.0.0:47821"
-token = "..."
-
-[workspaces]               # only these directories are reachable
-proj = "D:/code/proj"
-
-[policy]
-deny_paths = [             # hard deny: no access at all, cannot be re-opened by [[policy.paths]]
-  "secrets",               # relative to each workspace root
-  "**/.env",               # glob, any depth
-  "proj:config/prod",      # only in workspace `proj`
-  "C:/Users/me/.ssh",      # absolute
-]
-deny_commands = ["rm -rf /", "git push --force"]   # word-boundary match
-default_timeout_secs = 600
-max_timeout_secs = 3600
-max_transfer_mb = 2048     # per put/get
-max_jobs = 16              # concurrent background jobs
-job_timeout_secs = 86400
-rm_use_trash = true        # rm moves to the recycle bin; false = back up to ~/.agent-cli-x/backup then delete
-net_proxy = false          # true: callers may use this machine as a network exit (see Network proxy)
-port_forward = true        # callers may reach this machine's loopback ports (see Port forwarding)
-login_env = true           # exec gets the login environment (Linux) / registry PATH added after start (Windows)
-posix_tools = "path"       # Windows: "path" | "full" | "off" (see Remote development on Windows)
-# posix_dir = "D:/tools/winuxcmd/usr/bin"   # use these POSIX tools instead of detection
-# prewarm_shells = 2       # idle PowerShell kept ready for exec; unset = 1 (<16 GB RAM) or 2, set = capped at RAM in GB, 0 = off
-prewarm_idle_secs = 600    # release idle warm shells after this long without exec (next exec cold-starts and refills); 0 = keep forever
-
-# CRUD permissions per path (keep these at the end of [policy]).
-# allow: r = read (ls/read/grep/get, exec cwd), c = create, u = update (overwrite/edit), d = delete (rm); "" = none
-[[policy.paths]]
-path = "C:/"               # Windows preset: system drive read-only
-allow = "r"
-
-[[policy.paths]]
-path = "C:/Users/me/code"  # more specific rule wins: full access here
-allow = "rcud"
-
-[[policy.paths]]
-path = "proj:releases"     # may add new files, never overwrite or delete
-allow = "rc"
-```
-
-Path rules (`deny_paths` and `[[policy.paths]]`): relative to each workspace root (`secrets`, `**/.env`), scoped (`proj:config/prod`; `proj:` alone is the workspace root), or absolute (`C:/`, `/etc`); `* ? ** [abc]` globs, case-insensitive on Windows.
-
-How permissions are resolved for a path:
-
-1. The agent-cli-x data folder, or a `deny_paths` match on the path or any parent → no access.
-2. Otherwise walk from the path up to the root; the first level with a matching `[[policy.paths]]` rule decides. At that level, rules without wildcards win over glob rules; several rules of the same kind are intersected. (A glob like `**/*.lock` matches the file itself, so it is more specific than a rule on its directory.)
-3. No match → full access (`rcud`).
-
-`readonly_paths = [...]` from older configs still works and equals `allow = "r"`. **`exec` commands are not covered by path permissions or `deny_paths`**: they run with the full rights of the user `serve` runs as (shown by `info` as "exec 身份"), limited only by `deny_commands`.
-
-### Performance
-
-`serve` is one process: one thread per admitted connection (up to 64 concurrent, including pending TLS handshakes; excess TCP connections are closed before creating a thread), each `exec` a fresh child process. On Windows the dominant cost is PowerShell startup (pwsh ≈ 0.3 s, Windows PowerShell 5.1 ≈ 2 s), so `serve` keeps `prewarm_shells` idle PowerShell processes started and waiting. A request takes one, hands it cwd/env/command over stdin, and a replacement is started in the background. Every command still runs in its own new process, so nothing leaks between calls; when the pool is empty `exec` falls back to a cold start. Measured locally for `exec "echo hi"` round trips: pwsh 520 ms → 170 ms, 5.1 2.6 s → 0.2–0.9 s. If only 5.1 is installed, installing PowerShell 7 (`pwsh`) helps further. `sh`/`bash`/`cmd` start fast and are not prewarmed. After `prewarm_idle_secs` (default 600) without any `exec` the idle processes are released, so an unused machine holds no extra memory; the next `exec` cold-starts once and refills the pool.
-
-## Security model
-
-Intended for machines you own on a trusted network.
-
-- Traffic is TLS. Clients pin the server certificate fingerprint; a changed fingerprint is a hard error (exit 106).
-- Access requires a token: the `default` one from `config.toml`, or a per-caller token from `token add`. Tokens are compared in constant time, and failures are delayed and audited.
-- Rollback re-resolves recorded paths before checking permissions and again before applying each entry, rejecting directory symlinks that would leave the workspace.
-- File operations are confined to workspaces: canonicalized paths, no `..`, no absolute paths, no symlink/junction escapes, deny-list checked on every ancestor. The agent-cli-x data folder is always denied.
-- Path permissions are enforced per operation: `ls`/`find`/`read`/`grep`/`get` and the `exec` working directory need `r`; `write`/`put` need `c` for new files and `u` for existing ones; `edit` needs `u`; `rm` needs `d` on **every** entry it would remove (otherwise nothing is deleted); `rollback` checks the action it performs (restore = `u`, re-create = `c`, remove = `d`). **A shell command itself cannot be sandboxed**: `exec "cat secrets/x"` or `exec "rm x"` still works, and if `serve` runs as root/Administrator so can `exec "npm install -g …"` into a read-only `/usr`. `info` prints the exec user and whether it is elevated so callers can see this. For hard isolation, run `serve` as a dedicated low-privilege OS user and protect directories with file-system permissions.
-- `init` writes OS-specific presets, which you are free to edit:
-  - Windows: `C:/` read-only, `C:/Windows/System32/config` denied; commands such as `rd /s /q c:\`, `Remove-Item -Recurse -Force C:\Windows`, `format c:`, `diskpart`, `bcdedit` blocked. **If your workspaces live on `C:`, add a more specific `[[policy.paths]]` rule for them (e.g. `allow = "rcud"`) to allow writes.**
-  - Linux: `/bin`, `/sbin`, `/lib*`, `/usr`, `/etc`, `/boot`, `/var/lib`, `/proc`, `/sys`, `/dev` read-only; `/etc/shadow`, `/etc/gshadow`, `/etc/sudoers*`, `/root/.ssh` denied; `rm -rf /etc` (and other system dirs), `--no-preserve-root`, `mkfs`, `reboot` etc. blocked.
-  - macOS: `/System`, `/Library`, `/usr`, `/bin`, `/sbin`, `/private/etc`, `/private/var/db`, `/Applications` read-only.
-- `deny_commands` is a guard rail against accidents, not a security boundary. So is `token add --no-relay` (see [One-way access](#one-way-access)).
-- Workspaces and path rules are guard rails too: any authorized caller can already change files through `exec`, so `workspace add <peer> …` is open to every token, and each change is recorded in the audit log (`"op": "workspace"`). Without configured workspaces the user's home directory is served as `home`; the agent-cli-x data dir inside it is always denied.
-- `grep`, `find`, `get` and `ls` skip unreadable paths; `put` refuses to write where it lacks `c`/`u`.
-- Background jobs run as the same user; their output lives in `~/.agent-cli-x/jobs/` (7 days). They survive a normal `serve` restart; a job is marked `lost` when its supervisor is gone.
-- Every write/edit/put is backed up to `~/.agent-cli-x/backup/` (7 days). All requests are logged to `~/.agent-cli-x/audit/YYYY-MM-DD.jsonl` with the client IP and token name.
-- `rm` moves files to the system recycle bin (Windows Recycle Bin, freedesktop Trash on Linux, Trash on macOS), so it is fast and has no size cap; `rollback` restores them from there (Windows/Linux; on macOS restore from the Trash by hand). It refuses to restore over a path that exists again. Trash-backed operations record the exact system entry ID (on Linux also its filesystem identity), so repeated deletion of the same path cannot select an earlier version. Legacy or ambiguous trash records are refused with exit 105 and require manual recovery or deletion in the system recycle bin; their backup metadata is retained. If the recycle bin is unavailable (e.g. a Linux mount without a writable `.Trash` dir) or `rm_use_trash = false`, it falls back to backing up to `~/.agent-cli-x/backup/` and deleting, limited to `max_transfer_mb`. `rm --permanent` skips both and cannot be undone. `purge <op_id>` permanently deletes an earlier `rm`'s recycle-bin entries (needs `d` on the original paths) and removes the operation's backups, freeing the space without waiting for the 7-day cleanup.
-- `serve` writes its own log (startup, token reloads, upgrades, internal errors, panics) to `~/.agent-cli-x/serve-logs/` (7 days) as well as to stderr. When it runs at boot with no console, check this log first.
-
-## Start at boot (recommended)
-
-A peer is only reachable while its `serve` is running, and once it is down nobody can restart it remotely. **Set up autostart on every machine.** Run `serve` **as your own user**, not as SYSTEM/root, so commands see your toolchain and logins. You (or your agent) can apply the snippets below as-is.
-
-**Linux (systemd user unit)**
-
-```ini
-# ~/.config/systemd/user/agent-cli-x.service
-[Unit]
-Description=agent-cli-x serve
-After=network-online.target
-
-[Service]
-ExecStart=%h/.local/bin/agent-cli-x serve --foreground
-Restart=on-failure
-RestartSec=5
-# keep background jobs running when serve restarts or is upgraded
-KillMode=process
-
-[Install]
-WantedBy=default.target
-```
-
-```bash
-systemctl --user daemon-reload
-systemctl --user enable --now agent-cli-x
-sudo loginctl enable-linger $USER   # start at boot and keep running after logout
-```
-
-**Windows (Task Scheduler)**, from an elevated PowerShell, logged in as the user that should run `serve`:
-
-```powershell
-$exe       = (Get-Command agent-cli-x).Source
-$action    = New-ScheduledTaskAction -Execute $exe -Argument 'serve --foreground'
-$trigger   = New-ScheduledTaskTrigger -AtStartup
-$principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType S4U -RunLevel Limited
-$settings  = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) `
-               -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
-               -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew
-Register-ScheduledTask -TaskName agent-cli-x -Action $action -Trigger $trigger -Principal $principal -Settings $settings
-Start-ScheduledTask -TaskName agent-cli-x
-
-# allow the program once (unlike a port rule, it keeps working after `set-port`; upgrades keep the same path)
-& $exe firewall open
-```
-
-Why these settings: Task Scheduler's defaults stop a task after 3 days and skip or stop it on battery power. `S4U` runs it at boot without anyone logged in, with no console window and no stored password. The trade-off is that the task has no network credentials, so mapped drives and Credential Manager logins are unavailable to `exec`. If you need them, use `-AtLogOn` with `-LogonType Interactive` instead. That variant only starts after you log in and shows a console window, and closing the window stops `serve`.
-
-For a manual windowless start, run `agent-cli-x serve`; `agent-cli-x stop` ends it. `stop` exits with code 0, so `Restart=on-failure` and the Task Scheduler restart setting leave it stopped, but autostart starts it again at the next boot: disable it with `systemctl --user disable agent-cli-x` or `Disable-ScheduledTask -TaskName agent-cli-x`. For windowless autostart, use the `S4U` task above. Use `serve --foreground` in Task Scheduler/systemd actions so the manager tracks the actual server and can restart it on failure; default background mode exits the launching process after startup. Update existing task actions/unit files to add `--foreground` when upgrading.
-
-After a reboot, run `agent-cli-x doctor` on the machine. On Windows it flags a task that will stop after 72 hours, a task that stops or won't start on battery, a task that launches a different binary path, and a missing firewall rule. On Linux it flags a unit that isn't enabled and linger that is off. Also run `agent-cli-x info <peer>` from another machine to confirm the peer can be reached.
-
-## Exit codes
-
-Remote exit codes pass through. agent-cli-x's own errors: 100 connect, 101 auth, 102 policy denied, 103 not found, 104 timeout, 105 conflict, 106 fingerprint, 107 local/remote I/O error, 108 other, 109 config (e.g. unknown peer, missing config), 110 bad arguments, 111 busy, 112 desktop unavailable, 113 unsupported (OS, or the peer is too old for this command: run `upgrade`). `grep` and `find` exit 1 when nothing matches; `job logs` exits 137 for a killed job. `upgrade` / `restart` exit 104 when the restart was issued but the peer hasn't come back yet.
+It is written in synchronous Rust with rustls: no async runtime and no OpenSSL. Conventions are in [AGENTS.md](AGENTS.md).
 
 ## License
 

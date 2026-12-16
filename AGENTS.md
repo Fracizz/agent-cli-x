@@ -8,7 +8,7 @@ agent-cli-x 的主要使用者是 AI agent，它的每一行输出都会进入�
 - 任何可能随数据量增长的输出都要有默认上限，并同时按**行数和字节数**限制；单行也要截断（当前 2000 字符）。
 - 被截断时必须：说明省略了多少、怎么拿到其余部分（下一段 `--lines` 范围、`--max`、本地完整日志路径）。不要让 AI 靠猜去重试。
 - `--json` 和普通输出使用**同一套上限**；只有显式的 `--full` / 明确的范围参数才能放开。
-- 当前默认值（改动前先想清楚 token 成本，并同步 README 的 "Output limits" 与 SKILL.md）：
+- 当前默认值（改动前先想清楚 token 成本，并同步 `docs/reference.md` 的 "Output limits"、`docs/reference.zh-CN.md` 的“输出上限”与 SKILL.md）：
 
   | 输出 | 默认上限 | 代码位置 |
   |---|---|---|
@@ -42,7 +42,7 @@ agent-cli-x 的主要使用者是 AI agent，它的每一行输出都会进入�
 ## 技能文档（`skills/agent-cli-x/SKILL.md`）
 
 - 触发后整篇都会进入上下文，目标保持在约 1k token（当前约 4KB）以内。
-- 只写 AI 高频需要的命令、规则和安全约束；低频内容（开机自启、升级细节、配置项说明）放 README，在 SKILL.md 里一句话指过去。
+- 只写 AI 高频需要的命令、规则和安全约束；低频内容（开机自启、升级细节、配置项说明）放 `docs/reference.md`（README 只做介绍和入门），在 SKILL.md 里一句话指过去。
 - 新增功能时先问：AI 不知道它会不会犯错或多走几轮？不会就不写进 SKILL.md。
 - SKILL.md 通过 `include_str!` 编进二进制（`agent-cli-x skill`），修改后要重新构建。
 

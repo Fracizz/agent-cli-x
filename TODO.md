@@ -51,7 +51,7 @@
 - [ ] 覆盖混合 DPI、多屏负坐标、窗口移动、焦点抢占、目标关闭、锁屏及 RDP 会话变化；每个失败都有稳定错误和下一步命令。
 - [ ] 验证 observe-only token 不能控制、control-only token 不能截图，权限撤销生效；失败不遗留按键，文本不进入日志。
 - [ ] 为参数、坐标映射、权限、部分执行状态增加自动化测试；实际输入测试需 Windows 交互桌面，普通 CI 不操作宿主桌面。
-- [ ] README 记录坐标、授权、错误和输入限制；SKILL.md 仅补高频操作与不能自动重试的规则，修改后重建内嵌文档。
+- [ ] `docs/reference.md` 记录坐标、授权、错误和输入限制；SKILL.md 仅补高频操作与不能自动重试的规则，修改后重建内嵌文档。
 
 退出条件：上述闭环及异常场景通过，才进入第三阶段。
 
@@ -89,7 +89,7 @@
 
 - [ ] Windows 实机覆盖原生应用和至少一种实际目标应用；验证可访问性未暴露、虚拟化列表及卡住的目标应用都能有界失败。
 - [ ] 自动化覆盖深树、宽树、超长多字节属性、JSON 转义后的字节上限、分页过期、跨调用方引用、重复匹配及失效元素。
-- [ ] 将 tree/find 的预算与继续方式加入 README 的 Output limits；技能只补查询、引用失效和授权的必要规则。
+- [ ] 将 tree/find 的预算与继续方式加入 `docs/reference.md` 的 Output limits；技能只补查询、引用失效和授权的必要规则。
 - [ ] 涉及输出限制时同步更新 `src/client/output.rs` 单测和 `tests/e2e.rs` 的 `output_limits_save_context`。
 - [ ] 各阶段提交前执行 `cargo fmt --check`、`cargo clippy --all-targets`、`cargo test`；另附 Windows 构建和交互桌面验收结果。
 

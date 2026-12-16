@@ -1,122 +1,197 @@
+<div align="center">
+
 # agent-cli-x
 
-[English](README.md) · **简体中文**
+### 一个 AI 助手，用上你所有的机器。
 
-在当前终端调用另一台机器编译或跑测试，查看日志，也可以读写已登记项目中的文件。调用端和远端使用同一个二进制，命令输出与文件读取都有默认上限，方便 AI 编程助手直接处理。
+**在 Linux 服务器上编译，在 Windows 主机上打包，在测试机上查数据库，都在你正开着的 Claude Code 或 Codex 会话里完成。**<br>
+每台机器只放一个小巧的二进制文件。输出先精简再交给模型，文件改错了可以撤销。
 
-[下载 Windows / Linux 版](https://github.com/Fracizz/agent-cli-x/releases/latest) · [快速开始](#快速开始) · [Agent Skill](skills/agent-cli-x/SKILL.md) · [安全与权限](#安全与权限)
+[![Release](https://img.shields.io/github/v/release/Fracizz/agent-cli-x?label=release&color=111111)](https://github.com/Fracizz/agent-cli-x/releases/latest) [![CI](https://github.com/Fracizz/agent-cli-x/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/Fracizz/agent-cli-x/actions/workflows/ci.yml) [![License](https://img.shields.io/badge/license-MIT-111111)](LICENSE) ![Windows](https://img.shields.io/badge/Windows-x64-0078D4) ![Linux](https://img.shields.io/badge/Linux-x64%20%7C%20ARM64-FCC624)
 
-## 安装
+**[下载](https://github.com/Fracizz/agent-cli-x/releases/latest)** &nbsp;·&nbsp; **[快速开始](#快速开始)** &nbsp;·&nbsp; **[使用参考](docs/reference.zh-CN.md)** &nbsp;·&nbsp; **[Agent Skill](skills/agent-cli-x/SKILL.md)** &nbsp;·&nbsp; **[更新日志](CHANGELOG.zh-CN.md)** &nbsp;·&nbsp; [English](README.md) · **简体中文**
 
-在调用端和目标主机上安装。发布页提供 Windows x64、Linux x64 与 Linux ARM64（aarch64）的预编译二进制。解压后把可执行文件加入 PATH，例如 Windows 的用户 `%USERPROFILE%\bin` 或 Linux 的 `~/.local/bin`。
+<br>
 
-源码安装需要 Rust 1.88 或更新版本。
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/architecture-zh-dark.svg">
+  <img src="docs/img/architecture-zh-light.svg" width="900" alt="你电脑上的 Claude Code、Codex 或任意 Shell 调用 agent-cli-x，经固定指纹的 TLS 把命令发到其他机器，再带回精简后的输出和退出码。">
+</picture>
 
-```bash
-cargo install --git https://github.com/Fracizz/agent-cli-x
+</div>
+
+<br>
+
+## agent-cli-x 适合你吗？
+
+AI 助手运行在一台机器上，项目却常常要用到另一台。让助手直接用 SSH 也可以，但多层引号容易写错，一次构建日志就可能占满上下文，Windows 和 Linux 主机还得用两套办法。agent-cli-x 是专门给 AI 助手用的远程命令行：
+
+- **输出不撑爆上下文**：日志、文件读取和列表默认都有上限，并说明怎么取其余内容。命令打印了 5000 行，只返回头尾各 100 行，完整日志保存在你的电脑上。
+- **少走弯路**：退出码稳定，报错直接给出下一条可执行的命令；`exec --script` 发送本地脚本文件，不用处理多层引号。
+- **Windows 和 Linux 一个用法**：命令相同，`工作区:路径` 写法也相同，Windows 主机不用装 SSH 服务。
+- **改错了能撤销**：写入、编辑、上传和删除都会返回操作 ID，用 `rollback` 恢复。
+
+如果你的 AI 助手需要操作它所在机器以外的机器，它就适合你。如果所有工作都在一台机器上完成，就不需要它；如果只是自己手动登录服务器，SSH 就够了。
+
+它**不是沙箱**：`exec` 拥有启动 `serve` 的用户的全部权限。请只用在自己管理的机器和可信网络上。
+
+## 实际效果
+
+`build-01` 上有个测试没通过，助手找到代码、改好，再跑一遍：
+
+```console
+$ agent-cli-x exec build-01 --cwd proj: "python test_pager.py"
+Traceback (most recent call last):
+  ...
+AssertionError: got 10 pages, want 11
+
+$ agent-cli-x grep build-01 "def page_count" proj: -A 2
+proj:src/pager.py:1:def page_count(total, size):
+proj:src/pager.py-2-    """Number of pages needed to show `total` items."""
+proj:src/pager.py-3-    return total // size
+
+$ agent-cli-x edit build-01 proj:src/pager.py --old "return total // size" --new "return -(-total // size)"
+edited proj:src/pager.py, 1 replacements, starting at line 3
+  op_id=20261216-121657-296966 (undo: agent-cli-x rollback <peer> 20261216-121657-296966)
+
+$ agent-cli-x exec build-01 --cwd proj: "python test_pager.py"
+2 checks passed
 ```
-
-在已克隆的仓库中，也可执行 `cargo build --locked --release`，再将 `target/release/` 里的程序加入 PATH。
 
 ## 快速开始
 
-在项目所在主机上，用负责跑构建的用户执行。将工作区路径换成项目的真实路径，并确保调用端可在可信网络上访问监听端口。Windows 可使用 `--workspace proj=D:/code/proj`。
+**1 · 安装**。两台机器都要装：AI 助手所在的机器，和它要操作的机器。
+
+Linux（x64 或 ARM64，静态链接）：
+
+```bash
+R=https://github.com/Fracizz/agent-cli-x/releases
+V=$(curl -fsSI $R/latest | tr -d '\r' | sed -n 's#^[Ll]ocation: .*/tag/##p')
+mkdir -p ~/.local/bin
+curl -fsSL "$R/download/$V/agent-cli-x-$V-$(uname -m)-linux-musl.tar.gz" | tar xz -C ~/.local/bin
+```
+
+Windows（x64）：从[发布页](https://github.com/Fracizz/agent-cli-x/releases/latest)下载 zip，把 `agent-cli-x.exe` 放进 `PATH` 里的目录。
+
+<sub>每个压缩包旁都有对应的 `.sha256` 校验文件。装有 Rust 1.88 或更新版本时，也可以 `cargo install --git https://github.com/Fracizz/agent-cli-x`。以后用 `agent-cli-x self-update` 更新本机。</sub>
+
+**2 · 开放项目目录**。在项目所在的机器上，用平时跑构建的用户执行：
 
 ```bash
 agent-cli-x init --name build-01 --workspace proj=/home/me/proj
-agent-cli-x serve
-agent-cli-x token add dev-workstation
+agent-cli-x serve                  # 在后台运行
+agent-cli-x token add my-laptop    # 打印配对命令
 ```
 
-不加 `--workspace` 时，主机的用户主目录会作为工作区 `home`（可读写）提供，授权后即可直接操作。要加目录，在主机上执行 `agent-cli-x workspace add proj /home/me/proj --default`，或由已授权的调用端执行 `agent-cli-x workspace add build-01 proj /home/me/proj --default`。它会保留注释地修改 `config.toml`，按 `serve` 的规则校验并重启 `serve`，不用手改配置；配置了任意工作区后，自动的 `home` 工作区不再提供。工作区名至少 2 个字符；工作区在 Windows 的 `C:` 盘上时加 `--allow rcud` 放开写权限。
+<sub>Windows 上写成 `--workspace proj=D:/code/proj`。`C:` 盘默认只读，项目在 C 盘时，`init` 不加 `--workspace`，再执行 `agent-cli-x workspace add proj C:/code/proj --allow rcud`。默认端口是 47821；如果 `serve` 提示缺少防火墙规则，执行 `agent-cli-x firewall open`。</sub>
 
-在项目主机上运行 `agent-cli-x fingerprint`，核对配对命令里的指纹。在调用端执行 `token add` 打印的配对命令，填写可达地址并使用已核对的指纹。然后检查连接，在登记的工作区运行测试。
+**3 · 配对**。先在项目主机上运行 `agent-cli-x fingerprint` 核对指纹，再到 AI 助手所在的机器上执行刚才打印的 `agent-cli-x peer add …`，然后试一下：
 
 ```bash
 agent-cli-x info build-01
-agent-cli-x exec build-01 --cwd proj: cargo test
+agent-cli-x exec build-01 --cwd proj: "git status"
 ```
 
-临时授权可改用授权码：`agent-cli-x token add guest --code` 签发全权限临时令牌，默认 4 小时有效，`--ttl 8h` 延长到 8 小时；到期后调用返回 101，用 `token rotate guest` 续期；所有授权码都到期且tokens.toml 中没有长期令牌（默认令牌不计）时，`serve` 自动停止（退出码 0）。一次性使用时可跳过 `init`：本机未初始化时 `token add` 会先按默认值自动初始化；本机 `serve` 未运行时会提示先执行 `agent-cli-x serve`。
-
-如果配对时用了其他名字，把 `build-01` 换成登记的名字。需要再次查看默认令牌的配对命令时，在项目主机运行 `agent-cli-x whoami --pair`。
-
-`serve` 默认在后台运行，监听就绪后返回 PID，关掉终端仍可继续运行。启动时会检查一次入站防火墙：缺规则时，以管理员 / root 运行会自动放行（Windows 按程序放行，长期有效，改端口、升级都无需再改），否则在终端提示一次，按提示执行 `agent-cli-x firewall open` 即可。日志在 `~/.agent-cli-x/serve-logs/`。排查问题或交给服务管理器时用 `serve --foreground`。在本机执行 `agent-cli-x stop` 可停止服务（只能在本机执行，后台任务继续运行；配置了开机自启时下次开机仍会启动）。配置重启后自动启动，可参考 [Linux systemd 与 Windows 任务计划程序示例](README.md#start-at-boot-recommended)，再运行 `agent-cli-x doctor` 验证。
-
-给 Codex、Claude Code 等助手使用时，可安装 [Agent Skill](skills/agent-cli-x/SKILL.md)，或运行 `agent-cli-x skill` 查看。
-
-## 常用操作
-
-| 操作 | 命令 |
-| --- | --- |
-| 查在线状态、系统、Shell 和工作区 | `agent-cli-x info build-01` |
-| 在登记的项目目录跑命令 | `agent-cli-x exec build-01 --cwd proj: cargo test` |
-| 读取文件的指定行 | `agent-cli-x read build-01 proj:Cargo.toml --lines 1:40` |
-| 按文件名查找 | `agent-cli-x find build-01 '*.rs' proj:` |
-| 将远端文件下载到本机 | `agent-cli-x get build-01 proj:Cargo.toml ./remote-Cargo.toml` |
-| 把本地目录增量同步到远端（只传有变化的文件） | `agent-cli-x sync build-01 ./web proj:web --delete` |
-| 把远端的改动取回本地 | `agent-cli-x sync build-01 ./web proj:web --pull` |
-| 在本机访问远端的开发服务 / 调试 / 数据库端口 | `agent-cli-x forward build-01 5173 -- curl -s http://127.0.0.1:5173/` |
-| 把本地文件作为远端命令的标准输入 | `agent-cli-x exec build-01 --stdin dump.sql "psql app"` |
-| 诊断本机服务与已登记的对端 | `agent-cli-x doctor` |
-
-路径用 `工作区名:相对路径`。使用 `exec --detach` 可运行后台任务，再通过 `job list`、`job logs` 或 `job kill` 管理。可用 `rollback` 撤销支持回滚的写入、编辑、上传与删除操作。完整语法见[命令参考](README.md#commands)。
-
-## 远程开发
-
-- **`sync`**：先发清单（路径、大小、sha256），只传新增或变化的文件；默认推送到对端，`--pull` 把对端的改动取回本地。遵守 `.gitignore`（`--no-ignore` 关闭）与 `--exclude`，跳过 `.git` 和符号链接。每次同步都会记录在 `~/.agent-cli-x/sync/`，下次按三方比对：只在接收一侧改过的文件保持不动并提示，两侧都改过的是冲突（退出码 105，什么都不改）；`--force` 不看记录，让接收一侧与发送一侧一致。`--delete` 删除发送一侧已没有的文件，但任一侧 `.gitignore` 忽略的、接收一侧上次同步后新建的不删。推送是同一次操作，`rollback <op_id>` 全部撤销；取回时被覆盖或删除的本地文件备份在 `~/.agent-cli-x/sync-backup/`（保留 7 天）。`--dry-run` 只看计划。
-- **`exec --out <文件>`**：stdout 完整写入本地文件（不截头尾），屏幕上只有一行汇总，适合取 `git diff` 补丁或生成的文本。
-- **委派给对端的 AI**：对端装有 codex / claude / gemini 时（`info` 会列出），可以 `sync` 过去，`exec --detach --script` 运行它，读它写在文件里的结论，`exec --out` 取 diff 审阅，再 `sync --pull` 取回。本机上下文只有任务说明、结论和 diff，对方的 token 记在它自己的账号上。详见 [Delegating work to an agent on a peer](README.md#delegating-work-to-an-agent-on-a-peer)。
-- **`forward`**：本机 `127.0.0.1` 上的端口映射到对端回环地址上的端口，`PORT` 两端同号，`LOCAL:REMOTE` 换本机端口。带 `-- 命令` 时只在命令运行期间转发并透传退出码，否则一直转发到 Ctrl+C。对端默认允许（`exec` 本来也能访问这些端口），可用 `[policy] port_forward = false` 关闭；只能连对端回环地址。
-- **`exec --stdin`**：本地文件（`-` 为管道）作为远端命令的标准输入，最多 8 MB，不能与 `--detach` 同用。PowerShell 里用 `[Console]::In.ReadToEnd()` 读取。
-- **Windows 对端的 POSIX 命令**：`serve` 依次探测 WinuxCmd、uutils coreutils、busybox、Git for Windows（`usr\bin`）、MSYS2，默认（`posix_tools = "path"`）把目录追加到 `exec` 的 PATH 末尾，`grep`、`sed`、`head`、`tail`、`wc`、`xargs` 等可直接用，`ls`、`cat`、`rm`、`cp`、`mv`、`sort` 仍是 PowerShell 命令，`peer list` / `info` 显示 `pwsh+tools`。设为 `"full"` 后这些名字也指向 POSIX 程序（显示 `pwsh+posix`），cmdlet 仍可用全名调用。只有 `coreutils.exe` / `busybox.exe` 这类多调用程序时，会在 `~/.agent-cli-x/posix/` 为每个子命令建一次硬链接；`posix_dir` 可指定目录或程序。装好工具后重启 `serve`。
-- **bash**：Windows 上 `--shell bash` / `sh` 使用 Git Bash（或 MSYS2），不会用 `System32\bash.exe`（那是 WSL 启动器）。
-- **登录环境**（`login_env = true`，默认）：Linux 上 `serve` 启动后在后台运行一次登录 shell，把 `~/.profile`、`~/.bashrc` 里的 PATH（nvm、rustup、Go 等）交给 `exec`，systemd 启动的服务也能找到这些工具；Windows 上每次 `exec` 补上 `serve` 启动后才写进注册表的 PATH，之前 `exec` 里新装的工具无需重启即可使用。
-- `info` 列出对端已安装的常用开发工具（git、rg、python、node、cargo、go、docker 等）。
-
-详见 [Port forwarding](README.md#port-forwarding) 与 [Remote development on Windows](README.md#remote-development-on-windows)。
-
-## 经对端下载（代理）
-
-本机下载慢、某台对端网络好时，命令仍在本机执行，流量经对端出去：
+**4 · 告诉 AI 助手**。安装 [Skill](skills/agent-cli-x/SKILL.md)，约 1k token，用到时才加载。以 Claude Code 为例：
 
 ```bash
-agent-cli-x proxy build-01 -- pnpm install
-agent-cli-x proxy build-01 -- git clone https://github.com/owner/repo
+mkdir -p ~/.claude/skills/agent-cli-x
+agent-cli-x skill > ~/.claude/skills/agent-cli-x/SKILL.md
 ```
 
-默认关闭：在对端 `config.toml` 的 `[policy]` 下设 `net_proxy = true`，执行 `agent-cli-x serve --check` 后重启服务，`info` 显示 `network proxy: enabled` 即可使用。仅对识别 `HTTP_PROXY` / `HTTPS_PROXY` 的程序有效（npm、pnpm、pip、uv、cargo、git over HTTPS、curl 等，SSH 与 Java 工具不识别）；结束时 stderr 汇总连接数与流量，显示 `no connections` 表示命令没有走代理。对端默认拒绝访问其回环、链路本地和本机地址，但能访问它可达的局域网地址；`--no-relay` 令牌不能使用。详见[代理参考](README.md#network-proxy)。
+之后直接说：“在 build-01 上跑测试，把失败的修好。”其他助手可以运行 `agent-cli-x skill` 阅读同一份指南。
 
-## 输出上限
+## 功能
 
-普通输出和 JSON 使用同样的数据预算。输出被截断时，命令会给出日志路径或继续读取的参数。
+### 执行命令
 
-| 操作 | 默认上限与续读方法 |
-| --- | --- |
-| `exec` / `job logs` | 头尾各 100 行、各 16 KB，单行 2000 字符。截断时保留完整本机日志 |
-| 多主机 `exec` | 每台主机头尾各 50 行、各 8 KB，分别保存完整日志 |
-| `read` 未指定结束行 | 2000 行 / 64 KB，单行 2000 字符，多文件共用同一窗口。用 `--lines N:` 或 `path#N:` 继续 |
-| `ls` | 500 条 / 60 KB 条目 JSON。用 `--offset` 分页，用 `--max` 调整条数 |
-| `find` | 按修改时间倒序，默认 200 条。缩小范围或调整 `--max` |
-| `grep` | 200 条匹配或文件 / 60 KB 条目 JSON（含上下文），单行 300 字符。可分页或用 `--glob` 缩小范围 |
-| `sync` | 总数之后最多列出 30 条变更路径（`+` 写入，`-` 删除）和 30 条冲突；保持不动、跳过的文件各列 10 个并给总数。同步前用 `--dry-run --json` 查看同一份计划 |
+```bash
+agent-cli-x exec build-01 --cwd proj:web --timeout 1200 "pnpm build"
+agent-cli-x exec build-01 --script ./release.sh          # 发送本地脚本，没有引号问题
+agent-cli-x exec build-01 --out fix.patch "git diff"     # stdout 完整写入本地文件
+agent-cli-x exec build-01 --detach "cargo test"          # 后台任务，用 job logs / list / kill 管理
+agent-cli-x exec build-01,win-01 "git pull"              # 多台机器同时执行，也可以用 @all
+```
 
-Windows 桌面查看功能默认关闭。目标主机启用后，可只读列出窗口或捕获屏幕可见区域，常规截图预览最长边为 1600 像素、PNG 最多 1 MB。会话、权限和其他输出上限见[桌面查看](README.md#native-windows-desktop-observation)与[输出参考](README.md#output-limits)。
+远端命令的退出码原样返回。`serve` 重启或升级时，后台任务继续运行（systemd 下需使用参考文档里的配置）。
 
-## 多台机器
+### 操作文件
 
-可在多台机器上分别运行 `serve` 并登记所需的对端。连接关系按方向配置，由被访问的一方为调用者签发令牌。可为每个调用者单独撤销或轮换令牌。用 `exec A,B,C` 或 `exec @all` 并行运行命令，用 `info @all` 查看各端的在线状态和版本。
+| | |
+| :-- | :-- |
+| **查找** | `find` 按文件名，`grep` 按内容并可带上下文；结果有上限，可以继续取 |
+| **读取** | `read` 一次可读多个文件和行范围 |
+| **修改** | `edit` 替换唯一匹配的文本，也可以批量修改，要么全部生效，要么都不改；`write` 写入文件 |
+| **撤销** | `rollback <peer> <op_id>` 撤销写入、编辑、上传、同步推送或删除；`rm` 默认移到回收站 |
+| **传输** | `put` 上传、`get` 下载，`cp` 在两台对端之间直接复制 |
 
-后台任务由独立进程管理，通常可跨服务重启继续运行。systemd 需按自启示例配置 `KillMode=process`。对端升级、重启、迁移端口和单向权限见[多主机参考](README.md#multiple-machines)。
+### 双向同步项目
 
-## 安全与权限
+```bash
+agent-cli-x sync build-01 . proj: --dry-run    # 先看计划
+agent-cli-x sync build-01 . proj:              # 只传新增和改过的文件
+agent-cli-x sync build-01 . proj: --pull       # 把对端的改动取回来
+```
 
-- 适用于你管理的机器和可信网络。连接使用 TLS 并固定服务端指纹，调用需要令牌。
-- 文件接口经过工作区、拒绝列表以及按路径配置的读写权限检查。工作区与访问规则保存在 `~/.agent-cli-x/config.toml`。可用 `AGENT_CLI_X_HOME` 指定配置目录。
-- `exec` 以运行 `serve` 的系统用户权限执行。工作区规则只检查文件接口和工作目录，Shell 命令的隔离由系统权限负责。需要强隔离时，使用独立的低权限系统用户，并配置文件系统权限。
-- 写入、编辑和上传会保留备份，文件删除默认使用系统回收站。请求写入 `~/.agent-cli-x/audit/`，记录来源 IP 和调用令牌名称。
+`sync` 遵守 `.gitignore`，并记住上一次同步的状态。只在接收一侧改过的文件保持不动；同一个文件两边都改过时，它会停下来，什么都不改。
 
-[配置字段](README.md#configuration) · [安全模型](README.md#security-model) · [退出码](README.md#exit-codes)
+### 借用另一台机器的网络
+
+```bash
+agent-cli-x forward build-01 5173 -- curl -s http://127.0.0.1:5173/   # 在本机访问它的开发服务
+agent-cli-x proxy build-01 -- pnpm install                            # 在本机运行，经它下载
+```
+
+`forward` 只能访问对端回环地址上的端口。`proxy` 默认关闭，由对端的所有者开启。
+
+### 适配 Windows
+
+AI 助手习惯写 POSIX 命令。在 Windows 对端上，agent-cli-x 会自动找到 WinuxCmd、coreutils、busybox、Git for Windows 或 MSYS2，让 PowerShell 里也能用 `grep`、`sed`、`head` 等工具。`--shell bash` 用的是 Git Bash，不会误入 WSL。它还会预先启动空闲的 PowerShell，本地实测一条简单命令的往返从 520 毫秒降到约 170 毫秒。
+
+对端所有者允许后，助手可以用 `desktop screenshot` 和 `desktop windows` 查看 Windows 桌面。这项功能只读，默认关闭。
+
+### 把任务交给另一台机器上的助手
+
+对端装有 Codex、Claude Code 或 Gemini CLI 时，你的助手可以把项目同步过去，在后台启动对方，再读取结论、审阅 diff。进入你这边上下文的只有任务说明、结论和 diff。做法见[完整示例](docs/reference.md#delegating-work-to-an-agent-on-a-peer)（英文）。
+
+### 维护这些机器
+
+`info @all` 查看各对端是否在线和版本，`doctor` 检查本机配置，`upgrade <peer> --latest` 远程升级对端。
+
+## 开机自启
+
+`serve` 一旦停止，就没法从远端把它启动，所以建议每台开放的机器都配置自启。参考文档里有可直接使用的 [systemd 和 Windows 任务计划程序配置](docs/reference.md#start-at-boot-recommended)（英文），配好后运行 `agent-cli-x doctor` 检查。
+
+## 安全与隐私
+
+- **连接**使用 TLS 并固定证书指纹，指纹变了就拒绝调用。
+- **访问**需要令牌。每个调用方可以有自己的令牌，随时能撤销；`token add guest --code` 签发 4 小时后过期的临时令牌。配对是单向的：A 能访问 B，不代表 B 能访问 A。
+- **文件命令**只能访问登记过的工作区，并遵守按路径设置的读、建、改、删权限。`.env` 和私钥文件默认禁止访问。
+- **`exec` 不受上面的文件规则限制**。需要强隔离时，请用单独的低权限用户运行 `serve`。
+- **每次请求**都会写入被访问机器上的审计日志。
+- **没有中转服务器，也没有遥测**：机器之间直接连接。agent-cli-x 自己发起的请求只有每天一次的 GitHub 新版本检查，设置 `AGENT_CLI_X_NO_UPDATE_CHECK=1` 即可关闭。
+
+详见[安全与权限](docs/reference.zh-CN.md#安全与权限)。
+
+## 文档
+
+| | |
+| :-- | :-- |
+| **[使用参考](docs/reference.zh-CN.md)** | 授权、同步、转发、代理和输出上限的中文说明 |
+| **[完整参考](docs/reference.md)**（英文） | 全部命令、配置字段和安全规则 |
+| **[多台机器](docs/reference.md#multiple-machines)**（英文） | 令牌、远程升级、更换端口、单向访问 |
+| **[配置](docs/reference.md#configuration)**（英文） | `config.toml`、路径权限和性能 |
+| **[退出码](docs/reference.md#exit-codes)**（英文） | 每个退出码的含义 |
+| **[Agent Skill](skills/agent-cli-x/SKILL.md)** | 给 AI 助手看的简短指南 |
+
+## 开发
+
+```bash
+cargo build --locked --release
+cargo fmt --check && cargo clippy --all-targets && cargo test
+```
+
+使用同步 Rust 和 rustls 编写，没有异步运行时，也不依赖 OpenSSL。开发约定见 [AGENTS.md](AGENTS.md)。
 
 ## 许可证
 
