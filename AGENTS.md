@@ -53,5 +53,6 @@ agent-cli-x 的主要使用者是 AI agent，它的每一行输出都会进入�
 
 ## 发版
 
+- 改版本号时同步 `skills/agent-cli-x/SKILL.md` 的 `metadata.version` 和正文 `Skill version`（单测 `skill_version_matches_package` 校验）。
 - 每个版本必须同时在 `CHANGELOG.md`（英文）和 `CHANGELOG.zh-CN.md`（中文）写 `## <版本号>` 条目，内容对应。
 - 发布工作流用 `.github/scripts/release_notes.py` 合成中英文发布说明；缺任一语言时在构建前失败。本地可先运行 `python .github/scripts/release_notes.py v<版本号>` 预览。

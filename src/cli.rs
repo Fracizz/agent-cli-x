@@ -3227,6 +3227,16 @@ mod output_compat_tests {
     use super::*;
 
     #[test]
+    fn skill_version_matches_package() {
+        let v = env!("CARGO_PKG_VERSION");
+        assert!(
+            SKILL.contains(&format!("  version: \"{v}\"\n"))
+                && SKILL.contains(&format!("Skill version {v};")),
+            "发版时同步更新 SKILL.md 的 metadata.version 与正文版本号"
+        );
+    }
+
+    #[test]
     fn old_read_responses_progress_without_looping_on_empty_windows() {
         assert_eq!(
             next_read_start(&json!({"start": 1, "end": 2000, "total_lines": 2500})),
