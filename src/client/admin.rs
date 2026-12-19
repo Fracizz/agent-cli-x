@@ -43,8 +43,9 @@ pub fn workspace(client: &Client, body: &Value) -> Result<Value> {
 /// 更换对端监听端口：对端先在新端口上监听，本机经由新端口确认后才切换；
 /// 新端口连不上就撤销，对端继续用旧端口。成功后更新本机登记的地址。
 pub fn set_port(client: &Client, port: u16) -> Result<Value> {
-    let old_addr = client.addr().to_string();
     let open = client.call("/v1/port", &json!({"action": "open", "port": port}), CALL)?;
+    // 上面的调用可能刚经 hub 找回了新地址，所以之后再取
+    let old_addr = client.addr();
     let new_addr = config::with_port(&old_addr, port);
     let commit = client.with_addr(&new_addr).call(
         "/v1/port",
@@ -122,7 +123,7 @@ pub fn stop(force: bool) -> Result<Value> {
     let cfg = config::load_config(&home)
         .or_else(|e| config::load_config_file(&config::last_good_path(&home)).map_err(|_| e))?;
     let me = local_client(&cfg, tls::local_fingerprint(&home)?);
-    let addr = me.addr().to_string();
+    let addr = me.addr();
     let resp = match me.call("/v1/stop", &json!({"force": force}), CALL) {
         Ok(v) => v,
         Err(e) if e.code == "connect" => return Ok(json!({"addr": addr, "running": false})),

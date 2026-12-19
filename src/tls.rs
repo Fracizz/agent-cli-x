@@ -5,7 +5,10 @@ use crate::util;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
-use rustls::{ClientConfig, DigitallySignedStruct, ServerConfig, SignatureScheme};
+use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+use rustls::{
+    ClientConfig, DigitallySignedStruct, DistinguishedName, ServerConfig, SignatureScheme,
+};
 use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -127,7 +130,98 @@ impl ServerCertVerifier for PinVerifier {
     }
 }
 
-pub fn client_config(pin: Option<&str>) -> Result<(Arc<ClientConfig>, Arc<PinVerifier>)> {
+/// 本机证书与私钥，作为 TLS 客户端证书向 hub 证明“这个指纹就是我”。
+pub struct Identity {
+    cert: CertificateDer<'static>,
+    key: PrivateKeyDer<'static>,
+}
+
+pub fn identity(home: &Path) -> Result<Identity> {
+    let read = |name: &str| {
+        fs::read(home.join(name)).map_err(|e| {
+            AppError::config(format!(
+                "failed to read {name}: {e}. Run `agent-cli-x init` first"
+            ))
+        })
+    };
+    Ok(Identity {
+        cert: CertificateDer::from(read("cert.der")?),
+        key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(read("key.der")?)),
+    })
+}
+
+/// hub 的 TLS 配置：客户端证书可选（查询不需要），接受任意自签证书，但照常验证握手签名。
+pub fn hub_server_config(dir: &Path) -> Result<Arc<ServerConfig>> {
+    let id = identity(dir)?;
+    let cfg = ServerConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| AppError::internal(e.to_string()))?
+        .with_client_cert_verifier(Arc::new(AnyClientCert(provider())))
+        .with_single_cert(vec![id.cert], id.key)
+        .map_err(|e| AppError::config(format!("invalid certificate/private key: {e}")))?;
+    Ok(Arc::new(cfg))
+}
+
+/// 不看证书由谁签发，只要求对方持有私钥；身份由证书指纹决定。
+#[derive(Debug)]
+struct AnyClientCert(Arc<CryptoProvider>);
+
+impl ClientCertVerifier for AnyClientCert {
+    fn client_auth_mandatory(&self) -> bool {
+        false
+    }
+
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        &[]
+    }
+
+    fn verify_client_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _now: UnixTime,
+    ) -> std::result::Result<ClientCertVerified, rustls::Error> {
+        Ok(ClientCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+/// `identity` 非空时附带客户端证书（仅 hub 上报使用）。
+pub fn client_config(
+    pin: Option<&str>,
+    identity: Option<Identity>,
+) -> Result<(Arc<ClientConfig>, Arc<PinVerifier>)> {
     let provider = provider();
     let verifier = Arc::new(PinVerifier {
         pin: pin.map(|s| s.to_string()),
@@ -138,7 +232,12 @@ pub fn client_config(pin: Option<&str>) -> Result<(Arc<ClientConfig>, Arc<PinVer
         .with_safe_default_protocol_versions()
         .map_err(|e| AppError::internal(e.to_string()))?
         .dangerous()
-        .with_custom_certificate_verifier(verifier.clone())
-        .with_no_client_auth();
+        .with_custom_certificate_verifier(verifier.clone());
+    let cfg = match identity {
+        Some(id) => cfg
+            .with_client_auth_cert(vec![id.cert], id.key)
+            .map_err(|e| AppError::config(format!("invalid certificate/private key: {e}")))?,
+        None => cfg.with_no_client_auth(),
+    };
     Ok((Arc::new(cfg), verifier))
 }

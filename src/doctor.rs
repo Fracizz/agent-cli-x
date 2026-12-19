@@ -4,7 +4,7 @@ use crate::client::{self, multi};
 use crate::config;
 use crate::error::Result;
 use crate::platform::run_cmd;
-use crate::{firewall, http, server, tls};
+use crate::{firewall, http, hub, server, tls};
 use serde_json::{json, Value};
 use std::path::Path;
 use std::time::Duration;
@@ -298,7 +298,7 @@ pub fn run(json: bool, check_peers: bool) -> Result<i32> {
             }
             if let Some(fp) = fp {
                 let me = client::admin::local_client(&cfg, fp);
-                let addr = me.addr().to_string();
+                let addr = me.addr();
                 match me.call("/v1/info", &json!({}), Duration::from_secs(10)) {
                     Ok(v) => {
                         let ver = v["version"].as_str().unwrap_or("?");
@@ -340,6 +340,25 @@ pub fn run(json: bool, check_peers: bool) -> Result<i32> {
             let logs = server::log::dir(&home);
             r.add("logs", Level::Ok, logs.display().to_string());
         }
+    }
+
+    match hub::load(&home) {
+        Ok(None) => {}
+        Err(e) => r.add("hub", Level::Fail, e.message),
+        // hub 只在对端换地址时才用到，不可用不影响日常使用，因此只是警告
+        Ok(Some(cfg)) => match hub::lookup(&cfg, &hub::own_fingerprint().unwrap_or_default()) {
+            Ok(found) => r.add(
+                "hub",
+                // 没有 init 过的机器只作为调用方，不需要上报
+                if found.is_some() || hub::own_fingerprint().is_none() {
+                    Level::Ok
+                } else {
+                    Level::Warn
+                },
+                format!("{} reachable; {}", cfg.addr, crate::cli::hub_record(&found)),
+            ),
+            Err(e) => r.add("hub", Level::Warn, e.to_string()),
+        },
     }
 
     if check_peers {

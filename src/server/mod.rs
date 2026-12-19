@@ -20,7 +20,7 @@ pub mod workspace;
 
 use crate::config::{self, Config};
 use crate::error::{AppError, Result};
-use crate::{firewall, http, platform, tls, util};
+use crate::{firewall, http, hub, platform, tls, util};
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use serde_json::{json, Value};
 use std::io::{BufReader, Read, Write};
@@ -303,6 +303,10 @@ fn serve_inner(home: &Path, wait_port_secs: u64, background_child: bool) -> Resu
     // 监听器在独立线程上运行（换端口时会被替换），主线程只需保持进程存活
     let h = admin::spawn_accept(&st, listener, &listen)?;
     st.net.set_active(h);
+    {
+        let st = Arc::clone(&st);
+        hub::start_reporter(home, st.cfg.node_name(), move || st.net.listen());
+    }
     if background_child {
         let mut ready = json!({"pid": std::process::id()});
         if let Some(fw) = fw {

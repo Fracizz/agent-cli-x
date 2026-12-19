@@ -40,6 +40,7 @@ Each host can run the same binary as a client and server. Pairing authorises a c
 | `firewall status\|open\|close` | inbound firewall rule for this machine. `serve` checks it once at startup: when the rule is missing it adds it if running as admin/root, otherwise prints one line with the command to run. `open` adds it by hand (Windows: a per-program rule `agent-cli-x`, valid for any port and across restarts and upgrades; asks for UAC in an interactive terminal. Linux: allows the listen port in ufw/firewalld, needs root: `sudo agent-cli-x firewall open --port N`). `close` removes what agent-cli-x added. Set `AGENT_CLI_X_FIREWALL=off` to keep `serve` from touching the firewall |
 | `token add\|list\|set\|remove\|rotate` | per-caller tokens for this machine (`rotate default` replaces the config token); `add <name> --no-relay` / `set <name> --no-relay\|--allow-relay` stops that caller from hopping to other machines through this one; `add <name> --code [--ttl 8h]` issues an authorization code: a full-access temporary token valid 4h by default (or 8h), rejected with 101 once expired; when every code has expired and no permanent caller token exists (the default token does not count), `serve` stops itself (exit 0); `rotate <name> [--ttl 8h]` renews it |
 | `peer add\|set\|list\|remove` | manage peers (`~/.agent-cli-x/peers.toml`); `list` shows the cached OS/arch and shell, refreshed by `peer add`, `info`, `upgrade` and `cp`; `set <name> --addr <ip:port>` / `--token <t>` changes a peer's address or token after checking it against the registered fingerprint; peers with no cached OS (registered by an older version) are looked up automatically (an unreachable one is retried at most once a day) |
+| `hub serve\|invite\|join\|status\|leave` | address book for machines whose IP changes: unreachable peers are found again by certificate fingerprint; see [Hub](#hub-peers-whose-ip-changes) |
 | `info <peer>` | OS, shell, the user `exec` runs as, installed dev tools (git, rg, python, node, cargo, go, docker ...), Windows POSIX tools and Git Bash, workspaces, deny rules; `info @all` is a one-line-per-peer overview |
 | `desktop windows <peer> [--title text] [--max N] [--offset N]` | visible Windows top-level windows, IDs, physical rectangles and per-window DPI |
 | `desktop screenshot <peer> [--window foreground\|ID\|--screen\|--region X,Y,W,H] [--out local.png]` | native PNG capture, automatically downloaded to this machine; foreground window by default |
@@ -196,7 +197,53 @@ Every machine runs `serve` and registers the others as peers, so A, B and C can 
 - **Broken config at startup.** Every time `serve` starts successfully it saves a copy as `~/.agent-cli-x/config.toml.last-good`. If `config.toml` later fails to parse or validate, `serve` logs the error and runs on that copy instead of exiting, so the machine stays reachable. `info` then shows a `配置异常` line (`config_error` in `--json`), `info @all` marks the peer, and `doctor` on the machine reports the config as failed. Fix the file and run `restart <peer>`. Note that the old copy may carry looser rules than the ones you were trying to set. A missing `config.toml` does not fall back.
 - **Change the listen port.** `set-port <peer> <port>` asks the peer to listen on the new port as well, confirms through the new port that this machine can reach it, and only then writes `listen` into the peer's `config.toml` and closes the old port. No restart is needed. If the new port can't be reached (a firewall or cloud security group), the change is rolled back and the old port keeps working. Other machines that registered the peer must run `peer set <name> --addr <ip:new-port>`, and the command prints that line for you. Firewall: when the peer's `serve` runs as admin/root it opens the new port itself (Windows: the per-program rule covers every port; Linux: allows the new port in ufw/firewalld) and, once switched, removes the rule it had added for the old port (on Windows, an old per-port `agent-cli-x` rule once the per-program rule exists; on Linux, only ports agent-cli-x opened itself). A rolled-back or expired switch removes the rule for the new port again. Without those rights the error tells you to run `agent-cli-x firewall open` on the peer.
 - **Handshake failures.** When TCP connects but TLS fails, the error says why. A dropped connection usually means something other than `serve` is on that port, for example a port forwarder whose backend `serve` has exited. Check the peer's `~/.agent-cli-x/serve-logs/`.
-- **Not supported:** relaying through another machine (A → B → C) or automatic discovery. Every pair of machines must reach each other directly on the listen port. ([`proxy`](#network-proxy) only forwards a local command's internet traffic; it doesn't forward agent-cli-x calls.)
+- **Not supported:** relaying through another machine (A → B → C) or finding unregistered machines. A [hub](#hub-peers-whose-ip-changes) only finds the new address of a peer you already registered. Every pair of machines must reach each other directly on the listen port. ([`proxy`](#network-proxy) only forwards a local command's internet traffic; it doesn't forward agent-cli-x calls.)
+
+### Hub: peers whose IP changes
+
+`peers.toml` stores each peer's address, so a new DHCP lease normally means `peer set <name> --addr` on every caller. A hub does this automatically. It is an address book on one machine; calls still go directly between machines.
+
+```bash
+# On the hub machine (its own address must not change)
+agent-cli-x hub serve                  # foreground, port 47822; run it under a service manager, see below
+agent-cli-x hub invite                 # prints the join command, including the join key
+
+# On every other machine: the printed command
+agent-cli-x hub join 10.0.0.2 --key <join key> --fingerprint <hub fingerprint>
+agent-cli-x hub status                 # hub reachable? which address does it have for this machine?
+```
+
+- **Reporting.** On a joined machine, `serve` reports its LAN addresses at startup, within 10 seconds of a change (IP, or port after `set-port`) and every 10 minutes. `join` and `leave` need no `serve` restart. VPN/proxy/container adapters are skipped as in `whoami --pair`; use `hub join ... --advertise <host[:port]>` to report a fixed address instead (port mapping, NAT). A `serve` listening only on loopback reports nothing.
+- **Looking up.** Only when connecting to a registered peer fails (100), or a different machine answers at its address (106). The caller asks the hub, connects to the reported addresses with the **registered** fingerprint, and on a match saves the address and prints `[agent-cli-x: B moved <old> -> <new>; peers.toml updated]` on stderr. This happens before the request is sent, so a command never runs twice. If it doesn't help, the original error and exit code stay, with a note such as `hub: same address, machine last reported 3h ago` (the machine is probably off). `peer add`, `peer set --addr` and `set-port` never replace the address you gave.
+- **Callers only.** A machine that only calls others doesn't need `init`: `hub join` is enough.
+- **Security.** The hub knows fingerprints, machine names and addresses, never peer tokens. Reports are authenticated by the machine's own TLS certificate, so holding the join key is not enough to register an address for someone else. A compromised hub can reveal the address list or return wrong addresses (the call then fails), but can't impersonate a peer. The join key is in `~/.agent-cli-x/hub.toml` on each machine and `~/.agent-cli-x/hub/join-key` on the hub. To replace it, delete `join-key`, restart the hub and join again everywhere.
+- **If the hub is down**, peers whose address hasn't changed work as before. Its records survive a restart (`~/.agent-cli-x/hub/nodes.json`).
+- **Versions.** The caller and the moved machine both need 0.0.26 or newer.
+
+The hub needs no access to the machine it runs on, so on Linux run it as a throwaway system user:
+
+```ini
+# /etc/systemd/system/agent-cli-x-hub.service
+[Unit]
+Description=agent-cli-x hub (address book)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/agent-cli-x hub serve
+Environment=AGENT_CLI_X_HOME=/var/lib/agent-cli-x-hub
+DynamicUser=yes
+StateDirectory=agent-cli-x-hub
+StateDirectoryMode=0700
+ProtectHome=yes
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+```
+
+With this unit print the join command with `sudo AGENT_CLI_X_HOME=/var/lib/agent-cli-x-hub agent-cli-x hub invite`. Allow the port from your network only, e.g. `sudo ufw allow from 10.0.0.0/8 to any port 47822 proto tcp`.
 
 ### One-way access
 

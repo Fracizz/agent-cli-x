@@ -311,7 +311,7 @@ mod tests {
         let home = std::env::temp_dir().join(format!("acx-tunnel-{}", crate::util::random_hex(6)));
         tls::generate(&home).unwrap();
         let (server_cfg, _) = tls::server_config(&home).unwrap();
-        let (client_cfg, _) = tls::client_config(None).unwrap();
+        let (client_cfg, _) = tls::client_config(None, None).unwrap();
         let (mut client_tls, mut server_tls) = pair();
         let mut server = ServerConnection::new(server_cfg).unwrap();
         let accept = thread::spawn(move || {

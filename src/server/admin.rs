@@ -71,7 +71,7 @@ impl Net {
         self.lock().active = Some(h);
     }
 
-    fn listen(&self) -> String {
+    pub fn listen(&self) -> String {
         self.lock()
             .active
             .as_ref()

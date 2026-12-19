@@ -767,6 +767,25 @@ pub fn save_peers(home: &Path, peers: &Peers) -> Result<()> {
     Ok(())
 }
 
+/// 对端换了地址：更新所有指向同一台机器旧地址的登记（可能用不同 token 登记了多个名称）。
+/// 多对端命令会并行找回地址，进程内串行读写，避免互相覆盖。
+pub fn move_peer(home: &Path, fingerprint: &str, old: &str, new: &str) -> Result<()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut peers = load_peers(home)?;
+    let mut changed = false;
+    for p in peers.peers.values_mut() {
+        if p.addr == old && p.fingerprint.eq_ignore_ascii_case(fingerprint) {
+            p.addr = new.to_string();
+            changed = true;
+        }
+    }
+    if changed {
+        save_peers(home, &peers)?;
+    }
+    Ok(())
+}
+
 // ---------------- tokens.toml ----------------
 
 /// config.toml 里 `token` 的名称；`tokens.toml` 中不能使用。

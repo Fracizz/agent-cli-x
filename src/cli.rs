@@ -3,7 +3,7 @@
 use crate::client::{self, multi, output::ExecOutput, Client};
 use crate::config::{self, Peer, TokenEntry, DEFAULT_TOKEN_NAME};
 use crate::error::{AppError, Result};
-use crate::{doctor, http, server, tls, update, util, wsconfig};
+use crate::{doctor, http, hub, server, tls, update, util, wsconfig};
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -135,6 +135,9 @@ enum Cmd {
     /// Manage peers
     #[command(subcommand)]
     Peer(PeerCmd),
+    /// Address book for machines whose IP changes: they report to the hub, callers find them by certificate
+    #[command(subcommand)]
+    Hub(HubCmd),
     /// Show peer info (name/ID, OS, shell, workspaces, deny list); A,B or @all shows an overview
     Info { peer: String },
     /// Observe a Windows desktop (requires policy.desktop_capture = true on peer)
@@ -490,6 +493,38 @@ enum PeerCmd {
 }
 
 #[derive(Subcommand)]
+enum HubCmd {
+    /// Run the hub in the foreground (for a service manager); creates its certificate and join key on first start
+    Serve {
+        #[arg(long, default_value_t = format!("0.0.0.0:{}", hub::DEFAULT_PORT))]
+        listen: String,
+    },
+    /// On the hub machine: print the join command for other machines (contains the join key)
+    Invite {
+        /// Port the hub listens on
+        #[arg(long, default_value_t = hub::DEFAULT_PORT)]
+        port: u16,
+    },
+    /// Use a hub: this machine's serve reports its address there, and unreachable peers are looked up there
+    Join {
+        /// IP[:port] (default port 47822)
+        addr: String,
+        #[arg(long)]
+        key: String,
+        /// Hub fingerprint; without it the command only shows the fingerprint for verification
+        #[arg(long)]
+        fingerprint: Option<String>,
+        /// Report this address instead of the detected ones (port mapping / NAT), repeatable
+        #[arg(long, value_name = "HOST[:PORT]")]
+        advertise: Vec<String>,
+    },
+    /// Show whether the hub is reachable and which address it has for this machine
+    Status,
+    /// Stop using the hub
+    Leave,
+}
+
+#[derive(Subcommand)]
 enum WorkspaceCmd {
     /// Add or update a workspace: `workspace add B data D:/ --default` on peer B, or omit the peer for this machine
     Add {
@@ -763,6 +798,7 @@ pub fn run() -> Result<i32> {
         && !matches!(
             cli.cmd,
             Cmd::Serve { .. }
+                | Cmd::Hub(HubCmd::Serve { .. })
                 | Cmd::JobRun { .. }
                 | Cmd::Skill
                 | Cmd::SelfUpdate { .. }
@@ -869,6 +905,7 @@ pub fn run() -> Result<i32> {
             Ok(0)
         }
         Cmd::Peer(p) => peer(p, json),
+        Cmd::Hub(h) => hub_command(h, json),
         Cmd::Info { peer } if multi::is_multi(&peer) => {
             Ok(multi::info_many(&multi::resolve(&peer)?, json))
         }
@@ -2021,6 +2058,98 @@ fn set_port(peer: &str, port: u16, json: bool) -> Result<i32> {
     Ok(0)
 }
 
+fn hub_command(cmd: HubCmd, json: bool) -> Result<i32> {
+    let home = config::home_dir();
+    match cmd {
+        HubCmd::Serve { listen } => hub::server::serve(&home, &listen).map(|_| 0),
+        HubCmd::Invite { port } => {
+            let (cmd, others) = hub::server::invite(&home, port)?;
+            if json {
+                println!("{}", json!({"join": cmd, "other_ips": others}));
+            } else {
+                println!("{cmd}");
+                print_other_ips(&others);
+            }
+            Ok(0)
+        }
+        HubCmd::Join {
+            addr,
+            key,
+            fingerprint,
+            advertise,
+        } => {
+            let addr = hub::with_default_port(&addr, hub::DEFAULT_PORT);
+            let Some(fingerprint) = fingerprint else {
+                let seen = client::discover_fingerprint(&addr)?;
+                return Err(AppError::fingerprint(format!(
+                    "{addr} cert fingerprint is {seen}\nVerify it matches `agent-cli-x hub invite` on the hub machine, then join again with:\n  --fingerprint {seen}"
+                )));
+            };
+            let cfg = hub::HubConfig {
+                addr,
+                key,
+                fingerprint: fingerprint.trim().to_string(),
+                advertise,
+            };
+            // 连得上、证书与密钥都对才保存
+            hub::lookup(&cfg, &cfg.fingerprint)?;
+            hub::save(&home, &cfg)?;
+            if json {
+                println!("{}", json!({"joined": cfg.addr}));
+            } else {
+                println!(
+                    "Joined hub {}; a running serve (0.0.26+) reports within 10 s, no restart needed",
+                    cfg.addr
+                );
+            }
+            Ok(0)
+        }
+        HubCmd::Status => {
+            let cfg = hub::load(&home)?.ok_or_else(|| {
+                AppError::config(
+                    "no hub joined. Run `agent-cli-x hub invite` on the hub machine, then the command it prints here",
+                )
+            })?;
+            let own = hub::own_fingerprint().unwrap_or_default();
+            let found = hub::lookup(&cfg, &own)?;
+            if json {
+                println!(
+                    "{}",
+                    json!({
+                        "hub": cfg.addr,
+                        "registered": found.is_some(),
+                        "addrs": found.as_ref().map(|f| &f.addrs),
+                        "seen_secs": found.as_ref().map(|f| f.seen_secs),
+                    })
+                );
+            } else {
+                println!("hub {} reachable; {}", cfg.addr, hub_record(&found));
+            }
+            Ok(0)
+        }
+        HubCmd::Leave => {
+            match std::fs::remove_file(hub::config_path(&home)) {
+                Ok(()) => println!("Left the hub"),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => println!("No hub joined"),
+                Err(e) => return Err(e.into()),
+            }
+            Ok(0)
+        }
+    }
+}
+
+/// 本机在 hub 上的登记情况（`hub status` 与 doctor 共用）。
+pub fn hub_record(found: &Option<hub::Found>) -> String {
+    match found {
+        Some(f) => format!(
+            "this machine: {} ({})",
+            f.addrs.join(", "),
+            hub::ago(f.seen_secs)
+        ),
+        None => "no report from this machine (needs a running serve 0.0.26+; not needed on a caller-only machine)".into(),
+    }
+}
+
 /// `peer list` 的模糊匹配：每个（已小写的）词都要命中名称、节点名、地址、OS 或备注之一。
 fn peer_matches(name: &str, p: &config::Peer, terms: &[String]) -> bool {
     let fields: Vec<String> = [
@@ -2113,7 +2242,8 @@ fn peer(cmd: PeerCmd, json: bool) -> Result<i32> {
                 return Err(AppError::not_found(format!("Peer `{name}` not registered")));
             };
             let mut p = old.clone();
-            let verify = addr.is_some() || token.is_some();
+            let new_addr = addr.is_some();
+            let verify = new_addr || token.is_some();
             if let Some(a) = addr {
                 p.addr = config::normalize_addr(&a);
             }
@@ -2125,11 +2255,12 @@ fn peer(cmd: PeerCmd, json: bool) -> Result<i32> {
             }
             // 指纹沿用登记时的：连得上且指纹一致才保存，防止误指到别的机器
             if verify {
-                let info = Client::from_peer(&name, p.clone()).call(
-                    "/v1/info",
-                    &json!({}),
-                    CALL_TIMEOUT,
-                )?;
+                let mut c = Client::from_peer(&name, p.clone());
+                if !new_addr {
+                    c = c.with_hub();
+                }
+                let info = c.call("/v1/info", &json!({}), CALL_TIMEOUT)?;
+                p.addr = c.addr();
                 p.absorb_info(&info);
             }
             let addr = p.addr.clone();

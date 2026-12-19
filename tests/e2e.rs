@@ -3063,3 +3063,156 @@ fn login_env_reaches_exec() {
     assert_eq!(out.trim(), "from-bashrc/1");
     let _ = fs::remove_dir_all(&home);
 }
+
+/// 启动一个 hub，返回进程守卫、`hub join` 的参数（地址、密钥、指纹）。
+fn start_hub(base: &Path, port: u16) -> (ServerGuard, Vec<String>) {
+    let home = base.to_path_buf();
+    let child = Command::new(BIN)
+        .args(["hub", "serve", "--listen", &format!("127.0.0.1:{port}")])
+        .env("AGENT_CLI_X_HOME", &home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let guard = ServerGuard {
+        child,
+        // 目录由测试环境（Env）统一清理；这里给一个不存在的路径
+        base: home.join("unused"),
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while TcpStream::connect(("127.0.0.1", port)).is_err() {
+        assert!(Instant::now() < deadline, "hub 未启动");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let o = run(&home, &["hub", "invite", "--port", &port.to_string()]);
+    assert!(o.status.success(), "{}", text(&o));
+    let line = String::from_utf8(o.stdout).unwrap();
+    let words: Vec<&str> = line.split_whitespace().collect();
+    assert_eq!(&words[..3], ["agent-cli-x", "hub", "join"], "{line}");
+    // invite 给出的是局域网地址，测试只监听回环
+    let mut join = vec![
+        "hub".to_string(),
+        "join".into(),
+        format!("127.0.0.1:{port}"),
+    ];
+    join.extend(words[4..].iter().map(|s| s.to_string()));
+    (guard, join)
+}
+
+/// 改写客户端登记的地址，模拟对端换了 IP。
+fn set_registered_addr(home: &Path, from: &str, to: &str) {
+    let p = home.join("peers.toml");
+    let t = fs::read_to_string(&p).unwrap();
+    assert!(t.contains(from), "{t}");
+    fs::write(&p, t.replace(from, to)).unwrap();
+}
+
+#[test]
+fn hub_finds_moved_peer() {
+    let env = setup();
+    let c = &env.client_home;
+    let hub_home = env.server_home.parent().unwrap().join("hub-home");
+    let hub_port = free_port();
+    let (hub, join) = start_hub(&hub_home, hub_port);
+    let join: Vec<&str> = join.iter().map(String::as_str).collect();
+    let dead = format!("127.0.0.1:{}", free_port());
+
+    // 没加入 hub：行为不变，也不多说
+    set_registered_addr(c, &env.listen, &dead);
+    let o = run(c, &["info", "b"]);
+    assert_eq!(o.status.code(), Some(100), "{}", text(&o));
+    assert!(!text(&o).contains("hub"), "{}", text(&o));
+    assert_eq!(run(c, &["hub", "status"]).status.code(), Some(109));
+
+    // 密钥错误、不带指纹：不保存
+    let mut bad = join.clone();
+    let wrong = "0".repeat(48);
+    let k = bad.iter().position(|a| *a == "--key").unwrap() + 1;
+    bad[k] = &wrong;
+    assert_eq!(run(c, &bad).status.code(), Some(101));
+    assert_eq!(
+        run(c, &["hub", "join", join[2], "--key", &wrong])
+            .status
+            .code(),
+        Some(106)
+    );
+    assert!(!c.join("hub.toml").exists());
+
+    let o = run(c, &join);
+    assert!(o.status.success(), "{}", text(&o));
+    // 对端还没上报：保留原错误并说明原因
+    let o = run(c, &["info", "b"]);
+    assert_eq!(o.status.code(), Some(100), "{}", text(&o));
+    assert!(text(&o).contains("no record"), "{}", text(&o));
+
+    // 对端加入 hub，serve 不重启即上报（测试只监听回环，用 --advertise 指定地址）
+    let mut with_addr = join.clone();
+    with_addr.extend(["--advertise", &env.listen]);
+    let o = run(&env.server_home, &with_addr);
+    assert!(o.status.success(), "{}", text(&o));
+    let deadline = Instant::now() + Duration::from_secs(25);
+    loop {
+        let v = json_of(&run(&env.server_home, &["hub", "status", "--json"]));
+        if v["registered"] == true {
+            assert_eq!(v["addrs"][0], env.listen.as_str(), "{v}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "{}", serve_log(&env.server_home));
+        std::thread::sleep(Duration::from_millis(300));
+    }
+
+    // 旧地址连不上：找回、执行一次、更新登记；提示只在 stderr
+    let o = run(c, &["exec", "b", "echo moved-ok"]);
+    assert!(o.status.success(), "{}", text(&o));
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert_eq!(out.matches("moved-ok").count(), 1, "{out}");
+    assert!(!out.contains("->"), "{out}");
+    let note = format!("b moved {dead} -> {}", env.listen);
+    assert!(text(&o).contains(&note), "{}", text(&o));
+    let o = run(c, &["info", "b"]);
+    assert!(
+        o.status.success() && !text(&o).contains("moved"),
+        "{}",
+        text(&o)
+    );
+
+    // 旧地址被另一台机器占用（这里用 hub 自己的端口充当，证书不同）：同样找回
+    set_registered_addr(c, &env.listen, join[2]);
+    let o = run(c, &["info", "@all"]);
+    assert!(
+        o.status.success() && text(&o).contains("b moved"),
+        "{}",
+        text(&o)
+    );
+
+    // 用户明确给出的地址不通时如实报错，不替换成 hub 的地址
+    let o = run(c, &["peer", "set", "b", "--addr", &dead]);
+    assert_eq!(o.status.code(), Some(100), "{}", text(&o));
+    assert!(fs::read_to_string(c.join("peers.toml"))
+        .unwrap()
+        .contains(&env.listen));
+    // 只换 token 时地址失效：一并修正
+    set_registered_addr(c, &env.listen, &dead);
+    let token = cfg_token(&env.server_home.join("config.toml"));
+    let o = run(c, &["peer", "set", "b", "--token", &token]);
+    assert!(o.status.success(), "{}", text(&o));
+    let peers = fs::read_to_string(c.join("peers.toml")).unwrap();
+    assert!(
+        peers.contains(&env.listen) && !peers.contains(&dead),
+        "{peers}"
+    );
+
+    // hub 停掉：地址没变的对端照常使用；需要找回时保留原来的退出码并说明 hub 不可用
+    drop(hub);
+    assert!(run(c, &["info", "b"]).status.success());
+    set_registered_addr(c, &env.listen, &dead);
+    let o = run(c, &["info", "b"]);
+    assert_eq!(o.status.code(), Some(100), "{}", text(&o));
+    assert!(text(&o).contains("address lookup failed"), "{}", text(&o));
+
+    // hub 重启后记录仍在
+    let (_hub, _) = start_hub(&hub_home, hub_port);
+    let o = run(c, &["info", "b"]);
+    assert!(o.status.success(), "{}", text(&o));
+}

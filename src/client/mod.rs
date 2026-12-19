@@ -11,7 +11,7 @@ pub mod upgrade;
 
 use crate::config::{self, Peer};
 use crate::error::{AppError, Result};
-use crate::{http, tls};
+use crate::{http, hub, tls};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConnection, StreamOwned};
 use serde_json::{json, Value};
@@ -19,7 +19,7 @@ use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// 每个进程只提示一次版本不一致。
 static VERSION_WARN: AtomicBool = AtomicBool::new(true);
@@ -35,12 +35,23 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// 建立 TLS 连接并完成握手，返回连接与对端证书指纹。
 pub fn connect(addr: &str, pin: Option<&str>, read_timeout: Duration) -> Result<(Stream, String)> {
+    connect_with(addr, pin, None, CONNECT_TIMEOUT, read_timeout)
+}
+
+/// 同 [`connect`]，可指定连接超时，并附带本机证书（向 hub 上报时证明身份）。
+pub fn connect_with(
+    addr: &str,
+    pin: Option<&str>,
+    identity: Option<tls::Identity>,
+    connect_timeout: Duration,
+    read_timeout: Duration,
+) -> Result<(Stream, String)> {
     let sock_addr = addr
         .to_socket_addrs()
         .map_err(|e| AppError::connect(format!("invalid address {addr}: {e}")))?
         .next()
         .ok_or_else(|| AppError::connect(format!("cannot resolve address {addr}")))?;
-    let tcp = TcpStream::connect_timeout(&sock_addr, CONNECT_TIMEOUT).map_err(|e| {
+    let tcp = TcpStream::connect_timeout(&sock_addr, connect_timeout).map_err(|e| {
         AppError::connect(format!(
             "cannot connect to {addr}: {e} (check that `agent-cli-x serve` is running on the peer and its firewall allows it: `agent-cli-x firewall open` there)"
         ))
@@ -48,7 +59,7 @@ pub fn connect(addr: &str, pin: Option<&str>, read_timeout: Duration) -> Result<
     let _ = tcp.set_read_timeout(Some(read_timeout));
     let _ = tcp.set_write_timeout(Some(Duration::from_secs(60)));
     let _ = tcp.set_nodelay(true);
-    let (cfg, verifier) = tls::client_config(pin)?;
+    let (cfg, verifier) = tls::client_config(pin, identity)?;
     let name = ServerName::try_from("agent-cli-x").expect("static name is valid");
     let conn = ClientConnection::new(cfg, name).map_err(|e| AppError::internal(e.to_string()))?;
     let mut s = StreamOwned::new(conn, tcp);
@@ -89,7 +100,7 @@ fn handshake_error(addr: &str, e: &std::io::Error) -> String {
 
 /// JSON 响应以断连结束。提前拒绝请求时，未读的上传数据可能使 TCP 以 RST 结束；
 /// 仅当已收到完整 JSON 时保留响应，残缺响应与超时仍按连接错误返回。
-fn read_all<R: Read>(r: &mut R, out: &mut Vec<u8>) -> Result<()> {
+pub fn read_all<R: Read>(r: &mut R, out: &mut Vec<u8>) -> Result<()> {
     match r.read_to_end(out) {
         Ok(_) => Ok(()),
         Err(e)
@@ -118,7 +129,7 @@ fn discard_pending_writes(s: &mut Stream) {
     }
 }
 
-fn map_io(e: std::io::Error) -> AppError {
+pub fn map_io(e: std::io::Error) -> AppError {
     match e.kind() {
         ErrorKind::WouldBlock | ErrorKind::TimedOut => AppError::new(
             "timeout",
@@ -133,7 +144,17 @@ pub struct Client {
     peer: Peer,
     /// 最近一次响应里对端报告的版本。
     remote_version: Mutex<Option<String>>,
+    /// 当前使用的地址：初始为登记的地址，经 hub 找回后更新。
+    addr: Mutex<String>,
+    /// 连不上时是否向 hub 查询新地址。只对已登记的对端开启：核对用户给定的地址
+    /// （peer add / peer set --addr / set-port）时不能悄悄换成别的地址。
+    use_hub: bool,
+    /// 上次查询 hub 未果的时间：等待重启等反复重连的场景不必每次都查。
+    hub_tried: Mutex<Option<Instant>>,
 }
+
+/// 同一个 Client 查询 hub 未果后，间隔这么久才再查。
+const HUB_RETRY: Duration = Duration::from_secs(30);
 
 impl Client {
     pub fn load(name: &str) -> Result<Self> {
@@ -154,19 +175,112 @@ impl Client {
                 }
             ))
         })?;
-        Ok(Self::from_peer(name, peer))
+        Ok(Self::from_peer(name, peer).with_hub())
     }
 
     pub fn from_peer(name: &str, peer: Peer) -> Self {
         Self {
             name: name.to_string(),
+            addr: Mutex::new(peer.addr.clone()),
             peer,
             remote_version: Mutex::new(None),
+            use_hub: false,
+            hub_tried: Mutex::new(None),
         }
     }
 
-    pub fn addr(&self) -> &str {
-        &self.peer.addr
+    /// 连不上时允许经 hub 找回地址（同时更新 peers.toml 中登记的地址）。
+    pub fn with_hub(mut self) -> Self {
+        self.use_hub = true;
+        self
+    }
+
+    pub fn addr(&self) -> String {
+        self.addr.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// 连接对端。地址失效或已被别的机器占用时，经 hub 找回新地址再连。
+    /// 失败都发生在握手阶段，请求尚未发出，因此换地址重连不会重复执行。
+    fn open(&self, timeout: Duration) -> Result<Stream> {
+        let addr = self.addr();
+        let mut err = match connect(&addr, Some(&self.peer.fingerprint), timeout) {
+            Ok((s, _)) => return Ok(s),
+            Err(e) => e,
+        };
+        if !self.use_hub || !matches!(err.code.as_str(), "connect" | "fingerprint") {
+            return Err(err);
+        }
+        {
+            let mut tried = self.hub_tried.lock().unwrap_or_else(|e| e.into_inner());
+            if tried.is_some_and(|t| t.elapsed() < HUB_RETRY) {
+                return Err(err);
+            }
+            *tried = Some(Instant::now());
+        }
+        match self.locate(&addr, timeout) {
+            Ok(s) => {
+                *self.hub_tried.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                Ok(s)
+            }
+            Err(note) => {
+                if !note.is_empty() {
+                    err.message.push_str(&format!(" [{note}]"));
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// 经 hub 找到新地址并连上；失败时返回附在原错误后的说明（未加入 hub 时为空）。
+    fn locate(&self, old: &str, timeout: Duration) -> std::result::Result<Stream, String> {
+        let home = config::home_dir();
+        let cfg = match hub::load(&home) {
+            Ok(Some(c)) => c,
+            Ok(None) => return Err(String::new()),
+            Err(e) => return Err(e.message),
+        };
+        let found = match hub::lookup(&cfg, &self.peer.fingerprint) {
+            Ok(Some(f)) => f,
+            Ok(None) => return Err(format!("hub {}: no record of this machine", cfg.addr)),
+            Err(e) => return Err(format!("address lookup failed: {}", e.message)),
+        };
+        let seen = hub::ago(found.seen_secs);
+        let others: Vec<&str> = found
+            .addrs
+            .iter()
+            .map(String::as_str)
+            .filter(|a| *a != old)
+            .collect();
+        for addr in &others {
+            let Ok((s, _)) = connect_with(
+                addr,
+                Some(&self.peer.fingerprint),
+                None,
+                hub::CONNECT_TIMEOUT,
+                hub::REPLY_TIMEOUT,
+            ) else {
+                continue;
+            };
+            let _ = s.sock.set_read_timeout(Some(timeout));
+            *self.addr.lock().unwrap_or_else(|e| e.into_inner()) = addr.to_string();
+            let saved = match config::move_peer(&home, &self.peer.fingerprint, old, addr) {
+                Ok(()) => "peers.toml updated".to_string(),
+                Err(e) => format!("peers.toml not updated: {}", e.message),
+            };
+            eprintln!(
+                "[agent-cli-x: {} moved {old} -> {addr}; {saved}]",
+                self.name
+            );
+            return Ok(s);
+        }
+        Err(if others.is_empty() {
+            format!("hub: same address, machine last reported {seen}")
+        } else {
+            format!(
+                "hub: also tried {}, machine last reported {seen}",
+                others.join(", ")
+            )
+        })
     }
 
     /// 展示对端信息时附上调用方维护的备注。
@@ -234,7 +348,7 @@ impl Client {
         body: &Value,
         timeout: Duration,
     ) -> Result<(u16, BufReader<Stream>)> {
-        let (mut s, _) = connect(&self.peer.addr, Some(&self.peer.fingerprint), timeout)?;
+        let mut s = self.open(timeout)?;
         let bytes = serde_json::to_vec(body).unwrap_or_default();
         let sent = http::write_request(&mut s, path, &self.peer.token, &bytes).map_err(map_io);
         if sent.is_err() {
@@ -306,7 +420,7 @@ impl Client {
         timeout: Duration,
         write_body: impl FnOnce(&mut Stream) -> Result<()>,
     ) -> Result<Value> {
-        let (mut s, _) = connect(&self.peer.addr, Some(&self.peer.fingerprint), timeout)?;
+        let mut s = self.open(timeout)?;
         http::write_request_head(
             &mut s,
             path,
@@ -347,7 +461,7 @@ impl Client {
         timeout: Duration,
         write_body: impl FnOnce(&mut Stream) -> Result<()>,
     ) -> Result<Value> {
-        let (mut s, _) = connect(&self.peer.addr, Some(&self.peer.fingerprint), timeout)?;
+        let mut s = self.open(timeout)?;
         http::write_stream_request_head(&mut s, path, &self.peer.token).map_err(map_io)?;
         let written = write_body(&mut s);
         // 即使源端中断，也先尝试写完已经排队的 TLS 记录，保证后续 close_notify 的序号连续。
