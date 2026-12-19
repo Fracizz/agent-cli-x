@@ -2,6 +2,12 @@
 
 Chinese version: [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md). Every release needs an entry in both files; the release workflow combines them into bilingual release notes.
 
+## 0.0.26
+
+- Hub: an address book for machines whose IP changes. `hub serve` runs it on one machine with a fixed address; `hub invite` prints the `hub join` command for the others. A joined machine's `serve` reports its address at startup and within 10 s of a change. When a registered peer is unreachable, or another machine now has its address, the caller asks the hub, checks the peer's pinned fingerprint at the new address, updates `peers.toml` and runs the command once, with one stderr line (`B moved old -> new`).
+- The hub stores only certificate fingerprints, machine names and addresses: no peer tokens, and no traffic passes through it. A machine proves its fingerprint with its TLS key, so it can only register itself. If the hub is down, peers whose address hasn't changed work as before.
+- `hub status` and `doctor` show whether the hub is reachable and the address it has for this machine. Both the caller and the moved machine need 0.0.26; without `hub join` nothing changes.
+
 ## 0.0.25
 
 - `upgrade --latest` / `self-update` no longer hang on a slow or stuck download: the release download stops after 30 s without data or 5 minutes in total, says how far it got and suggests `agent-cli-x proxy <peer> -- ...` or `--binary`. A slow download prints a progress line every minute. Errors name the release URL instead of GitHub's long signed redirect.

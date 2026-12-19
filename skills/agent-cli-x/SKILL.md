@@ -2,12 +2,12 @@
 name: agent-cli-x
 description: Run commands, search, read/edit, sync/transfer files, forward ports and capture Windows desktops on another registered machine (peer) through agent-cli-x. Use when a task needs to build, test, inspect logs, or change code on a remote Windows/Linux server instead of the local one.
 metadata:
-  version: "0.0.25"
+  version: "0.0.26"
 ---
 
 # agent-cli-x
 
-Skill version 0.0.25; if a command or flag here is rejected, compare `agent-cli-x --version` and refresh this file from `agent-cli-x skill`.
+Skill version 0.0.26; if a command or flag here is rejected, compare `agent-cli-x --version` and refresh this file from `agent-cli-x skill`.
 `peer list [query]` (cached OS/shell), `info B` (workspaces, rights `path=rcud`, installed tools, `@all` = overview).
 Paths: `ws:rel/path` (`proj:src/a.rs`, root `proj:`; no prefix = default ws). Absolute, `..`, denied or missing rights → 102: never bypass with `exec`. More dirs: `workspace add B <name> <dir> [--default] [--allow rcud]`; never hand-edit a peer's config.
 

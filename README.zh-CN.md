@@ -158,6 +158,15 @@ AI 助手习惯写 POSIX 命令。在 Windows 对端上，agent-cli-x 会自动�
 
 `info @all` 查看各对端是否在线和版本，`doctor` 检查本机配置，`upgrade <peer> --latest` 远程升级对端。
 
+### 机器换了 IP 也能找到
+
+```bash
+agent-cli-x hub serve     # 在一台地址固定的机器上运行
+agent-cli-x hub invite    # 打印加入命令，拿到其他机器上执行
+```
+
+机器加入这个小型地址簿后，DHCP 换了地址也不会失联。已登记的对端在旧地址上连不通时，agent-cli-x 会向 hub 查询，在新地址上核对登记的证书指纹，更新 `peers.toml`，再执行你的命令。hub 是可选的，命令和文件都不经过它。配置方法见[使用参考](docs/reference.zh-CN.md#hub对端-ip-会变时)。
+
 ## 开机自启
 
 `serve` 一旦停止，就没法从远端把它启动，所以建议每台开放的机器都配置自启。参考文档里有可直接使用的 [systemd 和 Windows 任务计划程序配置](docs/reference.md#start-at-boot-recommended)（英文），配好后运行 `agent-cli-x doctor` 检查。
@@ -169,7 +178,7 @@ AI 助手习惯写 POSIX 命令。在 Windows 对端上，agent-cli-x 会自动�
 - **文件命令**只能访问登记过的工作区，并遵守按路径设置的读、建、改、删权限。`.env` 和私钥文件默认禁止访问。
 - **`exec` 不受上面的文件规则限制**。需要强隔离时，请用单独的低权限用户运行 `serve`。
 - **每次请求**都会写入被访问机器上的审计日志。
-- **没有中转服务器，也没有遥测**：机器之间直接连接。agent-cli-x 自己发起的请求只有每天一次的 GitHub 新版本检查，设置 `AGENT_CLI_X_NO_UPDATE_CHECK=1` 即可关闭。
+- **没有中转服务器，也没有遥测**：机器之间直接连接。agent-cli-x 默认只会自己发起每天一次的 GitHub 新版本检查，设置 `AGENT_CLI_X_NO_UPDATE_CHECK=1` 即可关闭。如果把机器加入了你自建的 hub，它还会向 hub 上报机器名、证书指纹和地址。
 
 详见[安全与权限](docs/reference.zh-CN.md#安全与权限)。
 
@@ -179,7 +188,7 @@ AI 助手习惯写 POSIX 命令。在 Windows 对端上，agent-cli-x 会自动�
 | :-- | :-- |
 | **[使用参考](docs/reference.zh-CN.md)** | 授权、同步、转发、代理和输出上限的中文说明 |
 | **[完整参考](docs/reference.md)**（英文） | 全部命令、配置字段和安全规则 |
-| **[多台机器](docs/reference.md#multiple-machines)**（英文） | 令牌、远程升级、更换端口、单向访问 |
+| **[多台机器](docs/reference.md#multiple-machines)**（英文） | 令牌、远程升级、更换端口、对端 IP 变化（hub）、单向访问 |
 | **[配置](docs/reference.md#configuration)**（英文） | `config.toml`、路径权限和性能 |
 | **[退出码](docs/reference.md#exit-codes)**（英文） | 每个退出码的含义 |
 | **[Agent Skill](skills/agent-cli-x/SKILL.md)** | 给 AI 助手看的简短指南 |

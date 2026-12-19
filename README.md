@@ -158,6 +158,15 @@ If a peer has Codex, Claude Code or Gemini CLI installed, your agent can push th
 
 `info @all` shows which peers are online and their versions, `doctor` checks this machine's setup, and `upgrade <peer> --latest` updates a peer remotely.
 
+### Find machines whose IP changed
+
+```bash
+agent-cli-x hub serve     # on one machine with a fixed address
+agent-cli-x hub invite    # prints the join command to run on the others
+```
+
+Once your machines have joined this small address book, a new DHCP lease no longer breaks them. When a registered peer doesn't answer at its old address, agent-cli-x asks the hub, checks the peer's pinned fingerprint at the new address, updates `peers.toml` and runs your command. The hub is optional, and commands and files never pass through it. See [setup](docs/reference.md#hub-peers-whose-ip-changes).
+
 ## Start at boot
 
 Nobody can restart `serve` remotely once it is down, so set up autostart on every machine you share. The reference has ready-to-use [systemd and Task Scheduler setups](docs/reference.md#start-at-boot-recommended). Run `agent-cli-x doctor` afterwards to check them.
@@ -169,7 +178,7 @@ Nobody can restart `serve` remotely once it is down, so set up autostart on ever
 - **File commands** stay inside registered workspaces and follow per-path read, create, update and delete rules. `.env` files and private keys are denied by default.
 - **`exec` is not covered by those file rules.** For hard isolation, run `serve` as a separate low-privilege user.
 - **Every request** is written to an audit log on the machine being accessed.
-- **No relay server and no telemetry.** Machines connect to each other directly. The only request agent-cli-x makes on its own is a daily check for a new GitHub release; set `AGENT_CLI_X_NO_UPDATE_CHECK=1` to turn it off.
+- **No relay server and no telemetry.** Machines connect to each other directly. On its own, agent-cli-x only checks GitHub for a new release once a day; set `AGENT_CLI_X_NO_UPDATE_CHECK=1` to turn it off. If you join a machine to your own hub, it also reports its name, certificate fingerprint and addresses there.
 
 Details are in the [security model](docs/reference.md#security-model).
 
@@ -179,7 +188,7 @@ Details are in the [security model](docs/reference.md#security-model).
 | :-- | :-- |
 | **[Commands](docs/reference.md#commands)** | Every command and option |
 | **[Output limits](docs/reference.md#output-limits)** | Default budgets and how to get omitted data |
-| **[Multiple machines](docs/reference.md#multiple-machines)** | Tokens, remote upgrades, port changes, one-way access |
+| **[Multiple machines](docs/reference.md#multiple-machines)** | Tokens, remote upgrades, port changes, peers whose IP changes (hub), one-way access |
 | **[Configuration](docs/reference.md#configuration)** | `config.toml`, path permissions, performance |
 | **[Remote development on Windows](docs/reference.md#remote-development-on-windows)** | POSIX tools, bash, environment |
 | **[Exit codes](docs/reference.md#exit-codes)** | What each code means |
