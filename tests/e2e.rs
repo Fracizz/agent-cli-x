@@ -906,26 +906,34 @@ fn identity_grep_transfer_jobs() {
         assert_eq!(method, "trash", "{v}");
     }
     assert!(!env.ws.join("trash").exists());
-    let o = run(c, &["rollback", "b", v["op_id"].as_str().unwrap()]);
-    assert!(o.status.success(), "{}", text(&o));
-    assert_eq!(fs::read_to_string(env.ws.join("trash/a.txt")).unwrap(), "A");
-    assert_eq!(
-        fs::read_to_string(env.ws.join("trash/sub/b.txt")).unwrap(),
-        "B"
-    );
-    assert!(env.ws.join("trash/sub/empty").is_dir());
-    // 回收站还原时原位置已有同名目录 → 冲突，不覆盖
-    let o = run(c, &["rm", "b", "-r", "proj:trash/sub", "--json"]);
-    assert!(o.status.success(), "{}", text(&o));
-    let sub_op = json_of(&o)["op_id"].as_str().unwrap().to_string();
-    fs::create_dir_all(env.ws.join("trash/sub")).unwrap();
-    if json_of(&o)["method"] == "trash" {
-        let o = run(c, &["rollback", "b", &sub_op]);
-        assert_eq!(o.status.code(), Some(105), "{}", text(&o));
+    // macOS 废纸篓不支持自动还原（见 reference.md）：应明确报错，而不是假装成功
+    if cfg!(target_os = "macos") && method == "trash" {
+        let o = run(c, &["rollback", "b", v["op_id"].as_str().unwrap()]);
+        assert!(!o.status.success(), "{}", text(&o));
+        assert!(text(&o).contains("manually in Trash"), "{}", text(&o));
+        fs::create_dir_all(env.ws.join("trash")).unwrap();
+    } else {
+        let o = run(c, &["rollback", "b", v["op_id"].as_str().unwrap()]);
+        assert!(o.status.success(), "{}", text(&o));
+        assert_eq!(fs::read_to_string(env.ws.join("trash/a.txt")).unwrap(), "A");
+        assert_eq!(
+            fs::read_to_string(env.ws.join("trash/sub/b.txt")).unwrap(),
+            "B"
+        );
+        assert!(env.ws.join("trash/sub/empty").is_dir());
+        // 回收站还原时原位置已有同名目录 → 冲突，不覆盖
+        let o = run(c, &["rm", "b", "-r", "proj:trash/sub", "--json"]);
+        assert!(o.status.success(), "{}", text(&o));
+        let sub_op = json_of(&o)["op_id"].as_str().unwrap().to_string();
+        fs::create_dir_all(env.ws.join("trash/sub")).unwrap();
+        if json_of(&o)["method"] == "trash" {
+            let o = run(c, &["rollback", "b", &sub_op]);
+            assert_eq!(o.status.code(), Some(105), "{}", text(&o));
+        }
+        fs::remove_dir(env.ws.join("trash/sub")).unwrap();
+        assert!(run(c, &["rollback", "b", &sub_op]).status.success());
+        assert!(env.ws.join("trash/sub/b.txt").is_file());
     }
-    fs::remove_dir(env.ws.join("trash/sub")).unwrap();
-    assert!(run(c, &["rollback", "b", &sub_op]).status.success());
-    assert!(env.ws.join("trash/sub/b.txt").is_file());
     // 彻底删除：不进回收站、不备份，没有 op_id
     let o = run(c, &["rm", "b", "-r", "--permanent", "proj:trash", "--json"]);
     assert!(o.status.success(), "{}", text(&o));
@@ -1677,20 +1685,26 @@ fn cp_purge_script_info() {
     assert!(o.status.success(), "{}", text(&o));
     let rm = json_of(&o);
     let op = rm["op_id"].as_str().unwrap().to_string();
-    let o = run(c, &["purge", "b", &op, "--json"]);
-    assert!(o.status.success(), "{}", text(&o));
-    let v = json_of(&o);
-    if rm["method"] == "trash" {
-        assert_eq!(v["files"][0]["action"], "purged", "{v}");
+    if cfg!(target_os = "macos") && rm["method"] == "trash" {
+        let o = run(c, &["purge", "b", &op]);
+        assert!(!o.status.success(), "{}", text(&o));
+        assert!(text(&o).contains("manually in Trash"), "{}", text(&o));
     } else {
-        assert!(v["backups"].as_u64().unwrap() >= 2, "{v}");
+        let o = run(c, &["purge", "b", &op, "--json"]);
+        assert!(o.status.success(), "{}", text(&o));
+        let v = json_of(&o);
+        if rm["method"] == "trash" {
+            assert_eq!(v["files"][0]["action"], "purged", "{v}");
+        } else {
+            assert!(v["backups"].as_u64().unwrap() >= 2, "{v}");
+        }
+        assert_eq!(
+            run(c, &["rollback", "b", &op]).status.code(),
+            Some(103),
+            "purge 后不应能 rollback"
+        );
+        assert_eq!(run(c, &["purge", "b", &op]).status.code(), Some(103));
     }
-    assert_eq!(
-        run(c, &["rollback", "b", &op]).status.code(),
-        Some(103),
-        "purge 后不应能 rollback"
-    );
-    assert_eq!(run(c, &["purge", "b", &op]).status.code(), Some(103));
     assert!(!env.ws.join("pkg").exists());
     // write 的备份也可以 purge
     let o = run(
