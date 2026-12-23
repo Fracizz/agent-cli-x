@@ -5,6 +5,7 @@ Chinese version: [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md). Every release needs a
 ## 0.0.27
 
 - macOS: prebuilt releases for Apple silicon and Intel (`aarch64-macos`, `x86_64-macos`); `self-update` and `upgrade --latest` work for Mac peers. On macOS, `rm` moves files to the Trash, which `rollback` and `purge` cannot handle automatically: restore or delete them in Trash by hand. Autostart is not checked by `doctor`.
+- Fixed: when the caller read slowly (large `exec --full` output, slow network), the end of the output could be silently dropped 2 s after the command exited.
 
 ## 0.0.26
 

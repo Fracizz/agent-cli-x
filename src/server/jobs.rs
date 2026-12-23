@@ -326,12 +326,20 @@ pub fn run(dir: &Path) -> Result<i32> {
             String::new()
         } else {
             match rx.recv_timeout(POLL) {
-                Ok((k, Some(b))) => dec[k as usize].push(&b),
+                Ok((k, Some((read_at, b)))) => {
+                    if drain.is_some_and(|d| read_at > d) {
+                        break;
+                    }
+                    dec[k as usize].push(&b)
+                }
                 Ok((k, None)) => {
                     open -= 1;
                     dec[k as usize].finish()
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if drain.is_some_and(|d| Instant::now() > d) {
+                        break;
+                    }
                     let mut t = dec[0].flush_partial();
                     t.push_str(&dec[1].flush_partial());
                     t
@@ -353,9 +361,6 @@ pub fn run(dir: &Path) -> Result<i32> {
             }
         }
         if exited.is_some() && open == 0 {
-            break;
-        }
-        if drain.is_some_and(|d| Instant::now() > d) {
             break;
         }
         if exited.is_none() {

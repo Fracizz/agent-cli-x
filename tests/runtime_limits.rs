@@ -18,15 +18,19 @@ struct Server {
     child: Child,
 }
 
+/// 时间戳不够唯一（macOS 只到微秒），并行测试再用计数器区分目录。
+static NEXT_DIR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 impl Server {
     fn new() -> Self {
         let base = std::env::temp_dir().join(format!(
-            "agent-cli-x-runtime-{}-{}",
+            "agent-cli-x-runtime-{}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
-                .as_nanos()
+                .as_nanos(),
+            NEXT_DIR.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
         ));
         let home = base.join("server");
         let client = base.join("client");

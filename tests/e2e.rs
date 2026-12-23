@@ -92,15 +92,19 @@ fn setup_options(copy_bin: bool, replacements: &[(&str, &str)]) -> Env {
     setup_full(copy_bin, replacements, &[])
 }
 
+/// 时间戳不够唯一（macOS 只到微秒），并行测试再用计数器区分目录。
+static NEXT_DIR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 /// `serve_env` 为 serve 进程额外设置的环境变量。
 fn setup_full(copy_bin: bool, replacements: &[(&str, &str)], serve_env: &[(&str, &str)]) -> Env {
     let base = std::env::temp_dir().join(format!(
-        "agent-cli-x-e2e-{}-{}",
+        "agent-cli-x-e2e-{}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
-            .as_nanos()
+            .as_nanos(),
+        NEXT_DIR.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
     ));
     let server_home = base.join("server-home");
     let client_home = base.join("client-home");
@@ -2465,6 +2469,39 @@ fn restart_set_port_config_fallback() {
     assert!(text(&o).contains("TCP connected"), "{}", text(&o));
     let _ = child.kill();
     let _ = child.wait();
+}
+
+/// 调用方读得慢时，命令早已退出，积压的输出也不能因排空时限被丢掉。
+#[test]
+fn slow_reader_keeps_the_whole_output() {
+    let env = setup();
+    let large = ("x".repeat(1000) + "\n").repeat(20_000) + "FINAL_ERROR_MARKER\n";
+    fs::write(env.ws.join("large.log"), &large).unwrap();
+    let cmd = if cfg!(windows) {
+        "Get-Content -LiteralPath large.log"
+    } else {
+        "cat large.log"
+    };
+    let child = Command::new(BIN)
+        .args(["exec", "b", "--full", cmd])
+        .env("AGENT_CLI_X_HOME", &env.client_home)
+        .env("AGENT_CLI_X_NO_UPDATE_CHECK", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // 超过服务端排空时限（2 秒）后才开始读
+    std::thread::sleep(Duration::from_secs(5));
+    let o = child.wait_with_output().unwrap();
+    assert!(o.status.success(), "{:?}", o.status);
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(
+        out.trim_end().ends_with("FINAL_ERROR_MARKER"),
+        "got {} of {} bytes",
+        out.len(),
+        large.len()
+    );
 }
 
 #[test]

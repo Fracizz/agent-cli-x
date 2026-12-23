@@ -221,10 +221,13 @@ pub(super) fn prepare(
     })
 }
 
+/// 读到的时刻与数据。
+pub(super) type Chunk = (Instant, Vec<u8>);
+
 pub(super) fn spawn_reader<R: Read + Send + 'static>(
     mut r: R,
     kind: u8,
-    tx: mpsc::Sender<(u8, Option<Vec<u8>>)>,
+    tx: mpsc::Sender<(u8, Option<Chunk>)>,
 ) {
     thread::spawn(move || {
         let mut buf = vec![0u8; 8192];
@@ -232,7 +235,8 @@ pub(super) fn spawn_reader<R: Read + Send + 'static>(
             match r.read(&mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    if tx.send((kind, Some(buf[..n].to_vec()))).is_err() {
+                    let chunk = (Instant::now(), buf[..n].to_vec());
+                    if tx.send((kind, Some(chunk))).is_err() {
                         return;
                     }
                 }
@@ -327,7 +331,11 @@ pub fn run<W: Write>(ctx: &Ctx, body: Value, w: &mut W) {
             Ok(())
         } else {
             match rx.recv_timeout(POLL) {
-                Ok((k, Some(bytes))) => {
+                // 排空时限按读到数据的时刻算：调用方读得慢时，时限内已读到的积压仍要发完
+                Ok((k, Some((read_at, bytes)))) => {
+                    if drain_deadline.is_some_and(|d| read_at > d) {
+                        break;
+                    }
                     let text = decoders[k as usize].push(&bytes);
                     send_text(w, k, text)
                 }
@@ -337,6 +345,10 @@ pub fn run<W: Write>(ctx: &Ctx, body: Value, w: &mut W) {
                     send_text(w, k, text)
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
+                    // 子进程已退出、管道仍被它的后代占着且没有新数据
+                    if drain_deadline.is_some_and(|d| Instant::now() > d) {
+                        break;
+                    }
                     let a = decoders[0].flush_partial();
                     let b = decoders[1].flush_partial();
                     send_text(w, 0, a).and_then(|_| send_text(w, 1, b))
@@ -358,9 +370,6 @@ pub fn run<W: Write>(ctx: &Ctx, body: Value, w: &mut W) {
             }
         }
         if exited.is_some() && open == 0 {
-            break;
-        }
-        if drain_deadline.is_some_and(|d| Instant::now() > d) {
             break;
         }
         if exited.is_none() && Instant::now() > deadline {

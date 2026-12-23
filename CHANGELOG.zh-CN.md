@@ -5,6 +5,7 @@
 ## 0.0.27
 
 - 支持 macOS：提供 Apple 芯片和 Intel 的预编译版本（`aarch64-macos`、`x86_64-macos`），Mac 对端可以用 `self-update` 和 `upgrade --latest`。macOS 上 `rm` 把文件移入废纸篓，`rollback` 和 `purge` 无法自动处理，需在废纸篓中手工还原或删除。`doctor` 暂不检查开机自启。
+- 修复：调用方读得慢时（大量 `exec --full` 输出、网络慢），命令退出 2 秒后，末尾的输出可能被静默丢弃。
 
 ## 0.0.26
 
