@@ -368,6 +368,9 @@ mod tests {
             fs::create_dir_all(root.join("secrets")).unwrap();
             fs::create_dir_all(base.join("outside")).unwrap();
             fs::create_dir_all(base.join("home")).unwrap();
+            // macOS 的临时目录在 /var -> /private/var 符号链接下；真实操作记录的是解析后的路径
+            let base = dunce::canonicalize(&base).unwrap();
+            let root = base.join("proj");
             let cfg = Config {
                 listen: String::new(),
                 token: "x".repeat(20),
