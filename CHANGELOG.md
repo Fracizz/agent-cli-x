@@ -2,6 +2,10 @@
 
 Chinese version: [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md). Every release needs an entry in both files; the release workflow combines them into bilingual release notes.
 
+## 0.0.27
+
+- macOS: prebuilt releases for Apple silicon and Intel (`aarch64-macos`, `x86_64-macos`); `self-update` and `upgrade --latest` work for Mac peers. On macOS, `rm` moves files to the Trash, which `rollback` and `purge` cannot handle automatically: restore or delete them in Trash by hand. Autostart is not checked by `doctor`.
+
 ## 0.0.26
 
 - Hub: an address book for machines whose IP changes. `hub serve` runs it on one machine with a fixed address; `hub invite` prints the `hub join` command for the others. A joined machine's `serve` reports its address at startup and within 10 s of a change. When a registered peer is unreachable, or another machine now has its address, the caller asks the hub, checks the peer's pinned fingerprint at the new address, updates `peers.toml` and runs the command once, with one stderr line (`B moved old -> new`).

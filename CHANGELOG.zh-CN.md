@@ -2,6 +2,10 @@
 
 英文版见 [CHANGELOG.md](CHANGELOG.md)。每个版本两份都要写，发布工作流会合成中英文发布说明。
 
+## 0.0.27
+
+- 支持 macOS：提供 Apple 芯片和 Intel 的预编译版本（`aarch64-macos`、`x86_64-macos`），Mac 对端可以用 `self-update` 和 `upgrade --latest`。macOS 上 `rm` 把文件移入废纸篓，`rollback` 和 `purge` 无法自动处理，需在废纸篓中手工还原或删除。`doctor` 暂不检查开机自启。
+
 ## 0.0.26
 
 - 新增 hub：给 IP 会变的机器用的地址簿。在一台地址固定的机器上运行 `hub serve`，用 `hub invite` 打印其他机器要执行的 `hub join` 命令。加入后，该机器的 `serve` 在启动时以及地址变化后 10 秒内上报地址。已登记的对端连不上，或其地址已被别的机器占用时，调用方向 hub 查询，在新地址上核对登记的证书指纹，更新 `peers.toml` 并执行一次命令，stderr 提示一行（`B moved 旧地址 -> 新地址`）。

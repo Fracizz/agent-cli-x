@@ -28,7 +28,7 @@ Your agent runs on one machine, but the project often needs another. An agent ca
 
 - **Output that fits the context.** Logs, file reads and listings are limited by default and say how to get the rest. A command that prints 5,000 lines returns the first and last 100; the full log is saved on your machine.
 - **Fewer wasted turns.** Exit codes are stable, errors name the next command to run, and `exec --script` sends a local file so nothing needs nested quoting.
-- **The same on Windows and Linux.** Same commands, same `workspace:path` syntax. Windows needs no SSH server.
+- **The same on Windows, Linux and macOS.** Same commands, same `workspace:path` syntax. Windows needs no SSH server.
 - **Changes you can take back.** Writes, edits, uploads and deletions return an operation ID for `rollback`.
 
 It is for you if your agent has to work on machines other than the one it runs on. If everything happens on one machine, you don't need it. If you only log in to servers by hand, SSH is enough.
