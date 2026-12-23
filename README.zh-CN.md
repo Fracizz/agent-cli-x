@@ -71,6 +71,15 @@ mkdir -p ~/.local/bin
 curl -fsSL "$R/download/$V/agent-cli-x-$V-$(uname -m)-linux-musl.tar.gz" | tar xz -C ~/.local/bin
 ```
 
+macOS（Apple 芯片或 Intel）：
+
+```bash
+R=https://github.com/Fracizz/agent-cli-x/releases
+V=$(curl -fsSI $R/latest | tr -d '\r' | sed -n 's#^[Ll]ocation: .*/tag/##p')
+mkdir -p ~/.local/bin
+curl -fsSL "$R/download/$V/agent-cli-x-$V-$(uname -m | sed 's/arm64/aarch64/')-macos.tar.gz" | tar xz -C ~/.local/bin
+```
+
 Windows（x64）：从[发布页](https://github.com/Fracizz/agent-cli-x/releases/latest)下载 zip，把 `agent-cli-x.exe` 放进 `PATH` 里的目录。
 
 <sub>每个压缩包旁都有对应的 `.sha256` 校验文件。装有 Rust 1.88 或更新版本时，也可以 `cargo install --git https://github.com/Fracizz/agent-cli-x`。以后用 `agent-cli-x self-update` 更新本机。</sub>

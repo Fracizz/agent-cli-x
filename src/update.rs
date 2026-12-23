@@ -444,6 +444,10 @@ fn asset_for(tag: &str, os: &str, arch: &str) -> Result<(String, &'static str)> 
             format!("agent-cli-x-{tag}-{arch}-linux-musl.tar.gz"),
             "agent-cli-x",
         )),
+        ("macos", "x86_64" | "aarch64") => Ok((
+            format!("agent-cli-x-{tag}-{arch}-macos.tar.gz"),
+            "agent-cli-x",
+        )),
         ("windows", "x86_64") => Ok((
             format!("agent-cli-x-{tag}-x86_64-windows-msvc.zip"),
             "agent-cli-x.exe",
@@ -756,7 +760,8 @@ mod tests {
         assert_eq!(b, "agent-cli-x.exe");
         let (a, _) = asset_for("v0.0.23", "linux", "aarch64").unwrap();
         assert_eq!(a, "agent-cli-x-v0.0.23-aarch64-linux-musl.tar.gz");
-        assert!(asset_for("v0.0.22", "macos", "aarch64").is_err());
+        let (a, _) = asset_for("v0.0.27", "macos", "aarch64").unwrap();
+        assert_eq!(a, "agent-cli-x-v0.0.27-aarch64-macos.tar.gz");
         assert!(asset_for("v0.0.22", "windows", "aarch64").is_err());
     }
 

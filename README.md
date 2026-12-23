@@ -71,6 +71,15 @@ mkdir -p ~/.local/bin
 curl -fsSL "$R/download/$V/agent-cli-x-$V-$(uname -m)-linux-musl.tar.gz" | tar xz -C ~/.local/bin
 ```
 
+macOS (Apple silicon or Intel):
+
+```bash
+R=https://github.com/Fracizz/agent-cli-x/releases
+V=$(curl -fsSI $R/latest | tr -d '\r' | sed -n 's#^[Ll]ocation: .*/tag/##p')
+mkdir -p ~/.local/bin
+curl -fsSL "$R/download/$V/agent-cli-x-$V-$(uname -m | sed 's/arm64/aarch64/')-macos.tar.gz" | tar xz -C ~/.local/bin
+```
+
 Windows (x64): download the zip from the [releases page](https://github.com/Fracizz/agent-cli-x/releases/latest) and put `agent-cli-x.exe` in a folder on your `PATH`.
 
 <sub>Each archive has a `.sha256` file next to it. With Rust 1.88 or newer you can also run `cargo install --git https://github.com/Fracizz/agent-cli-x`. Later, `agent-cli-x self-update` updates this machine.</sub>
