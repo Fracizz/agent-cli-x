@@ -51,8 +51,15 @@ agent-cli-x 的主要使用者是 AI agent，它的每一行输出都会进入�
 - 改动输出上限或截断逻辑时，同步更新 `src/client/output.rs` 的单测和 `tests/e2e.rs` 的 `output_limits_save_context`。
 - 提交前：`cargo fmt --check`、`cargo clippy --all-targets`、`cargo test`。
 
+## 桌面版（`desktop/`）
+
+- MyGo + 静态页面，产物是免安装的单个 exe，不做安装器。业务一律调用 CLI 的 `--json`，不在 Go 里重写协议；缺能力先补 CLI。
+- 远端返回的内容只能作为文本节点插入页面（`ui.js` 的 `h` / `put`），不拼 HTML：页面能调用本机操作。
+- 界面文字用中文写在源码里并支持英文：页面用 `tr('…{0}', x)`，英文加到 `frontend/en.js`；Go 用 `T` / `errf`，英文加到 `i18n.go`。漏译、占位符不一致或词典有多余条目时 `TestTranslationsComplete` 会失败。
+- 改动后在 `desktop/` 执行 `go vet ./... && go test ./...`；打包用 `desktop/scripts/build.ps1`。
+
 ## 发版
 
-- 改版本号时同步 `skills/agent-cli-x/SKILL.md` 的 `metadata.version` 和正文 `Skill version`（单测 `skill_version_matches_package` 校验）。
+- 改版本号时同步 `skills/agent-cli-x/SKILL.md` 的 `metadata.version` 和正文 `Skill version`（单测 `skill_version_matches_package` 校验），以及 `desktop/mygo.json` 的 `version`（`desktop` 的 `TestVersionMatchesCLI` 校验）。
 - 每个版本必须同时在 `CHANGELOG.md`（英文）和 `CHANGELOG.zh-CN.md`（中文）写 `## <版本号>` 条目，内容对应。
 - 发布工作流用 `.github/scripts/release_notes.py` 合成中英文发布说明；缺任一语言时在构建前失败。本地可先运行 `python .github/scripts/release_notes.py v<版本号>` 预览。

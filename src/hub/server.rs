@@ -65,8 +65,20 @@ fn ensure_files(dir: &Path) -> Result<(String, String)> {
     Ok((key, tls::local_fingerprint(dir)?))
 }
 
-/// 其他机器加入本 hub 的命令，以及其他候选地址。
+/// 其他机器加入 hub 的命令，以及其他候选地址。本机没有运行过 hub、但加入了别处的 hub 时，
+/// 给出那个 hub 的命令：接入密钥本来就保存在每台已加入的机器上。
 pub fn invite(home: &Path, port: u16) -> Result<(String, Vec<String>)> {
+    if !dir(home).join("join-key").exists() {
+        if let Some(c) = super::load(home)? {
+            return Ok((
+                format!(
+                    "agent-cli-x hub join {} --key {} --fingerprint {}",
+                    c.addr, c.key, c.fingerprint
+                ),
+                Vec::new(),
+            ));
+        }
+    }
     let (key, fp) = ensure_files(&dir(home))?;
     let (best, others) = netif::pair_ips();
     let ip = best.unwrap_or_else(|| "<hub-IP>".into());

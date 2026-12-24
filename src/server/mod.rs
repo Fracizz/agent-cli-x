@@ -526,7 +526,7 @@ fn dispatch(ctx: Ctx, req: http::Request, conn: &mut Conn) {
         }
     };
     let result = match req.path.as_str() {
-        "/v1/info" => Ok(info(&ctx)),
+        "/v1/info" => Ok(info(&ctx, &body)),
         "/v1/desktop/windows" => desktop::windows(&ctx, body),
         "/v1/desktop/screenshot" => {
             desktop::screenshot(&ctx, body, w);
@@ -599,7 +599,7 @@ fn dispatch(ctx: Ctx, req: http::Request, conn: &mut Conn) {
     };
 }
 
-fn info(ctx: &Ctx) -> Value {
+fn info(ctx: &Ctx, body: &Value) -> Value {
     let mut v = info_base(ctx);
     if let (Some(obj), Value::Object(extra)) = (v.as_object_mut(), ctx.st.execenv.info()) {
         obj.extend(extra);
@@ -610,6 +610,19 @@ fn info(ctx: &Ctx) -> Value {
     }
     if ctx.st.ws.is_auto() {
         v["auto_workspace"] = json!(true);
+    }
+    // 调用方报上自己的证书指纹时，告诉它本机登记了它没有、用的是哪些令牌（只给 sha256，
+    // 与它自己 tokens.toml 里存的一致）。调用方据此判断能否反向访问。
+    if let Some(fp) = body["fingerprint"].as_str() {
+        if let Ok(peers) = config::load_peers(&ctx.st.home) {
+            let mine: Vec<String> = peers
+                .peers
+                .values()
+                .filter(|p| p.fingerprint.eq_ignore_ascii_case(fp))
+                .map(|p| util::sha256_hex(p.token.as_bytes()))
+                .collect();
+            v["registered_caller"] = json!(mine);
+        }
     }
     v
 }

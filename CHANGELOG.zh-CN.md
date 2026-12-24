@@ -2,6 +2,15 @@
 
 英文版见 [CHANGELOG.md](CHANGELOG.md)。每个版本两份都要写，发布工作流会合成中英文发布说明。
 
+## 0.0.28
+
+- 新增 Windows 桌面版（`agent-cli-x-desktop-v*-x86_64-windows.exe`）：内嵌 CLI 的单个 exe，免安装。可以查看哪些机器在线，粘贴一条命令完成配对，跟踪后台任务，查看其他机器对本机做过什么并撤销文件改动，用列表或关系图显示机器之间是单向还是双向访问，加入 Hub 或在本机运行 Hub，用一次 UAC 修好开机自启和防火墙。常驻托盘，机器掉线或任务结束时通知。界面支持中文和英文。
+- 新增 `autostart status|enable|disable`，管理 Windows 开机自启任务，不用再粘贴 PowerShell；`enable --firewall` 用同一次 UAC 放行入站连接。`doctor` 会提示使用它。加 `--hub` 可以同样管理 `hub serve`，Windows 机器因此也能运行 hub。
+- `info --json` 新增 `reverse`：对端能否反过来访问本机、使用哪个令牌（双方都需要 0.0.28）。
+- 在已加入 hub 的机器上执行 `hub invite`，会给出那个 hub 的加入命令。
+- `peer add` / `peer set` 的 `--token -` 和 `hub join` 的 `--key -` 从 stdin 读取凭据，不出现在进程列表里。
+- `rollback @local <op_id>`：撤销调用方在本机做的一次改动。
+
 ## 0.0.27
 
 - 支持 macOS：提供 Apple 芯片和 Intel 的预编译版本（`aarch64-macos`、`x86_64-macos`），Mac 对端可以用 `self-update` 和 `upgrade --latest`。macOS 上 `rm` 把文件移入废纸篓，`rollback` 和 `purge` 无法自动处理，需在废纸篓中手工还原或删除。`doctor` 暂不检查开机自启。

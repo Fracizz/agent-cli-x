@@ -3,7 +3,7 @@
 use crate::client::{self, multi, output::ExecOutput, Client};
 use crate::config::{self, Peer, TokenEntry, DEFAULT_TOKEN_NAME};
 use crate::error::{AppError, Result};
-use crate::{doctor, http, hub, server, tls, update, util, wsconfig};
+use crate::{autostart, doctor, http, hub, server, tls, update, util, wsconfig};
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -28,6 +28,9 @@ pub struct Cli {
     /// Output as JSON
     #[arg(long, global = true)]
     json: bool,
+    /// Config directory, same as AGENT_CLI_X_HOME (internal: scheduled tasks and UAC don't inherit the variable)
+    #[arg(long, hide = true, value_name = "DIR")]
+    home: Option<PathBuf>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -82,6 +85,9 @@ enum Cmd {
     /// This machine's inbound firewall rule (serve already adds it at startup when run as admin/root)
     #[command(subcommand)]
     Firewall(FirewallCmd),
+    /// Start this machine's serve at boot (Windows scheduled task; elsewhere see docs/reference.md "Start at boot")
+    #[command(subcommand)]
+    Autostart(AutostartCmd),
     /// Manage tokens for access to this machine (issued per caller, individually revocable)
     #[command(subcommand)]
     Token(TokenCmd),
@@ -408,7 +414,7 @@ Only programs honoring HTTP_PROXY/HTTPS_PROXY use it (npm, pnpm, pip, uv, cargo,
         #[arg(long)]
         permanent: bool,
     },
-    /// Undo one write / edit / put / rm
+    /// Undo one write / edit / put / rm (peer `@local`: a change a caller made on this machine)
     Rollback { peer: String, op_id: String },
     /// Permanently remove the trash entry and backups of an operation (frees space; no rollback afterwards)
     Purge { peer: String, op_id: String },
@@ -461,6 +467,7 @@ enum PeerCmd {
         name: String,
         /// IP:port (default port 47821)
         addr: String,
+        /// `-` reads it from stdin, keeping it out of the process list
         #[arg(long)]
         token: String,
         /// Peer fingerprint (get via `agent-cli-x fingerprint` on the peer)
@@ -499,7 +506,7 @@ enum HubCmd {
         #[arg(long, default_value_t = format!("0.0.0.0:{}", hub::DEFAULT_PORT))]
         listen: String,
     },
-    /// On the hub machine: print the join command for other machines (contains the join key)
+    /// Print the join command for other machines (contains the join key): for the hub on this machine, else for the hub it joined
     Invite {
         /// Port the hub listens on
         #[arg(long, default_value_t = hub::DEFAULT_PORT)]
@@ -509,6 +516,7 @@ enum HubCmd {
     Join {
         /// IP[:port] (default port 47822)
         addr: String,
+        /// `-` reads it from stdin, keeping it out of the process list
         #[arg(long)]
         key: String,
         /// Hub fingerprint; without it the command only shows the fingerprint for verification
@@ -565,12 +573,52 @@ enum FirewallCmd {
         /// Port to open, default: listen port in config.toml
         #[arg(long)]
         port: Option<u16>,
+        /// Ask UAC even without an interactive terminal (someone must be at the screen)
+        #[arg(long)]
+        uac: bool,
         /// Already running elevated (internal, after UAC)
         #[arg(long, hide = true)]
         elevated: bool,
     },
     /// Remove the rules agent-cli-x added
     Close {
+        /// Already running elevated (internal, after UAC)
+        #[arg(long, hide = true)]
+        elevated: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum AutostartCmd {
+    /// Show whether serve starts at boot
+    Status {
+        /// The hub on this machine (`hub serve`) instead of serve
+        #[arg(long)]
+        hub: bool,
+    },
+    /// Register (or repair) the boot task for the current user, once; asks UAC. With --hub, also starts the hub now
+    Enable {
+        /// The hub on this machine (`hub serve`) instead of serve
+        #[arg(long)]
+        hub: bool,
+        /// Also allow inbound connections, with the same UAC prompt
+        #[arg(long)]
+        firewall: bool,
+        /// Ask UAC even without an interactive terminal (someone must be at the screen)
+        #[arg(long)]
+        uac: bool,
+        /// Already running elevated, for this user (internal, after UAC)
+        #[arg(long, hide = true, value_name = "SID")]
+        elevated: Option<String>,
+    },
+    /// Remove the boot task (a running serve keeps running; with --hub, the hub stops)
+    Disable {
+        /// The hub on this machine (`hub serve`) instead of serve
+        #[arg(long)]
+        hub: bool,
+        /// Ask UAC even without an interactive terminal (someone must be at the screen)
+        #[arg(long)]
+        uac: bool,
         /// Already running elevated (internal, after UAC)
         #[arg(long, hide = true)]
         elevated: bool,
@@ -792,6 +840,9 @@ fn check_no_relay(cmd: &Cmd) -> Result<bool> {
 pub fn run() -> Result<i32> {
     let cli = Cli::parse();
     let json = cli.json;
+    if let Some(home) = &cli.home {
+        std::env::set_var("AGENT_CLI_X_HOME", home);
+    }
     let no_relay = check_no_relay(&cli.cmd)?;
     // 被禁止借道的 exec 内不提醒也不联网；serve / 内部命令 / 升级命令本身不需要提醒
     if !no_relay
@@ -856,6 +907,7 @@ pub fn run() -> Result<i32> {
         // 禁止借道时不探测对端
         Cmd::Doctor { no_peers } => doctor::run(json, !no_peers && !no_relay),
         Cmd::Firewall(f) => firewall(f, json),
+        Cmd::Autostart(a) => autostart_command(a, json),
         Cmd::Token(t) => token(t, json),
         Cmd::Workspace(w) => workspace(w, json),
         Cmd::Upgrade {
@@ -1307,11 +1359,14 @@ pub fn run() -> Result<i32> {
             Ok(0)
         }
         Cmd::Rollback { peer, op_id } => {
-            let v = Client::load(&peer)?.call(
-                "/v1/rollback",
-                &json!({"op_id": op_id}),
-                CALL_TIMEOUT,
-            )?;
+            let client = if peer == "@local" {
+                let home = config::home_dir();
+                let cfg = config::load_config(&home)?;
+                client::admin::local_client(&cfg, tls::local_fingerprint(&home)?)
+            } else {
+                Client::load(&peer)?
+            };
+            let v = client.call("/v1/rollback", &json!({"op_id": op_id}), CALL_TIMEOUT)?;
             if json {
                 println!("{v}");
             } else {
@@ -1611,6 +1666,178 @@ fn parse_code_ttl(s: &str) -> std::result::Result<u64, String> {
     }
 }
 
+fn need_admin(what: &str, manual: String) -> AppError {
+    AppError::new(
+        "elevation_required",
+        format!("{what} needs admin/root rights. Run: {manual}"),
+    )
+}
+
+/// 弹 UAC，以管理员身份用 `args` 重跑本程序；`shown` 是提示用户手动执行的命令。
+/// 被 AI 等非交互调用时不弹，避免卡住；`uac` 表示调用方确认屏幕前有人（桌面版）。
+#[cfg(windows)]
+fn elevate(args: &str, shown: &str, what: &str, uac: bool) -> Result<()> {
+    let manual = format!("`agent-cli-x {shown}` in an admin PowerShell");
+    if !uac && !std::io::stdin().is_terminal() {
+        return Err(need_admin(what, manual));
+    }
+    eprintln!("Requesting administrator rights (UAC)...");
+    let args = format!("{}{args}", config::home_flag());
+    match crate::firewall::run_elevated(&args) {
+        Ok(0) => Ok(()),
+        Ok(code) => Err(AppError::io(format!(
+            "elevated `agent-cli-x {shown}` failed (exit {code}). Run {manual}"
+        ))),
+        Err(1223) => Err(need_admin(
+            what,
+            "it again and accept the UAC prompt".into(),
+        )),
+        Err(e) => Err(AppError::io(format!(
+            "cannot request admin rights (error {e}). Run {manual}"
+        ))),
+    }
+}
+
+fn service_of(hub: bool) -> autostart::Service {
+    if hub {
+        autostart::Service::Hub
+    } else {
+        autostart::Service::Serve
+    }
+}
+
+/// `autostart status|enable|disable`：本机 serve 的开机自启。
+fn autostart_command(cmd: AutostartCmd, json: bool) -> Result<i32> {
+    if let AutostartCmd::Status { hub } = cmd {
+        let st = autostart::state(service_of(hub));
+        let problems = match &st {
+            autostart::State::Registered(p) => p.as_slice(),
+            _ => &[],
+        };
+        if json {
+            let mut v = json!({"autostart": st.name()});
+            if !problems.is_empty() {
+                v["problems"] = json!(problems);
+            }
+            println!("{v}");
+        } else if problems.is_empty() {
+            println!("{}", st.name());
+        } else {
+            println!("{}: {}", st.name(), problems.join("; "));
+        }
+        return Ok(0);
+    }
+    #[cfg(not(windows))]
+    return Err(AppError::new(
+        "unsupported",
+        "autostart enable/disable only manages the Windows scheduled task; see `Start at boot` in docs/reference.md",
+    ));
+    #[cfg(windows)]
+    autostart_change(cmd, json)
+}
+
+#[cfg(windows)]
+fn autostart_change(cmd: AutostartCmd, json: bool) -> Result<i32> {
+    use crate::firewall as fw;
+    let admin = crate::platform::is_elevated();
+    let (service, inner, done) = match cmd {
+        AutostartCmd::Status { .. } => unreachable!("上层已处理"),
+        AutostartCmd::Enable {
+            hub,
+            firewall,
+            uac,
+            elevated,
+        } => {
+            let service = service_of(hub);
+            let inner = elevated.is_some();
+            let user = match elevated {
+                Some(sid) => sid,
+                None => autostart::current_user()?,
+            };
+            if admin {
+                autostart::register(service, &user)?;
+                let home = config::home_dir();
+                // 规则按程序放行，端口只用于判断现状；UAC 换了账号时读不到原用户的配置
+                let port = config::load_config(&home)
+                    .ok()
+                    .filter(|_| !hub)
+                    .and_then(|c| c.listen.rsplit(':').next()?.parse().ok())
+                    .unwrap_or(if hub { hub::DEFAULT_PORT } else { 47821 });
+                if firewall && !fw::check(port).allowed() && !fw::add(&home, port) {
+                    return Err(AppError::io(format!(
+                        "autostart registered, but adding the firewall rule failed. Run {}",
+                        fw::manual_cmd(port)
+                    )));
+                }
+                if hub && !autostart::start(service) {
+                    return Err(AppError::io(
+                        "the hub's boot task is registered but could not be started",
+                    ));
+                }
+            } else if inner {
+                return Err(AppError::io("still not elevated after UAC"));
+            } else {
+                let shown = format!(
+                    "autostart enable{}{}",
+                    if hub { " --hub" } else { "" },
+                    if firewall { " --firewall" } else { "" }
+                );
+                elevate(
+                    &format!("{shown} --elevated {user}"),
+                    &shown,
+                    "Registering autostart",
+                    uac,
+                )?;
+            }
+            let done = if hub {
+                "Hub started; it also starts at boot. Join command for other machines: agent-cli-x hub invite"
+            } else {
+                "Autostart enabled: serve starts at boot. To start it now: agent-cli-x serve"
+            };
+            (service, inner, done)
+        }
+        AutostartCmd::Disable { hub, uac, elevated } => {
+            let service = service_of(hub);
+            if matches!(autostart::state(service), autostart::State::Missing) {
+                // 没有任务可删
+            } else if admin {
+                if hub {
+                    autostart::stop(service);
+                }
+                if !autostart::unregister(service) {
+                    return Err(AppError::io("cannot delete the scheduled task"));
+                }
+            } else if elevated {
+                return Err(AppError::io("still not elevated after UAC"));
+            } else {
+                let shown = if hub {
+                    "autostart disable --hub"
+                } else {
+                    "autostart disable"
+                };
+                elevate(
+                    &format!("{shown} --elevated"),
+                    shown,
+                    "Removing autostart",
+                    uac,
+                )?;
+            }
+            let done = if hub {
+                "Hub stopped and its autostart removed; its records are kept"
+            } else {
+                "Autostart disabled"
+            };
+            (service, elevated, done)
+        }
+    };
+    if json {
+        println!("{}", json!({"autostart": autostart::state(service).name()}));
+    } else if !inner {
+        eprintln!("{done}");
+    }
+    Ok(0)
+}
+
 /// `firewall status|open|close`：本机入站防火墙规则。serve 启动时已自动检查一次，
 /// 这里给没有管理员 / root 权限启动 serve 的用户手动放行（Windows 交互终端下弹 UAC）。
 fn firewall(cmd: FirewallCmd, json: bool) -> Result<i32> {
@@ -1628,38 +1855,6 @@ fn firewall(cmd: FirewallCmd, json: bool) -> Result<i32> {
             .ok_or_else(|| {
                 AppError::config(format!("invalid listen `{}` in config.toml", cfg.listen))
             })
-    };
-    let need_admin = |what: &str, manual: String| {
-        AppError::new(
-            "elevation_required",
-            format!("{what} needs admin/root rights. Run: {manual}"),
-        )
-    };
-    // Windows：交互终端里弹 UAC 以管理员身份重跑本命令；被 AI 等非交互调用时不弹，避免卡住
-    #[cfg(windows)]
-    let elevate = |args: &str, what: &str| -> Result<()> {
-        if !std::io::stdin().is_terminal() {
-            return Err(need_admin(
-                what,
-                format!(
-                    "`agent-cli-x {args}` in an admin PowerShell (or: {})",
-                    fw::program_rule_cmd()
-                ),
-            ));
-        }
-        eprintln!("Requesting administrator rights (UAC)...");
-        match fw::run_elevated(&format!("{args} --elevated")) {
-            Ok(0) => Ok(()),
-            Ok(code) => Err(AppError::io(format!(
-                "elevated `agent-cli-x {args}` failed (exit {code}). Run in an admin PowerShell: {}",
-                fw::program_rule_cmd()
-            ))),
-            Err(1223) => Err(need_admin(what, "it again and accept the UAC prompt".into())),
-            Err(e) => Err(AppError::io(format!(
-                "cannot request admin rights (error {e}). Run in an admin PowerShell: {}",
-                fw::program_rule_cmd()
-            ))),
-        }
     };
     match cmd {
         FirewallCmd::Status { port } => {
@@ -1692,7 +1887,11 @@ fn firewall(cmd: FirewallCmd, json: bool) -> Result<i32> {
             }
             Ok(0)
         }
-        FirewallCmd::Open { port, elevated } => {
+        FirewallCmd::Open {
+            port,
+            uac,
+            elevated,
+        } => {
             // Windows 按程序放行，不依赖端口；还没 init 时也能用
             let port = if cfg!(windows) {
                 port_of(port).unwrap_or(47821)
@@ -1716,9 +1915,13 @@ fn firewall(cmd: FirewallCmd, json: bool) -> Result<i32> {
             } else {
                 #[cfg(windows)]
                 elevate(
-                    &format!("firewall open --port {port}"),
+                    &format!("firewall open --port {port} --elevated"),
+                    "firewall open",
                     "Opening the firewall",
+                    uac,
                 )?;
+                #[cfg(not(windows))]
+                let _ = uac;
                 #[cfg(not(windows))]
                 return Err(need_admin("Opening the firewall", fw::open_cmd(port)));
                 #[cfg(windows)]
@@ -1755,7 +1958,12 @@ fn firewall(cmd: FirewallCmd, json: bool) -> Result<i32> {
                 }
                 #[cfg(windows)]
                 {
-                    elevate("firewall close", "Removing the firewall rule")?;
+                    elevate(
+                        "firewall close --elevated",
+                        "firewall close",
+                        "Removing the firewall rule",
+                        false,
+                    )?;
                     if json {
                         println!("{}", json!({"removed": [format!("rule {}", fw::RULE)]}));
                     } else {
@@ -2079,6 +2287,7 @@ fn hub_command(cmd: HubCmd, json: bool) -> Result<i32> {
             advertise,
         } => {
             let addr = hub::with_default_port(&addr, hub::DEFAULT_PORT);
+            let key = secret_arg(key, "--key")?;
             let Some(fingerprint) = fingerprint else {
                 let seen = client::discover_fingerprint(&addr)?;
                 return Err(AppError::fingerprint(format!(
@@ -2168,6 +2377,18 @@ fn peer_matches(name: &str, p: &config::Peer, terms: &[String]) -> bool {
         .all(|t| fields.iter().any(|f| f.contains(t.as_str())))
 }
 
+/// `--token -` / `--key -` 从 stdin 读取，凭据不会出现在进程命令行里。
+fn secret_arg(value: String, flag: &str) -> Result<String> {
+    if value != "-" {
+        return Ok(value);
+    }
+    let t = read_stdin()?.trim().to_string();
+    if t.is_empty() {
+        return Err(AppError::bad_request(format!("{flag} -: nothing on stdin")));
+    }
+    Ok(t)
+}
+
 fn peer(cmd: PeerCmd, json: bool) -> Result<i32> {
     let home = config::home_dir();
     match cmd {
@@ -2179,6 +2400,7 @@ fn peer(cmd: PeerCmd, json: bool) -> Result<i32> {
             remark,
         } => {
             config::validate_name(&name, "peer")?;
+            let token = secret_arg(token, "--token")?;
             if let Some(r) = &remark {
                 config::validate_remark(r)?;
             }
@@ -2248,7 +2470,7 @@ fn peer(cmd: PeerCmd, json: bool) -> Result<i32> {
                 p.addr = config::normalize_addr(&a);
             }
             if let Some(t) = token {
-                p.token = t;
+                p.token = secret_arg(t, "--token")?;
             }
             if let Some(r) = remark {
                 p.remark = Some(r).filter(|r| !r.is_empty());

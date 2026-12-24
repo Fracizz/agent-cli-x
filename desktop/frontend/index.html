@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'">
+  <title>agent-cli-x</title>
+  <link rel="stylesheet" href="app.css">
+</head>
+<body>
+  <div class="app">
+    <aside class="side">
+      <div class="brand drag"><img src="logo.png" width="30" height="30" alt=""><strong>agent-cli-x</strong></div>
+      <nav id="nav" aria-label="主导航"></nav>
+      <div class="side-foot" id="foot"></div>
+    </aside>
+    <main class="main">
+      <header class="top drag">
+        <div class="titles"><h1 id="title"></h1><p id="sub"></p></div>
+        <div class="actions" id="actions"></div>
+      </header>
+      <div id="banner"></div>
+      <section class="view" id="view" tabindex="-1"></section>
+    </main>
+  </div>
+  <div id="layer"></div>
+  <div id="toasts" role="status" aria-live="polite"></div>
+  <script type="module" src="app.js"></script>
+</body>
+</html>

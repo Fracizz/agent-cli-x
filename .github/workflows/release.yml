@@ -115,8 +115,33 @@ jobs:
             ${{ matrix.archive }}.sha256
           if-no-files-found: error
 
-  release:
+  # 免安装桌面版：嵌入上面构建的 Windows CLI，保证两者是同一份程序
+  desktop:
     needs: build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: desktop/go.mod
+          cache-dependency-path: desktop/go.sum
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: "*-x86_64-windows-msvc.zip"
+          path: cli
+          merge-multiple: true
+      - shell: pwsh
+        run: |
+          Expand-Archive (Get-Item cli/*.zip) -DestinationPath cli/bin
+          desktop/scripts/build.ps1 -Cli "$PWD/cli/bin/agent-cli-x.exe"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop
+          path: desktop/build/dist/*
+          if-no-files-found: error
+
+  release:
+    needs: [build, desktop]
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     steps:

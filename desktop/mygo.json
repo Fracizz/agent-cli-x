@@ -1,0 +1,10 @@
+{
+  "name": "agent-cli-x-desktop",
+  "slug": "agent-cli-x-desktop",
+  "identifier": "io.github.fracizz.agent-cli-x.desktop",
+  "version": "0.0.28",
+  "icon": "resources/icon.png",
+  "out": "build",
+  "copyright": "MIT License",
+  "windows": { "displayName": "agent-cli-x" }
+}

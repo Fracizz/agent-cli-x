@@ -2,6 +2,15 @@
 
 Chinese version: [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md). Every release needs an entry in both files; the release workflow combines them into bilingual release notes.
 
+## 0.0.28
+
+- Desktop app for Windows (`agent-cli-x-desktop-v*-x86_64-windows.exe`): a single portable exe with the CLI built in, no installer. Shows which machines are online, pairs machines by pasting one command, follows background jobs, lists what callers did on this machine and undoes file changes, shows which machines can reach each other one-way or both ways (list or diagram), joins or hosts a hub, and repairs start-at-boot and firewall settings with one UAC prompt. Lives in the tray and notifies when a machine goes offline or a job ends. The interface is available in English and Chinese.
+- `autostart status|enable|disable` manages the Windows boot task that previously had to be pasted into PowerShell; `enable --firewall` also adds the inbound rule with the same UAC prompt. `doctor` now points to it. `--hub` does the same for `hub serve`, so a Windows machine can host a hub.
+- `info --json` reports `reverse`: whether the peer can also access this machine, and with which token (needs 0.0.28 on both).
+- `hub invite` on a machine that joined a hub prints that hub's join command.
+- `peer add` / `peer set --token -` and `hub join --key -` read the secret from stdin, keeping it out of the process list.
+- `rollback @local <op_id>` undoes a change that a caller made on this machine.
+
 ## 0.0.27
 
 - macOS: prebuilt releases for Apple silicon and Intel (`aarch64-macos`, `x86_64-macos`); `self-update` and `upgrade --latest` work for Mac peers. On macOS, `rm` moves files to the Trash, which `rollback` and `purge` cannot handle automatically: restore or delete them in Trash by hand. Autostart is not checked by `doctor`.

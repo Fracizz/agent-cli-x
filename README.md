@@ -176,6 +176,10 @@ agent-cli-x hub invite    # prints the join command to run on the others
 
 Once your machines have joined this small address book, a new DHCP lease no longer breaks them. When a registered peer doesn't answer at its old address, agent-cli-x asks the hub, checks the peer's pinned fingerprint at the new address, updates `peers.toml` and runs your command. The hub is optional, and commands and files never pass through it. See [setup](docs/reference.md#hub-peers-whose-ip-changes).
 
+## Desktop app (Windows)
+
+Prefer a window to a terminal? Download `agent-cli-x-desktop-*-x86_64-windows.exe` from the [releases page](https://github.com/Fracizz/agent-cli-x/releases/latest) and run it: one portable file with the CLI built in, nothing to install. It pairs machines, shows which are online, follows background jobs, undoes file changes callers made here, and fixes start-at-boot and the firewall. The interface is available in English and Chinese. Building it: [desktop/README.md](desktop/README.md).
+
 ## Start at boot
 
 Nobody can restart `serve` remotely once it is down, so set up autostart on every machine you share. The reference has ready-to-use [systemd and Task Scheduler setups](docs/reference.md#start-at-boot-recommended). Run `agent-cli-x doctor` afterwards to check them.

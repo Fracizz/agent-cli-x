@@ -1,5 +1,6 @@
 //! `agent-cli-x doctor`：检查本机配置、服务、开机自启、防火墙与各对端连通性。
 
+use crate::autostart::{self, Service, State};
 use crate::client::{self, multi};
 use crate::config;
 use crate::error::Result;
@@ -50,61 +51,35 @@ fn listen_port(listen: &str) -> String {
     listen.rsplit(':').next().unwrap_or_default().to_string()
 }
 
-fn xml_tag<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    let s = xml.find(&open)? + open.len();
-    let e = xml[s..].find(&close)? + s;
-    Some(xml[s..e].trim())
-}
-
 fn check_autostart(r: &mut Report) {
     const NAME: &str = "autostart";
-    if cfg!(windows) {
-        let Some((ok, xml)) = run_cmd("schtasks", &["/Query", "/TN", "agent-cli-x", "/XML"]) else {
-            r.add(NAME, Level::Skip, "cannot run schtasks");
-            return;
-        };
-        if !ok {
-            r.add(
-                NAME,
-                Level::Warn,
-                "Scheduled task agent-cli-x not found. Set it up per README \"Start at boot\", or peers cannot reach this machine after a reboot",
-            );
-            return;
+    if cfg!(target_os = "linux") {
+        return check_systemd(r);
+    }
+    match autostart::state(Service::Serve) {
+        State::Unsupported => r.add(NAME, Level::Skip, "not checked on this OS"),
+        State::Unknown => r.add(NAME, Level::Skip, "cannot run schtasks"),
+        State::Missing => r.add(
+            NAME,
+            Level::Warn,
+            "Scheduled task agent-cli-x not found, so peers cannot reach this machine after a reboot. Run `agent-cli-x autostart enable`",
+        ),
+        State::Disabled => r.add(
+            NAME,
+            Level::Warn,
+            "Scheduled task agent-cli-x is disabled. Run `agent-cli-x autostart enable`",
+        ),
+        State::Registered(p) if p.is_empty() => {
+            r.add(NAME, Level::Ok, "scheduled task agent-cli-x configured")
         }
-        let mut problems = Vec::new();
-        if xml_tag(&xml, "ExecutionTimeLimit") != Some("PT0S") {
-            problems.push("run-time limit not removed (stopped after 72h by default); need -ExecutionTimeLimit 0");
-        }
-        if xml_tag(&xml, "DisallowStartIfOnBatteries") != Some("false") {
-            problems.push("will not start on battery; need -AllowStartIfOnBatteries");
-        }
-        if xml_tag(&xml, "StopIfGoingOnBatteries") != Some("false") {
-            problems.push("stopped when switching to battery; need -DontStopIfGoingOnBatteries");
-        }
-        if let (Some(cmd), Ok(me)) = (xml_tag(&xml, "Command"), std::env::current_exe()) {
-            let norm = |s: &str| s.trim_matches('"').replace('\\', "/").to_lowercase();
-            let cmd = norm(cmd);
-            let me = norm(&me.to_string_lossy());
-            if cmd != me && cmd != "agent-cli-x" && cmd != "agent-cli-x.exe" {
-                problems
-                    .push("task program path differs from this agent-cli-x; an old version may keep running after upgrade");
-            }
-        }
-        if problems.is_empty() {
-            r.add(NAME, Level::Ok, "scheduled task agent-cli-x configured");
-        } else {
-            r.add(
-                NAME,
-                Level::Warn,
-                format!("scheduled task agent-cli-x: {}", problems.join("; ")),
-            );
-        }
-    } else if cfg!(target_os = "linux") {
-        check_systemd(r);
-    } else {
-        r.add(NAME, Level::Skip, "not checked on this OS");
+        State::Registered(p) => r.add(
+            NAME,
+            Level::Warn,
+            format!(
+                "scheduled task agent-cli-x: {}. Run `agent-cli-x autostart enable`",
+                p.join("; ")
+            ),
+        ),
     }
 }
 
@@ -413,16 +388,4 @@ pub fn run(json: bool, check_peers: bool) -> Result<i32> {
         }
     }
     Ok(if failed { 1 } else { 0 })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn xml() {
-        let x = "<a><ExecutionTimeLimit>PT0S</ExecutionTimeLimit></a>";
-        assert_eq!(xml_tag(x, "ExecutionTimeLimit"), Some("PT0S"));
-        assert_eq!(xml_tag(x, "Command"), None);
-    }
 }

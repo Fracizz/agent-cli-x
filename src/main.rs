@@ -1,3 +1,4 @@
+mod autostart;
 mod cli;
 mod client;
 mod config;

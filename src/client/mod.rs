@@ -283,9 +283,20 @@ impl Client {
         })
     }
 
-    /// 展示对端信息时附上调用方维护的备注。
+    /// 展示对端信息时附上调用方维护的备注，以及对端能否反向访问本机（`reverse`）。
     pub fn info(&self, timeout: Duration) -> Result<Value> {
-        let mut info = self.call("/v1/info", &json!({}), timeout)?;
+        let home = crate::config::home_dir();
+        let body = match crate::tls::local_fingerprint(&home) {
+            Ok(fp) => json!({"fingerprint": fp}),
+            Err(_) => json!({}), // 本机没有 init，没有人能访问
+        };
+        let mut info = self.call("/v1/info", &body, timeout)?;
+        let hashes = info
+            .as_object_mut()
+            .and_then(|o| o.remove("registered_caller"));
+        if let Some(r) = hashes.and_then(|h| reverse_access(&home, &h)) {
+            info["reverse"] = r;
+        }
         if let Some(remark) = &self.peer.remark {
             info["remark"] = json!(remark);
         }
@@ -541,6 +552,36 @@ pub fn discover_fingerprint(addr: &str) -> Result<String> {
     s.conn.send_close_notify();
     let _ = s.flush();
     Ok(fp)
+}
+
+/// 对端登记了本机、且它持有的令牌仍然有效，才算能反向访问。`hashes` 是对端为本机保存的令牌的 sha256。
+/// 返回 `{"access": bool, "token"?: 令牌名, "registered"?: true}`；`registered` 表示登记过但令牌已失效。
+fn reverse_access(home: &std::path::Path, hashes: &Value) -> Option<Value> {
+    use crate::{config, util};
+    let hashes: Vec<&str> = hashes
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    if hashes.is_empty() {
+        return Some(json!({"access": false}));
+    }
+    let has = |sha: &str| hashes.iter().any(|h| h.eq_ignore_ascii_case(sha));
+    let now = util::unix_now();
+    let named = config::load_tokens(home)
+        .ok()?
+        .tokens
+        .into_iter()
+        .find(|(_, t)| !t.expired(now) && has(&t.sha256))
+        .map(|(n, _)| n);
+    let token = named.or_else(|| {
+        let t = config::read_config_token(home)?;
+        has(&util::sha256_hex(t.as_bytes())).then(|| config::DEFAULT_TOKEN_NAME.to_string())
+    });
+    Some(match token {
+        Some(t) => json!({"access": true, "token": t}),
+        None => json!({"access": false, "registered": true}),
+    })
 }
 
 #[cfg(test)]

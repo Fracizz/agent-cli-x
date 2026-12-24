@@ -28,6 +28,19 @@ pub fn home_dir() -> PathBuf {
         .join(".agent-cli-x")
 }
 
+/// 用 `AGENT_CLI_X_HOME` 换过目录时，返回等价的命令行参数（带末尾空格），否则为空。
+/// 计划任务和 UAC 提权启动的进程不继承环境变量，需要显式传递。
+#[cfg(windows)]
+pub fn home_flag() -> String {
+    std::env::var("AGENT_CLI_X_HOME")
+        .ok()
+        .filter(|h| !h.is_empty())
+        .map_or(String::new(), |h| {
+            // 末尾的反斜杠会转义后面的引号
+            format!("--home \"{}\" ", h.trim_end_matches('\\'))
+        })
+}
+
 #[derive(Deserialize, Debug, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct Config {

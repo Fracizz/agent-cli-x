@@ -574,6 +574,76 @@ fn full_flow() {
     assert_eq!(run(c, &["info", "b"]).status.code(), Some(101));
 }
 
+/// 桌面版依赖的两个入口：`--token -` 从 stdin 读令牌；`rollback @local` 在被访问的机器上撤销改动。
+#[test]
+fn token_from_stdin_and_local_rollback() {
+    let env = setup();
+    let c = &env.client_home;
+    let token = cfg_token(&env.server_home.join("config.toml"));
+    let add = |stdin: &str| {
+        let mut child = Command::new(BIN)
+            .args(["peer", "add", "b", &env.listen, "--token", "-"])
+            .args(["--fingerprint", &env.fp])
+            .env("AGENT_CLI_X_HOME", c)
+            .env("AGENT_CLI_X_NO_UPDATE_CHECK", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::io::Write::write_all(&mut child.stdin.take().unwrap(), stdin.as_bytes()).unwrap();
+        child.wait_with_output().unwrap()
+    };
+    assert_eq!(add("\n").status.code(), Some(110));
+    let o = add(&format!("{token}\n"));
+    assert!(o.status.success(), "{}", text(&o));
+
+    let o = run(c, &["write", "b", "made.txt", "--content", "x", "--json"]);
+    assert!(o.status.success(), "{}", text(&o));
+    let op = json_of(&o)["op_id"].as_str().unwrap().to_string();
+    assert!(env.ws.join("made.txt").exists());
+    let o = run(&env.server_home, &["rollback", "@local", &op, "--json"]);
+    assert!(o.status.success(), "{}", text(&o));
+    assert!(!env.ws.join("made.txt").exists());
+}
+
+/// `info` 说明访问关系：对端没登记本机、双向、令牌撤销后又变回单向。
+#[test]
+fn info_reports_reverse_access() {
+    let env = setup();
+    let (a, b) = (&env.client_home, &env.server_home);
+    let reverse = || json_of(&run(a, &["info", "b", "--json"]))["reverse"].clone();
+    // 调用方没有 init：没有反向访问可言，不出现该字段
+    assert!(reverse().is_null());
+    let listen = format!("127.0.0.1:{}", free_port());
+    let o = run(a, &["init", "--name", "a", "--listen", &listen]);
+    assert!(o.status.success(), "{}", text(&o));
+    assert_eq!(reverse(), serde_json::json!({"access": false}));
+
+    let v = json_of(&run(a, &["token", "add", "for-b", "--json"]));
+    let fp = String::from_utf8(run(a, &["fingerprint"]).stdout).unwrap();
+    // 本机 serve 没有运行，直接写入 B 的登记
+    let mut peers = fs::read_to_string(b.join("peers.toml")).unwrap_or_default();
+    peers.push_str(&format!(
+        "\n[peers.a]\naddr = \"{listen}\"\ntoken = \"{}\"\nfingerprint = \"{}\"\n",
+        v["token"].as_str().unwrap(),
+        fp.trim()
+    ));
+    fs::write(b.join("peers.toml"), peers).unwrap();
+    assert_eq!(
+        reverse(),
+        serde_json::json!({"access": true, "token": "for-b"})
+    );
+    let o = run(a, &["info", "b", "--json"]);
+    assert!(!text(&o).contains("registered_caller"), "{}", text(&o));
+
+    assert!(run(a, &["token", "remove", "for-b"]).status.success());
+    assert_eq!(
+        reverse(),
+        serde_json::json!({"access": false, "registered": true})
+    );
+}
+
 #[test]
 fn peer_remarks() {
     let mut env = setup();
@@ -3192,6 +3262,13 @@ fn hub_finds_moved_peer() {
 
     let o = run(c, &join);
     assert!(o.status.success(), "{}", text(&o));
+    // 已加入的机器也能给出同一条加入命令，且不会因此在本机生成 hub 文件
+    let o = run(c, &["hub", "invite"]);
+    assert_eq!(
+        String::from_utf8_lossy(&o.stdout).trim(),
+        format!("agent-cli-x {}", join.join(" "))
+    );
+    assert!(!c.join("hub").exists());
     // 对端还没上报：保留原错误并说明原因
     let o = run(c, &["info", "b"]);
     assert_eq!(o.status.code(), Some(100), "{}", text(&o));

@@ -176,6 +176,10 @@ agent-cli-x hub invite    # 打印加入命令，拿到其他机器上执行
 
 机器加入这个小型地址簿后，DHCP 换了地址也不会失联。已登记的对端在旧地址上连不通时，agent-cli-x 会向 hub 查询，在新地址上核对登记的证书指纹，更新 `peers.toml`，再执行你的命令。hub 是可选的，命令和文件都不经过它。配置方法见[使用参考](docs/reference.zh-CN.md#hub对端-ip-会变时)。
 
+## 桌面版（Windows）
+
+不想用命令行，可以从[发布页](https://github.com/Fracizz/agent-cli-x/releases/latest)下载 `agent-cli-x-desktop-*-x86_64-windows.exe` 直接运行：一个免安装的文件，内嵌 CLI。它可以配对机器、查看在线状态、跟踪后台任务、撤销其他机器对本机文件的改动，并修好开机自启和防火墙。界面支持中文和英文。构建方法见 [desktop/README.md](desktop/README.md)。
+
 ## 开机自启
 
 `serve` 一旦停止，就没法从远端把它启动，所以建议每台开放的机器都配置自启。参考文档里有可直接使用的 [systemd 和 Windows 任务计划程序配置](docs/reference.md#start-at-boot-recommended)（英文），配好后运行 `agent-cli-x doctor` 检查。
