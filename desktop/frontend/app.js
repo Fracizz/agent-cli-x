@@ -907,6 +907,28 @@ function drawHealth() {
 async function drawSettings() {
   const o = state.overview
   if (!o) return
+  const boot = h('div', null)
+  async function loadBoot() {
+    if (!o.cliPath) return
+    const status = await call('BootStatus').catch(() => 'unknown')
+    if (status === 'unsupported') return
+    const title = tr('开机运行本机服务')
+    if (status === 'unknown') {
+      put(boot, item('activity', title, tr('无法读取计划任务'), button(tr('重试'), { onclick: loadBoot })))
+      return
+    }
+    const repair = status === 'misconfigured'
+    const enabled = repair || status === 'enabled'
+    const set = async (v) => {
+      for (const el of boot.querySelectorAll('button, input')) el.disabled = true
+      try { await call('SetBoot', v) } finally { await loadBoot() }
+    }
+    put(boot, item('activity', title,
+      repair ? tr('自启任务需要修复') : tr('重启后无需登录即可连接。仅修改计划任务，不调整防火墙。'),
+      h('div', { class: 'row' }, repair && button(tr('修复'), { onclick: () => set(true) }),
+        toggle(enabled, set, title))))
+  }
+  loadBoot().catch(fail)
   const save = (patch) => { Object.assign(o.settings, patch); return call('SaveSettings', o.settings) }
   const skills = h('div', { class: 'panel' }, skeleton(1, 'line'))
   put($('view'), 
@@ -919,6 +941,7 @@ async function drawSettings() {
       }, tr('语言'))),
       item('settings', tr('外观'), null, segmented([['system', tr('跟随系统')], ['light', tr('浅色')], ['dark', tr('深色')]], o.settings.theme, (v) => save({ theme: v }).catch(fail), tr('外观'))),
       item('activity', tr('系统通知'), tr('机器掉线、恢复，以及后台任务结束时提醒'), toggle(o.settings.notify, (v) => save({ notify: v }), tr('系统通知'))),
+      boot,
       item('machines', tr('登录后自动打开'), tr('在托盘中运行，持续关注机器状态'), toggle(o.openAtLogin, async (v) => { await call('SetOpenAtLogin', v); o.openAtLogin = v }, tr('登录后自动打开')))),
     section(tr('AI 助手'), tr('安装技能后，可以直接对助手说“在某台机器上跑测试”')), skills,
     section(tr('关于')),

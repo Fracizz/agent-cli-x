@@ -43,7 +43,8 @@ type Desk struct {
 	// languageChanged 在切换语言后更新页面以外的文字（托盘菜单）。
 	languageChanged func()
 	// change 串行执行会改动本机环境的操作：初始化、更新、修复。
-	change sync.Mutex
+	change   sync.Mutex
+	updating bool
 }
 
 // 参数以数组传给子进程，不经过 shell；仍拒绝以 - 开头的值，避免被当成选项。
@@ -190,7 +191,7 @@ func (d *Desk) Start(ctx context.Context, opts StartOptions) ([]string, error) {
 
 // suggestName 从目录路径给出工作区名称。
 func suggestName(path string) string {
-	name := regexp.MustCompile(`[^A-Za-z0-9_-]+`).ReplaceAllString(filepath.Base(filepath.Clean(path)), "-")
+	name := regexp.MustCompile(`[^A-Za-z0-9_-]+`).ReplaceAllString(filepath.Base(filepath.Clean(strings.ReplaceAll(path, `\`, "/"))), "-")
 	name = strings.ToLower(strings.Trim(name, "-_"))
 	if len(name) < 2 {
 		return "work"
@@ -675,22 +676,41 @@ func (d *Desk) ApplyUpdate(ctx context.Context, version string) error {
 	if !mygo.App.IsPackaged() {
 		return errf("开发构建不能自动更新")
 	}
+	d.mu.Lock()
+	if d.updating {
+		d.mu.Unlock()
+		return errf("更新正在进行中")
+	}
+	d.updating = true
+	d.mu.Unlock()
 	d.change.Lock()
 	defer d.change.Unlock()
 	win := mygo.CallerWindow(ctx)
 	last := time.Time{}
-	err := d.updater.Apply(ctx, version, func(done, total int64) {
+	var session updateSession
+	updater := *d.updater
+	updater.beforeReplace = func(version string) error {
+		var err error
+		session, err = showUpdateWindow(updater.exe, updater.current+"  →  "+version)
+		return err
+	}
+	err := updater.Apply(ctx, version, func(done, total int64) {
 		if win != nil && (done == total || time.Since(last) > 100*time.Millisecond) {
 			last = time.Now()
 			_ = updateProgress.Emit(win, Progress{Done: done, Total: total})
 		}
 	})
 	if err != nil {
+		session.mark("failed")
+		d.mu.Lock()
+		d.updating = false
+		d.mu.Unlock()
 		log.Printf("更新桌面版到 %s 失败：%s", version, err)
 		return err
 	}
 	log.Printf("桌面版已更新到 %s，重新启动", version)
-	mygo.App.Relaunch()
+	session.mark("restart")
+	mygo.App.Relaunch(restartFlag, session.token())
 	return nil
 }
 
@@ -715,4 +735,39 @@ func applyTheme(theme string) {
 	default:
 		mygo.Theme.SetSource(mygo.ThemeSystem)
 	}
+}
+
+// BootStatus 只在打开设置页时查询。登录托盘和本机服务使用独立启动项。
+func (d *Desk) BootStatus(ctx context.Context) (string, error) {
+	var v struct {
+		State string `json:"autostart"`
+	}
+	if err := d.cli.query(ctx, &v, "autostart", "status"); err != nil {
+		return "", err
+	}
+	return v.State, nil
+}
+
+func (d *Desk) SetBoot(ctx context.Context, on bool) error {
+	d.change.Lock()
+	defer d.change.Unlock()
+	action := "disable"
+	want := "missing"
+	if on {
+		if !d.initialized() {
+			return errf("请先完成本机设置")
+		}
+		action, want = "enable", "enabled"
+	}
+	if _, err := d.cli.run(ctx, slowTimeout, "", "--json", "autostart", action, "--uac"); err != nil {
+		return err
+	}
+	actual, err := d.BootStatus(ctx)
+	if err != nil {
+		return err
+	}
+	if actual != want {
+		return errf("自启设置未生效，请检查本机诊断")
+	}
+	return nil
 }

@@ -69,6 +69,23 @@ func (s *shell) open(page string) {
 		BackgroundColor: "light-dark(#f4f5f4, #131514)",
 	})
 	s.win = w
+	if len(os.Args) == 3 && os.Args[1] == restartFlag {
+		session := readSession(os.Args[2])
+		var once sync.Once
+		w.Page().OnDidFinishLoad(func() {
+			once.Do(func() {
+				s.desk.mu.Lock()
+				startupFailed := s.desk.startupErr != ""
+				s.desk.mu.Unlock()
+				if startupFailed {
+					session.mark("failed")
+					return
+				}
+				session.mark("done")
+			})
+		})
+		w.Page().OnDidFailLoad(func(*mygo.LoadError) { once.Do(func() { session.mark("failed") }) })
+	}
 	w.Page().OnContextMenu(editMenu)
 	w.OnClosed(func() {
 		s.mu.Lock()
@@ -150,6 +167,9 @@ func (s *shell) trayMenu() *mygo.Menu {
 }
 
 func main() {
+	if updateWindowMode() {
+		return
+	}
 	login := mygo.App.WasOpenedAtLogin()
 	if login {
 		os.Args = append(os.Args, loginArg)

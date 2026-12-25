@@ -94,6 +94,16 @@ fn inspect(xml: &str, me: Option<&str>) -> State {
         return State::Disabled;
     }
     let mut problems = Vec::new();
+    let boot = xml_tag(xml, "BootTrigger");
+    if boot.is_none() || boot.and_then(|t| xml_tag(t, "Enabled")) == Some("false") {
+        problems.push("missing or disabled boot trigger");
+    }
+    if !matches!(
+        xml_tag(xml, "LogonType"),
+        Some("S4U" | "Password" | "ServiceAccount")
+    ) {
+        problems.push("task may require an interactive logon");
+    }
     if xml_tag(xml, "ExecutionTimeLimit") != Some("PT0S") {
         problems.push(
             "run-time limit not removed (stopped after 72h by default); need -ExecutionTimeLimit 0",
@@ -191,7 +201,9 @@ pub fn register(service: Service, user: &str) -> crate::error::Result<()> {
         Some((true, _)) => Ok(()),
         r => Err(AppError::io(format!(
             "registering the scheduled task failed: {}. See `Start at boot` in docs/reference.md to do it by hand",
-            r.map_or("cannot run powershell".into(), |(_, out)| out.trim().to_string())
+            r.map_or("cannot run powershell".into(), |(_, out)| out
+                .trim()
+                .to_string())
         ))),
     }
 }
@@ -220,7 +232,7 @@ mod tests {
     use super::*;
 
     const GOOD: &str = "<Triggers><BootTrigger><Enabled>true</Enabled></BootTrigger></Triggers>\
-        <Settings><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\
+        <LogonType>S4U</LogonType><Settings><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\
         <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\
         <ExecutionTimeLimit>PT0S</ExecutionTimeLimit></Settings>\
         <Exec><Command>C:\\Tools\\agent-cli-x.exe</Command></Exec>";
@@ -241,7 +253,13 @@ mod tests {
         let off = GOOD.replace("<Settings>", "<Settings><Enabled>false</Enabled>");
         assert_eq!(inspect(&off, me).name(), "disabled");
         let trigger_off = GOOD.replace("<Enabled>true", "<Enabled>false");
-        assert_eq!(inspect(&trigger_off, me).name(), "enabled");
+        assert_eq!(inspect(&trigger_off, me).name(), "misconfigured");
+        for bad in [
+            GOOD.replace("BootTrigger", "LogonTrigger"),
+            GOOD.replace("S4U", "InteractiveToken"),
+        ] {
+            assert_eq!(inspect(&bad, me).name(), "misconfigured");
+        }
     }
 
     #[test]

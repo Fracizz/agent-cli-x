@@ -515,6 +515,8 @@ func TestUpdater(t *testing.T) {
 		t.Fatal(v, err)
 	}
 	good := sum
+	called := false
+	u.beforeReplace = func(string) error { called = true; return errors.New("window unavailable") }
 	sum = strings.Repeat("0", 64)
 	if err := u.Apply(ctx, "0.0.29", nil); err == nil {
 		t.Fatal("校验不通过时应拒绝")
@@ -522,7 +524,17 @@ func TestUpdater(t *testing.T) {
 	if b, _ := os.ReadFile(exe); string(b) != "old" {
 		t.Fatal("校验失败后不应改动程序")
 	}
+	if called {
+		t.Fatal("校验失败不应启动更新窗口")
+	}
 	sum = good
+	if err := u.Apply(ctx, "0.0.29", nil); err == nil || !called {
+		t.Fatal("更新窗口未就绪时应中止")
+	}
+	if b, _ := os.ReadFile(exe); string(b) != "old" {
+		t.Fatal("窗口启动失败后不应替换程序")
+	}
+	u.beforeReplace = nil
 	if err := u.Apply(ctx, "0.0.29", nil); err != nil {
 		t.Fatal(err)
 	}
@@ -539,5 +551,13 @@ func TestUpdater(t *testing.T) {
 	}
 	if u.Apply(ctx, "0.0.27", nil) == nil {
 		t.Fatal("不应降级")
+	}
+}
+
+func TestBootRequiresConfiguredService(t *testing.T) {
+	t.Setenv("AGENT_CLI_X_HOME", t.TempDir())
+	// A nil CLI ensures no command, UAC request or firewall change is attempted.
+	if err := (&Desk{}).SetBoot(context.Background(), true); err == nil {
+		t.Fatal("unconfigured service should not be registered")
 	}
 }

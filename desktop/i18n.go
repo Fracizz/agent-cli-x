@@ -10,6 +10,8 @@ import (
 
 // 源文本是中文，英文在这里；页面的词典在 frontend/en.js。缺译时显示中文，由测试保证完整。
 var english = map[string]string{
+	"请先完成本机设置":        "Finish setting up this PC first",
+	"自启设置未生效，请检查本机诊断": "Startup change was not applied. Check diagnostics.",
 	// CLI 错误的说明
 	"连不上这台机器：可能已关机、serve 未运行，或防火墙拦截": "Can’t reach this machine. It may be off, not running serve, or blocked by a firewall",
 	"令牌无效或已过期，请让对方重新邀请":              "The token is invalid or expired. Ask for a new invitation",
@@ -60,9 +62,20 @@ var english = map[string]string{
 	"选择要开放的项目目录": "Choose a project folder to share",
 
 	// 安装与更新
-	"无法替换 %s：%w": "couldn’t replace %s: %w",
-	"无法写入 %s：%w": "couldn’t write %s: %w",
-	"无法确定用户目录":   "Couldn’t find your user folder",
+	"正在更新 agent-cli-x": "Updating agent-cli-x",
+	"更新窗口未能启动，请重试":     "Couldn’t open the update window. Try again",
+	"正在替换程序":           "Replacing application files",
+	"正在启动新版":           "Starting the new version",
+	"更新完成":             "Update complete",
+	"更新未完成":            "Update incomplete",
+	"未能确认新版就绪。请查看主窗口提示，或重新打开程序。": "Couldn’t confirm startup. Check the main window or reopen the app.",
+	"关闭":               "Close",
+	"校验并替换文件":          "Verify and replace files",
+	"重新打开 agent-cli-x": "Reopen agent-cli-x",
+	"更新正在进行中":          "An update is already in progress",
+	"无法替换 %s：%w":       "couldn’t replace %s: %w",
+	"无法写入 %s：%w":       "couldn’t write %s: %w",
+	"无法确定用户目录":         "Couldn’t find your user folder",
 	"本机没有 agent-cli-x，且当前是未内嵌 CLI 的开发构建": "agent-cli-x isn’t installed, and this development build doesn’t include it",
 	"agent-cli-x 已安装，但无法加入 PATH：%w":      "agent-cli-x is installed but couldn’t be added to PATH: %w",
 	"当前是未内嵌 CLI 的开发构建":                   "This development build doesn’t include agent-cli-x",

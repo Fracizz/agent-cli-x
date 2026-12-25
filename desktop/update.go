@@ -19,10 +19,11 @@ const (
 // Updater 更新免安装版自己：下载新 exe，校验后改名替换，再重新启动。
 // 内嵌的 CLI 随之更新，因此桌面版和 CLI 只有这一条更新路径。
 type Updater struct {
-	base    string // 仓库地址，测试时指向本地服务
-	current string
-	exe     string
-	client  *http.Client
+	base          string // 仓库地址，测试时指向本地服务
+	current       string
+	exe           string
+	client        *http.Client
+	beforeReplace func(version string) error
 }
 
 func newUpdater(current, exe string) *Updater {
@@ -127,6 +128,11 @@ func (u *Updater) Apply(ctx context.Context, version string, progress func(done,
 	got := sha256.Sum256(data)
 	if !strings.EqualFold(hex.EncodeToString(got[:]), want) {
 		return errf("下载的文件校验不通过，已取消更新")
+	}
+	if u.beforeReplace != nil {
+		if err := u.beforeReplace(version); err != nil {
+			return err
+		}
 	}
 	if err := replaceFile(u.exe, data); err != nil {
 		if os.IsPermission(err) {

@@ -1,5 +1,10 @@
 // 英文词典：键是源码里的中文原文，占位符 {n} 必须一致。
 export default {
+  '开机运行本机服务': 'Start the local service at boot',
+  '无法读取计划任务': 'Cannot read the scheduled task',
+  '自启任务需要修复': 'Startup task needs repair',
+  '重启后无需登录即可连接。仅修改计划任务，不调整防火墙。': 'Connect before sign-in after a reboot. Changes only the scheduled task and leaves the firewall untouched.',
+  '重试': 'Retry',
   // 框架
   '机器': 'Machines',
   '任务': 'Jobs',

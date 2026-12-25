@@ -2,6 +2,12 @@
 
 Chinese version: [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md). Every release needs an entry in both files; the release workflow combines them into bilingual release notes.
 
+## 0.0.29
+
+- The Windows desktop app now shows update progress in a separate native window until the new version is ready. Failed updates keep the result visible.
+- Settings now has separate controls for starting the local service at boot and opening the tray at sign-in. Diagnostics detect disabled boot triggers and tasks that require sign-in.
+- Invitations now default to four hours. Pairing can use the machine's IP address and hostname, and updating an invitation preserves existing peer settings.
+
 ## 0.0.28
 
 - Desktop app for Windows (`agent-cli-x-desktop-v*-x86_64-windows.exe`): a single portable exe with the CLI built in, no installer. Shows which machines are online, pairs machines by pasting one command, follows background jobs, lists what callers did on this machine and undoes file changes, shows which machines can reach each other one-way or both ways (list or diagram), joins or hosts a hub, and repairs start-at-boot and firewall settings with one UAC prompt. Lives in the tray and notifies when a machine goes offline or a job ends. The interface is available in English and Chinese.
