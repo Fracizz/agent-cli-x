@@ -1,0 +1,104 @@
+name: Recover desktop release assets
+
+# Rebuild just the two artifacts blocked when the hosted Apple Silicon
+# runner pool is unavailable. Publishing stays a separate operation.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag (vX.Y.Z)
+        required: true
+        type: string
+      run_id:
+        description: Release run containing the successful Windows CLI build
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  source:
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.check.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          RUN: ${{ inputs.run_id }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && "$RUN" =~ ^[0-9]+$ ]]
+          sha=$(git rev-parse HEAD)
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN" > "$RUNNER_TEMP/run.json"
+          jq -e --arg sha "$sha" --arg tag "$TAG" \
+            '.event == "push" and .path == ".github/workflows/release.yml" and .head_branch == $tag and .head_sha == $sha' "$RUNNER_TEMP/run.json"
+          python3 .github/scripts/release_notes.py "$TAG" > /dev/null
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+  apple-silicon:
+    needs: source
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.source.outputs.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+      - name: Cross-compile and verify the signed arm64 executable
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          cargo build --locked --release --target aarch64-apple-darwin
+          cd target/aarch64-apple-darwin/release
+          lipo agent-cli-x -verify_arch arm64
+          codesign --verify --strict agent-cli-x
+          archive="agent-cli-x-$TAG-aarch64-macos.tar.gz"
+          tar czf "$archive" agent-cli-x
+          shasum -a 256 "$archive" > "$archive.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apple-silicon
+          path: target/aarch64-apple-darwin/release/agent-cli-x-*.tar.gz*
+          if-no-files-found: error
+
+  desktop:
+    needs: source
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.source.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: desktop/go.mod
+          cache-dependency-path: desktop/go.sum
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.run_id }}
+          name: agent-cli-x-${{ inputs.tag }}-x86_64-windows-msvc.zip
+          path: cli
+      - shell: pwsh
+        run: |
+          $zip = Get-Item cli/*.zip
+          $expected = (Get-Content "$($zip.FullName).sha256" -Raw).Split(' ')[0]
+          if ((Get-FileHash $zip.FullName -Algorithm SHA256).Hash -ne $expected) { throw 'CLI checksum mismatch' }
+          Expand-Archive $zip.FullName -DestinationPath cli/bin
+          desktop/scripts/build.ps1 -Cli "$PWD/cli/bin/agent-cli-x.exe"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop
+          path: desktop/build/dist/*
+          if-no-files-found: error
