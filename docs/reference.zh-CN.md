@@ -14,6 +14,8 @@
 
 如果配对时用了其他名字，把 `build-01` 换成登记的名字。需要再次查看默认令牌的配对命令时，在项目主机运行 `agent-cli-x whoami --pair`。
 
+`peer add` 核对指纹后会向对端提供本机电脑名。对端在配对鉴权成功时记录来源 IP 和电脑名，用于显示访问者。电脑名不参与身份校验。常规 `info` 检查不会重复上报。
+
 `serve` 默认在后台运行，监听就绪后返回 PID，关掉终端仍可继续运行。启动时会检查一次入站防火墙：缺规则时，以管理员 / root 运行会自动放行（Windows 按程序放行，长期有效，改端口、升级都无需再改），否则在终端提示一次，按提示执行 `agent-cli-x firewall open` 即可。日志在 `~/.agent-cli-x/serve-logs/`。排查问题或交给服务管理器时用 `serve --foreground`。在本机执行 `agent-cli-x stop` 可停止服务（只能在本机执行，后台任务继续运行；配置了开机自启时下次开机仍会启动）。配置重启后自动启动，可参考 [Linux systemd 与 Windows 任务计划程序示例](reference.md#start-at-boot-recommended)，再运行 `agent-cli-x doctor` 验证。
 
 源码安装需要 Rust 1.88 或更新版本：在仓库中执行 `cargo build --locked --release`，再将 `target/release/` 里的程序加入 PATH。

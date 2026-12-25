@@ -68,6 +68,8 @@ Each host can run the same binary as a client and server. Pairing authorises a c
 
 Paths use `workspace:relative/path`. See `agent-cli-x --help`.
 
+After verifying the fingerprint, `peer add` shares the caller’s hostname with the peer. On successful authentication the peer logs the source IP and hostname for display. The hostname plays no role in authentication. Routine `info` checks do not send it.
+
 `peer list [query...]` narrows the list by case-insensitive substring of name, node name, IP:port, OS or remark; several terms must all match (`peer list linux 10.0.0`, `peer list prod`). No match exits 1.
 
 Peer remarks are local to the caller and appear in `peer list` and `info` (including JSON). Use `peer add <name> <addr> --token <token> --fingerprint <fingerprint> --remark "production"` when registering, or `peer set <name> --remark "production"` to edit offline; `--remark ""` clears it. Remarks accept one line, at most 300 characters (1200 UTF-8 bytes), without control characters. Re-registering without `--remark` preserves the existing remark.

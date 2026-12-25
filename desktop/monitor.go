@@ -25,6 +25,7 @@ type Machine struct {
 	Name        string `json:"name"`
 	Addr        string `json:"addr"`
 	NodeName    string `json:"nodeName"`
+	Hostname    string `json:"hostname,omitempty"`
 	OS          string `json:"os"`
 	Arch        string `json:"arch"`
 	Shell       string `json:"shell"`
@@ -234,6 +235,7 @@ func (m *Monitor) apply(name string, raw json.RawMessage, err error) (v Machine,
 		OS       string   `json:"os"`
 		Arch     string   `json:"arch"`
 		NodeName string   `json:"node_name"`
+		Hostname string   `json:"hostname"`
 		Jobs     int      `json:"running_jobs"`
 		Reverse  *Reverse `json:"reverse"`
 	}
@@ -241,6 +243,7 @@ func (m *Monitor) apply(name string, raw json.RawMessage, err error) (v Machine,
 	p.State, p.Error, p.fails, p.Info = "online", "", 0, raw
 	p.Version, p.Jobs, p.Reverse = info.Version, info.Jobs, info.Reverse
 	p.OS, p.Arch, p.NodeName = info.OS, info.Arch, info.NodeName
+	p.Hostname = info.Hostname
 	if was == "offline" {
 		return *p, T("%s 恢复在线", name), p.Addr
 	}

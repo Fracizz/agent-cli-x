@@ -2427,7 +2427,7 @@ fn peer(cmd: PeerCmd, json: bool) -> Result<i32> {
                 remark,
                 ..Default::default()
             };
-            let info = Client::from_peer(&name, p.clone()).info(CALL_TIMEOUT)?;
+            let info = Client::from_peer(&name, p.clone()).pairing_info(CALL_TIMEOUT)?;
             p.absorb_info(&info);
             if let Some(id) = &p.node_id {
                 if let Some((other, _)) = peers

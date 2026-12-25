@@ -117,7 +117,7 @@ func parseActivity(line string) (Activity, bool) {
 	}
 	return Activity{
 		TS: raw.TS, IP: raw.IP, Caller: raw.Caller, Op: raw.Op, OK: raw.OK,
-		Text: clip(str("cmd", "path", "dest", "pattern", "host", "id", "op_id", "name"), 400),
+		Text: clip(str("cmd", "path", "dest", "pattern", "host", "id", "op_id", "name", "hostname"), 400),
 		Note: clip(str("error"), 300),
 		OpID: str("op_id"),
 	}, true

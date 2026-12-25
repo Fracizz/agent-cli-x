@@ -36,10 +36,11 @@ type Relation struct {
 
 // Visitor 能访问本机，但不在本机的机器列表里。
 type Visitor struct {
-	Token   string `json:"token"`
-	IP      string `json:"ip,omitempty"`
-	Last    string `json:"last,omitempty"`
-	Expires string `json:"expires,omitempty"`
+	Token    string `json:"token"`
+	IP       string `json:"ip,omitempty"`
+	Hostname string `json:"hostname,omitempty"`
+	Last     string `json:"last,omitempty"`
+	Expires  string `json:"expires,omitempty"`
 }
 
 type RelationMap struct {
@@ -48,26 +49,53 @@ type RelationMap struct {
 }
 
 type tokenInfo struct {
-	Name    string `json:"name"`
-	Expires string `json:"expires"`
-	Expired bool   `json:"expired"`
+	Name     string `json:"name"`
+	Created  string `json:"created"`
+	NoRelay  bool   `json:"no_relay"`
+	IP       string `json:"ip,omitempty"`
+	Hostname string `json:"hostname,omitempty"`
+	Expires  string `json:"expires"`
+	Expired  bool   `json:"expired"`
 }
 
-type visit struct{ token, ip, last string }
+type visit struct{ token, ip, last, hostname string }
 
 // visits 从审计日志汇总“令牌 + 来源 IP”的最近一次成功访问，忽略本机自己的请求。
 func visits(list []Activity) []visit {
 	var out []visit
+	index := make(map[[2]string]int)
 	for _, a := range list { // 新的在前
 		ip := net.ParseIP(a.IP)
 		if !a.OK || a.Caller == "" || ip == nil || ip.IsLoopback() {
 			continue
 		}
-		if !slices.ContainsFunc(out, func(v visit) bool { return v.token == a.Caller && v.ip == a.IP }) {
-			out = append(out, visit{a.Caller, a.IP, a.TS})
+		key := [2]string{a.Caller, a.IP}
+		i, ok := index[key]
+		if !ok {
+			i = len(out)
+			index[key] = i
+			out = append(out, visit{token: a.Caller, ip: a.IP, last: a.TS})
+		}
+		if a.Op == "pair" && out[i].hostname == "" {
+			out[i].hostname = a.Text
 		}
 	}
 	return out
+}
+
+func attachVisits(tokens []tokenInfo, seen []visit) {
+	latest := make(map[string]visit)
+	for _, v := range seen {
+		if _, ok := latest[v.token]; !ok {
+			latest[v.token] = v
+		}
+	}
+	for i := range tokens {
+		t := &tokens[i]
+		if v, ok := latest[t.Name]; ok && v.last >= t.Created {
+			t.IP, t.Hostname = v.ip, v.hostname
+		}
+	}
 }
 
 func buildRelations(machines []Machine, tokens []tokenInfo, seen []visit) RelationMap {
@@ -78,7 +106,10 @@ func buildRelations(machines []Machine, tokens []tokenInfo, seen []visit) Relati
 			valid[t.Name] = t
 		}
 	}
-	seen = slices.DeleteFunc(slices.Clone(seen), func(v visit) bool { _, ok := valid[v.token]; return !ok })
+	seen = slices.DeleteFunc(slices.Clone(seen), func(v visit) bool {
+		t, ok := valid[v.token]
+		return !ok || v.last < t.Created
+	})
 	usedToken, usedIP := map[string]bool{}, map[string]bool{}
 	for _, m := range machines {
 		r := Relation{Machine: m.Name, Kind: relationUnknown}
@@ -115,7 +146,7 @@ func buildRelations(machines []Machine, tokens []tokenInfo, seen []visit) Relati
 		}
 		v := Visitor{Token: t.Name, Expires: t.Expires}
 		if i := slices.IndexFunc(seen, func(s visit) bool { return s.token == t.Name }); i >= 0 {
-			v.IP, v.Last = seen[i].ip, seen[i].last
+			v.IP, v.Last, v.Hostname = seen[i].ip, seen[i].last, seen[i].hostname
 		}
 		out.Incoming = append(out.Incoming, v)
 	}

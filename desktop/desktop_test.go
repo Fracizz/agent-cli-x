@@ -126,6 +126,14 @@ func TestPairTarget(t *testing.T) {
 }
 
 func TestInviteArgs(t *testing.T) {
+	first, err := inviteArgs("  ", 4, true, false)
+	if err != nil || !regexp.MustCompile(`^token add acx-guest-[0-9a-f]{16} --code --ttl 4h --no-relay$`).MatchString(strings.Join(first, " ")) {
+		t.Fatalf("匿名邀请：%v %v", first, err)
+	}
+	next, err := inviteArgs("", 4, true, false)
+	if err != nil || slices.Equal(first, next) {
+		t.Fatal("每次留空都应生成独立邀请")
+	}
 	for _, tc := range []struct {
 		name  string
 		hours int
@@ -136,6 +144,7 @@ func TestInviteArgs(t *testing.T) {
 		{"a", 4, false, "token add a --code --ttl 4h --no-relay"},
 		{"a", 0, true, "token rotate a"},
 		{"a", 8, true, "token rotate a --ttl 8h"},
+		{"", 4, true, ""},
 		{"default", 0, true, ""}, {"a", 1, true, ""}, {"--help", 4, true, ""},
 	} {
 		args, err := inviteArgs(tc.name, tc.hours, true, tc.renew)
@@ -259,6 +268,33 @@ func TestResolveLanguage(t *testing.T) {
 		if got := resolveLanguage(c.setting, c.system); got != c.want {
 			t.Errorf("%s %v → %s", c.setting, c.system, got)
 		}
+	}
+}
+
+func TestVisitorIdentity(t *testing.T) {
+	pair, ok := parseActivity(`{"ts":"2","caller":"a","ip":"10.0.0.8","op":"pair","ok":true,"detail":{"hostname":"dev-pc"}}`)
+	if !ok {
+		t.Fatal("无法解析配对记录")
+	}
+	seen := visits([]Activity{
+		{TS: "4", IP: "10.0.0.8", Caller: "a", Op: "exec", OK: true},
+		{TS: "3", IP: "10.0.0.8", Caller: "b", Op: "pair", Text: "other-pc", OK: true},
+		pair,
+		{TS: "1", IP: "10.0.0.8", Caller: "a", Op: "pair", Text: "old-pc", OK: true},
+	})
+	tokens := []tokenInfo{{Name: "a"}, {Name: "b"}, {Name: "c"}}
+	attachVisits(tokens, seen)
+	if tokens[0].IP != pair.IP || tokens[0].Hostname != "dev-pc" || tokens[1].Hostname != "other-pc" || tokens[2].IP != "" {
+		t.Fatalf("访问者识别有误：%+v", tokens)
+	}
+	in := buildRelations(nil, tokens, seen).Incoming
+	if in[0].Hostname != "dev-pc" || in[0].Last != "4" {
+		t.Fatalf("配对后的操作不应丢失电脑名：%+v", in)
+	}
+	renewed := []tokenInfo{{Name: "a", Created: "5"}}
+	attachVisits(renewed, seen)
+	if renewed[0].IP != "" || buildRelations(nil, renewed, seen).Incoming[0].IP != "" {
+		t.Fatal("重新签发后不能沿用旧邀请的连接信息")
 	}
 }
 

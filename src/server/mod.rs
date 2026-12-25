@@ -600,6 +600,17 @@ fn dispatch(ctx: Ctx, req: http::Request, conn: &mut Conn) {
 }
 
 fn info(ctx: &Ctx, body: &Value) -> Value {
+    // 来源地址取自已认证的连接，调用方自报的电脑名只用于展示。
+    if let Some(host) = body["pair_hostname"].as_str() {
+        let name: String = host.chars().filter(|c| !c.is_control()).take(255).collect();
+        ctx.st.audit.log(
+            &ctx.ip,
+            &ctx.caller,
+            "pair",
+            true,
+            json!({"hostname": name.trim()}),
+        );
+    }
     let mut v = info_base(ctx);
     if let (Some(obj), Value::Object(extra)) = (v.as_object_mut(), ctx.st.execenv.info()) {
         obj.extend(extra);

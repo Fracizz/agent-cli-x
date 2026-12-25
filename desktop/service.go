@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -372,6 +373,13 @@ func resultError(out []byte, err error) error {
 
 // 重新签发保留访问限制，临时授权仍只能选 4 或 8 小时。
 func inviteArgs(name string, hours int, noRelay, renew bool) ([]string, error) {
+	name = strings.TrimSpace(name)
+	if name == "" && !renew {
+		// 首次连接前不知道对方的 IP。保持每份邀请独立，撤销时不依赖 IP。
+		var id [8]byte
+		rand.Read(id[:])
+		name = fmt.Sprintf("acx-guest-%x", id)
+	}
 	if err := checkPeer(name); err != nil {
 		return nil, err
 	}
@@ -410,10 +418,15 @@ func (d *Desk) Invite(ctx context.Context, name string, hours int, noRelay, rene
 	return v, err
 }
 
-func (d *Desk) Tokens(ctx context.Context) (any, error) {
-	var v any
-	err := d.cli.query(ctx, &v, "token", "list")
-	return v, err
+func (d *Desk) Tokens(ctx context.Context) ([]tokenInfo, error) {
+	var tokens []tokenInfo
+	if err := d.cli.query(ctx, &tokens, "token", "list"); err != nil {
+		return nil, err
+	}
+	// 审计记录不可用时仍允许撤销访问。
+	list, _ := readAudit(filepath.Join(homeDir(), "audit"), relationHistory)
+	attachVisits(tokens, visits(list))
+	return tokens, nil
 }
 
 func (d *Desk) RevokeToken(ctx context.Context, name string) error {

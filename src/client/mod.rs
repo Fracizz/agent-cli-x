@@ -285,11 +285,23 @@ impl Client {
 
     /// 展示对端信息时附上调用方维护的备注，以及对端能否反向访问本机（`reverse`）。
     pub fn info(&self, timeout: Duration) -> Result<Value> {
+        self.query_info(timeout, false)
+    }
+
+    pub fn pairing_info(&self, timeout: Duration) -> Result<Value> {
+        self.query_info(timeout, true)
+    }
+
+    fn query_info(&self, timeout: Duration, pairing: bool) -> Result<Value> {
         let home = crate::config::home_dir();
-        let body = match crate::tls::local_fingerprint(&home) {
+        let mut body = match crate::tls::local_fingerprint(&home) {
             Ok(fp) => json!({"fingerprint": fp}),
             Err(_) => json!({}), // 本机没有 init，没有人能访问
         };
+        // 仅主动配对时告知对方电脑名，常规 info 探测不重复上报。
+        if pairing {
+            body["pair_hostname"] = json!(crate::platform::hostname());
+        }
         let mut info = self.call("/v1/info", &body, timeout)?;
         let hashes = info
             .as_object_mut()

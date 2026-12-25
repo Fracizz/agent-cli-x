@@ -1432,6 +1432,7 @@ fn tokens_multi_peer_doctor() {
     assert!(o.status.success(), "{}", text(&o));
     let o = run(c, &["exec", "b2", "echo via-caller1"]);
     assert!(o.status.success(), "{}", text(&o));
+    assert!(run(c, &["info", "b2"]).status.success());
     assert!(run(c, &["exec", "b", "echo via-default"]).status.success());
     // 审计日志记录调用方名称
     let audit_dir = s.join("audit");
@@ -1442,6 +1443,14 @@ fn tokens_multi_peer_doctor() {
         .collect();
     assert!(audit.contains("\"caller\":\"caller1\""), "{audit}");
     assert!(audit.contains("\"caller\":\"default\""), "{audit}");
+    let pairs: Vec<_> = audit
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|v| v["op"] == "pair" && v["caller"] == "caller1")
+        .collect();
+    assert_eq!(pairs.len(), 1, "info 探测不能重复记录配对");
+    assert_eq!(pairs[0]["ip"], "127.0.0.1");
+    assert!(pairs[0]["detail"]["hostname"].is_string());
 
     // 多对端 exec：并行执行、分组输出
     let o = run(c, &["exec", "b,b2", "echo multi-ok"]);

@@ -104,11 +104,22 @@ function older(a, b) {
 }
 const canUpgrade = (m) => m.state === 'online' && m.version && older(m.version, state.overview.cliVersion)
 
+// 未命名邀请保留独立的令牌标识。IP 和电脑名只用于显示。
+const unnamed = (name) => /^acx-guest-[0-9a-f]{16}$/.test(name)
+const inviteName = (t) => unnamed(t.name) ? t.ip || t.hostname || tr('等待连接 · {0}', t.name.slice(-4)) : t.name
+const hostPart = (addr) => /^\[([^\]]+)\]/.exec(addr)?.[1] ?? (/^[^:]+:\d+$/.test(addr) ? addr.split(':')[0] : addr)
+// CLI 的机器名不允许冒号，IPv6 用合法别名登记，卡片仍显示原始地址。
+const addressAlias = (host) => host.includes(':') ? 'ip6-' + host.replace(/[:%]/g, '-') : host
+const addressNamed = (m) => m.name === addressAlias(hostPart(m.addr))
+const machineTitle = (m) => addressNamed(m) ? hostPart(m.addr) : m.name
+const machineDetail = (m) => addressNamed(m) ? m.hostname || m.nodeName || m.addr : m.addr
+
 const REL = { both: tr('双向'), out: tr('仅本机访问它') }
 const relation = (name) => state.relations?.machines.find((r) => r.machine === name)
 const relPill = (r) => r && REL[r.kind] && h('span', { class: `pill ${r.kind === 'both' ? 'ok' : ''}`, title: relText(r) }, icon(r.kind), REL[r.kind])
 function relText(r) {
   if (!r) return ''
+  if (r.kind === 'both' && unnamed(r.token)) return tr('双向') + (r.guess ? tr('（根据访问记录推断）') : '')
   if (r.kind === 'both') return tr('双向：它也可以访问本机，使用令牌 {0}{1}', r.token === 'default' ? tr('“默认令牌”') : r.token, r.guess ? tr('（根据访问记录推断）') : '')
   if (r.kind === 'out') return r.stale ? tr('单向：本机可以访问它。它登记过本机，但令牌已失效') : tr('单向：本机可以访问它，它不能访问本机')
   return tr('本机可以访问它；它能否访问本机还不能确认，需要对方在线且版本不低于 0.0.28')
@@ -121,14 +132,17 @@ function loadRelations() {
   relTimer = setTimeout(async () => {
     try { state.relations = await call('Relations') } catch { return }
     if (state.page === 'machines') drawMachines()
+    if (state.relations.incoming.some((v) => unnamed(v.token) && !v.ip)) {
+      relTimer = setTimeout(() => { if (!document.hidden && state.page === 'machines') loadRelations() }, 15000)
+    }
   }, 300)
 }
 
 function machineCard(m) {
   return h('button', { type: 'button', class: `machine ${m.state}`, onclick: () => machineDrawer(m.name), oncontextmenu: (e) => machineMenu(e, m.name) },
-    h('div', { class: 'head' }, h('span', { class: `dot ${m.state}`, title: STATE[m.state] }), h('strong', { class: 'cut grow' }, m.name),
+    h('div', { class: 'head' }, h('span', { class: `dot ${m.state}`, title: STATE[m.state] }), h('strong', { class: 'cut grow' }, machineTitle(m)),
       m.jobs > 0 && h('span', { class: 'pill ok' }, tr('{0} 个任务', m.jobs))),
-    h('div', { class: 'addr mono cut' }, m.addr),
+    h('div', { class: 'addr mono cut', title: m.addr }, machineDetail(m)),
     m.remark && h('div', { class: 'cut', title: m.remark }, m.remark),
     h('div', { class: 'meta' }, m.os && h('span', { class: 'pill' }, osName(m)),
       m.state === 'online' ? h('span', { class: `pill ${canUpgrade(m) ? 'warn' : ''}` }, canUpgrade(m) ? tr('{0} 可升级', m.version) : m.version)
@@ -140,13 +154,13 @@ function drawMachines() {
   if (state.page !== 'machines') return
   const all = state.machines
   put($('actions'), 
-    button('', { ico: 'refresh', title: tr('刷新'), onclick: async () => { state.machines = await call('Refresh'); drawMachines() } }),
+    button('', { ico: 'refresh', title: tr('刷新'), onclick: async () => { state.machines = await call('Refresh'); loadRelations(); drawMachines() } }),
     button(tr('邀请访问本机'), { ico: 'share', onclick: () => inviteDialog() }),
     button(tr('添加机器'), { kind: 'primary', ico: 'plus', onclick: () => addDialog() }))
   $('sub').textContent = all?.length ? tr('{0} 台在线，共 {1} 台', online(), all.length) : ''
   drawNav()
   if (!all) return put($('view'), h('div', { class: 'grid' }, skeleton(6, 'card')))
-  if (!all.length) {
+  if (!all.length && !state.relations?.incoming?.length) {
     return put($('view'), empty('machines', tr('还没有机器'), tr('在另一台电脑上打开 agent-cli-x，点“邀请访问本机”，把生成的命令发过来，粘贴到这里即可。'),
       button(tr('添加机器'), { kind: 'primary', ico: 'plus', onclick: () => addDialog() }), button(tr('邀请访问本机'), { ico: 'share', onclick: () => inviteDialog() })))
   }
@@ -163,13 +177,13 @@ function drawMachines() {
   function fill() {
     const terms = state.query.toLowerCase().split(/\s+/).filter(Boolean)
     const list = state.machines.filter((m) => (state.filter === 'all' || (m.state === 'online') === (state.filter === 'online'))
-      && terms.every((t) => [m.name, m.addr, m.nodeName, m.remark, osName(m)].join(' ').toLowerCase().includes(t)))
+      && terms.every((t) => [m.name, m.addr, m.hostname, m.nodeName, m.remark, osName(m)].join(' ').toLowerCase().includes(t)))
       .sort((a, b) => RANK[a.state] - RANK[b.state] || a.name.localeCompare(b.name))
     // 刷新时保留键盘焦点
     const focus = [...grid.children].indexOf(document.activeElement)
     put(grid, ...list.map(machineCard))
     if (focus >= 0) grid.children[Math.min(focus, list.length - 1)]?.focus()
-    if (!list.length) put(grid, h('p', { class: 'muted' }, tr('没有符合条件的机器')))
+    if (!list.length && state.machines.length) put(grid, h('p', { class: 'muted' }, tr('没有符合条件的机器')))
     const stale = state.machines.filter(canUpgrade)
     put($('bulk'), ...(stale.length > 1 ? [button(tr('全部升级（{0} 台）', stale.length), { kind: 'small', ico: 'up', onclick: () => upgradeAll(stale) })] : []))
   }
@@ -179,8 +193,8 @@ function drawMachines() {
     h('div', { class: 'panel' }, inc.map((v) => item('in', visitorName(v), visitorNote(v), button(tr('管理'), { kind: 'small quiet', onclick: () => go('access') }))))])
 }
 
-const visitorName = (v) => v.token === 'default' ? v.ip : v.token
-const visitorNote = (v) => [v.token === 'default' ? tr('使用默认令牌') : v.ip, v.last ? tr('{0} 访问过', when(v.last)) : tr('还没有访问过'), v.expires && tr('{0} 到期', when(v.expires))].filter(Boolean).join(tr('，'))
+const visitorName = (v) => v.token === 'default' ? v.ip : inviteName({ ...v, name: v.token })
+const visitorNote = (v) => [v.token === 'default' ? tr('使用默认令牌') : unnamed(v.token) ? v.hostname : v.ip, v.last ? tr('{0} 访问过', when(v.last)) : tr('还没有访问过'), v.expires && tr('{0} 到期', when(v.expires))].filter(Boolean).join(tr('，'))
 const visitorMenu = (e, v) => showMenu(e, [
   { text: tr('管理访问权限'), ico: 'access', run: () => go('access') },
   { text: tr('复制名称'), ico: 'copy', run: () => copyText(visitorName(v)) },
@@ -202,7 +216,7 @@ function drawMap() {
   const right = groups.flatMap(([kind, title]) => {
     const list = state.machines.filter((m) => (relation(m.name)?.kind ?? 'unknown') === kind).sort((a, b) => RANK[a.state] - RANK[b.state] || a.name.localeCompare(b.name))
     return list.length ? [h('h4', null, tr('{0}（{1}）', title, list.length)), ...list.map((m) => node(kind, m.state !== 'online', h('button', { type: 'button', class: 'node', title: relText(relation(m.name)), onclick: () => machineDrawer(m.name), oncontextmenu: (e) => machineMenu(e, m.name) },
-      h('div', null, dot(m), h('strong', { class: 'cut' }, m.name)), h('small', { class: 'cut' }, m.remark || m.addr))))] : []
+      h('div', null, dot(m), h('strong', { class: 'cut' }, machineTitle(m))), h('small', { class: 'cut' }, addressNamed(m) ? machineDetail(m) : m.remark || m.addr))))] : []
   })
   const inc = state.relations?.incoming ?? []
   const left = inc.length ? [h('h4', null, tr('只能访问本机（{0}）', inc.length)), ...inc.map((v) => node('in', !v.last, h('button', { type: 'button', class: 'node', title: visitorNote(v), onclick: () => go('access'), oncontextmenu: (e) => visitorMenu(e, v) },
@@ -386,11 +400,12 @@ function addDialog(found, target) {
       }
       const old = target ?? pairingTarget(p)
       const changed = old && old.fingerprint.toLowerCase() !== p.fingerprint
-      const name = h('input', { type: 'text', value: old?.name ?? p.name })
+      const fallback = addressAlias(hostPart(p.addr))
+      const name = h('input', { type: 'text', placeholder: fallback, maxLength: 64 })
       const remark = h('input', { type: 'text', maxLength: 300, placeholder: tr('可选，例如：测试环境数据库') })
       const submit = button(changed ? tr('替换并重新配对') : old ? tr('更新邀请') : tr('连接并添加'), {
         kind: changed ? 'danger' : 'primary', disabled: changed || fromAddress, onclick: async () => {
-          const alias = old?.name ?? name.value.trim()
+          const alias = old?.name ?? (name.value.trim() || fallback)
           text.disabled = name.disabled = remark.disabled = true
           try {
             await call('AddMachine', { ...p, name: alias }, remark.value, old?.fingerprint ?? '')
@@ -399,14 +414,14 @@ function addDialog(found, target) {
           await reloadMachines()
           const r = await call('Inspect', alias)
           const invite = r.machine.state === 'online' && (!state.overview.initialized || r.info?.reverse?.access === false)
-          toast(old ? tr('已更新 {0} 的邀请', alias) : tr('已添加 {0}', alias), invite ? {
+          dismissPairOffer = toast(old ? tr('已更新 {0} 的邀请', alias) : tr('已添加 {0}', alias), invite ? {
             action: tr('邀请它访问本机'), onaction: () => inviteBack(r.machine.nodeName || alias), ms: 10000,
           } : {})
         },
       })
       const verified = h('input', { type: 'checkbox', onchange: () => { submit.disabled = !verified.checked } })
       put(detail,
-        old ? h('div', { class: 'callout' }, tr('更新 {0} 的连接，保留名称和备注。', old.name)) : field(tr('名称'), name, tr('AI 助手会用这个名称指代它')),
+        old ? h('div', { class: 'callout' }, tr('更新 {0} 的连接，保留名称和备注。', old.name)) : field(tr('名称（可选）'), name, tr('留空使用对端 IP，配对时会告知对方本机电脑名。')),
         changed && h('div', { class: 'callout warn' }, tr('机器身份已变化。请和对方核对新指纹，无法确认时请取消。')),
         h('dl', { class: 'facts' },
           h('dt', null, tr('地址')), h('dd', { class: 'mono' }, p.addr),
@@ -469,20 +484,21 @@ async function inviteBack(who) {
 }
 
 function inviteDialog(who, renewal) {
+  dismissPairOffer?.()
   if (!state.overview?.initialized) return welcome(true, () => inviteDialog(who))
-  const title = renewal ? tr('重新邀请 {0}', renewal.name) : tr('邀请访问本机')
+  const title = renewal ? tr('重新邀请 {0}', inviteName(renewal)) : tr('邀请访问本机')
   openLayer('dialog', title, (layer) => {
-    const name = h('input', { type: 'text', value: renewal?.name ?? (typeof who === 'string' ? who : ''), placeholder: tr('例如：zhang-laptop'), 'data-focus': '' })
+    const name = h('input', { type: 'text', value: renewal?.name ?? '', placeholder: typeof who === 'string' ? who : tr('留空使用对方 IP'), 'data-focus': '' })
     const relay = h('input', { type: 'checkbox', checked: renewal ? renewal.no_relay : true, disabled: !!renewal })
-    let hours = renewal?.expires ? 4 : 0
+    let hours = renewal && !renewal.expires ? 0 : 4
     const periods = [[4, tr('4 小时')], [8, tr('8 小时')]]
-    if (!renewal) periods.unshift([0, tr('长期')])
+    if (!renewal) periods.push([0, tr('长期')])
     const hint = h('small', { class: 'muted' })
     const setHint = () => { hint.textContent = hours ? tr('到期自动失效。如果没有其他长期访问者，本机服务届时也会一起停止。') : tr('一直有效，可随时在“访问权限”中撤销。') }
     setHint()
     const body = h('div', { class: 'layer-body' },
       renewal ? h('div', { class: 'callout warn' }, tr('生成后旧邀请会在几秒内失效。保留原访问限制，请将新邀请私下发给对方。'))
-        : field(tr('给谁用'), name, tr('字母、数字、- 和 _，用来在活动记录里区分是谁')),
+        : field(tr('给谁用（可选）'), name, tr('留空后，连接时自动显示对方 IP 和电脑名。')),
       renewal && !hours ? hint : h('div', { class: 'field' }, h('span', null, tr('有效期')), h('div', null, segmented(periods, hours, (v) => { hours = v; setHint() }, tr('有效期'))), hint),
       h('label', { class: 'check' }, relay, h('span', null, tr('不允许借道本机访问其他机器'), h('small', null, tr('对方在本机执行命令时，不能使用本机保存的其他机器的令牌')))),
       h('div', { class: 'callout warn' }, tr('对方可以用你的身份在本机执行命令，请只邀请信任的人。')))
@@ -652,6 +668,7 @@ function drawJobs() {
 // ---------- 活动 ----------
 
 const OPS = {
+  pair: tr('机器配对'),
   exec: tr('执行命令'), job_start: tr('启动任务'), job_end: tr('任务结束'), job_kill: tr('终止任务'), write: tr('写入文件'), edit: tr('修改文件'), put: tr('上传'), get: tr('下载'), sync: tr('同步'),
   rm: tr('删除'), rollback: tr('撤销'), purge: tr('清理备份'), ls: tr('列目录'), find: tr('查找'), grep: tr('搜索'), read: tr('读取'), upgrade: tr('升级'), restart: tr('重启服务'), stop: tr('停止服务'),
   set_port: tr('更换端口'), workspace: tr('改工作区'), denied: tr('拒绝访问'), auth_fail: tr('令牌无效'), forward: tr('端口转发'), net_connect: tr('网络代理'), desktop_windows: tr('查看窗口'), desktop_screenshot: tr('截屏'), code_expired_stop: tr('授权到期'),
@@ -668,7 +685,7 @@ async function drawActivity() {
     put(list, ...items.flatMap((a) => {
       const d = day(a.ts), head = d !== last && h('div', { class: 'day' }, d)
       last = d
-      const who = a.caller === 'default' ? tr('默认令牌') : a.caller
+      const who = a.caller === 'default' ? tr('默认令牌') : unnamed(a.caller) ? '' : a.caller
       const undo = async () => {
           if (!await confirmBox({ title: tr('撤销这次改动？'), text: tr('{0}：{1}\n\n文件会恢复到这次操作之前的内容，之后的修改也会丢失。', OPS[a.op], a.text), action: tr('撤销'), danger: true })) return
           await call('Undo', a.opId); toast(tr('已撤销')); await load()
@@ -691,7 +708,7 @@ async function drawActivity() {
 const section = (title, sub, ...actions) => h('div', { class: 'section' }, h('div', null, h('h3', null, title), sub && h('p', null, sub)), h('div', { class: 'row' }, actions))
 const item = (ico, title, sub, ...end) => h('div', { class: 'item' }, typeof ico === 'string' ? icon(ico) : ico, h('div', { class: 'body' }, h('div', null, title), sub && h('small', null, sub)), end)
 
-// 仅在访问页本地更新，不轮询 CLI。
+// 倒计时使用本机时间。
 function remaining(t) {
   const mins = Math.ceil((Date.parse(t.expires) - Date.now()) / 60000)
   if (t.expired || mins <= 0) return tr('已过期')
@@ -714,19 +731,22 @@ async function drawAccess() {
     timers.push(() => { pill.textContent = remaining(t) })
     return pill
   }
-  const timer = setInterval(() => timers.forEach((tick) => tick()), 15000)
+  const timer = setInterval(() => {
+    timers.forEach((tick) => tick())
+    if (!document.hidden && !layerOpen() && tokens.some((t) => unnamed(t.name) && !t.ip && !t.expired)) drawAccess()
+  }, 15000)
   leave = () => clearInterval(timer)
   const folders = Object.entries(state.overview.self?.workspaces ?? {})
   put($('view'), 
     section(tr('访问者'), tr('每人一个令牌，撤销后几秒内失效')),
     h('div', { class: 'panel' }, tokens.map((t) => t.name === 'default'
       ? item('access', tr('默认令牌'), tr('初始化时生成，保存在 config.toml'))
-      : item('access', t.name, [tr('{0} 签发', when(t.created)), t.no_relay && tr('不可借道'), t.expires && tr('{0} 到期', when(t.expires))].filter(Boolean).join(tr('，')),
+      : item('access', inviteName(t), [unnamed(t.name) && t.ip && t.hostname, tr('{0} 签发', when(t.created)), t.no_relay && tr('不可借道'), t.expires && tr('{0} 到期', when(t.expires))].filter(Boolean).join(tr('，')),
         t.expires && expiry(t),
         button(tr('重新邀请'), { kind: 'small quiet', onclick: () => inviteDialog(t.name, t) }),
         button(tr('撤销访问'), { kind: 'small', onclick: async () => {
-          if (!await confirmBox({ title: tr('撤销 {0} 的访问？', t.name), text: tr('对方将立即无法访问本机，需要重新邀请才能恢复。'), action: tr('撤销访问'), danger: true })) return
-          await call('RevokeToken', t.name); loadRelations(); toast(tr('已撤销 {0}', t.name)); drawAccess()
+          if (!await confirmBox({ title: tr('撤销 {0} 的访问？', inviteName(t)), text: tr('对方将立即无法访问本机，需要重新邀请才能恢复。'), action: tr('撤销访问'), danger: true })) return
+          await call('RevokeToken', t.name); loadRelations(); toast(tr('已撤销 {0}', inviteName(t))); drawAccess()
         } })))),
     section(tr('开放的目录'), tr('文件类操作只能访问这些目录；执行命令不受此限制'), button(tr('添加目录'), { kind: 'small', ico: 'plus', onclick: async () => {
       const f = await call('PickFolder')
@@ -1046,7 +1066,10 @@ document.addEventListener('contextmenu', (e) => {
 window.mygo.on('machine:changed', merge)
 window.mygo.on('navigate', go)
 window.addEventListener('hashchange', route)
-window.addEventListener('focus', offerClipboard)
+window.addEventListener('focus', () => {
+  offerClipboard()
+  if (state.page === 'machines') loadRelations()
+})
 
 async function start() {
   await loadOverview()
