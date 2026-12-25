@@ -13,6 +13,25 @@ type Pairing struct {
 	Fingerprint string `json:"fingerprint"`
 }
 
+func checkPairTarget(list []Machine, name, previous string) error {
+	for _, m := range list {
+		if m.Name != name {
+			continue
+		}
+		if previous == "" {
+			return errf("已经有一台叫 %s 的机器，请换个名称", name)
+		}
+		if strings.EqualFold(previous, m.Fingerprint) {
+			return nil
+		}
+		break
+	}
+	if previous != "" {
+		return errf("机器登记已变化，请刷新后重新核对")
+	}
+	return nil
+}
+
 var (
 	pairHead  = regexp.MustCompile(`peer\s+add\s+(\S+)\s+(\S+)`)
 	pairToken = regexp.MustCompile(`--token[ =]+(\S+)`)

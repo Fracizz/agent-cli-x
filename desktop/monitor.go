@@ -33,6 +33,7 @@ type Machine struct {
 	// State：unknown（还没查过）/ online / offline / error（连得上但被拒绝）
 	State     string          `json:"state"`
 	Error     string          `json:"error,omitempty"`
+	ErrorCode string          `json:"errorCode,omitempty"`
 	Version   string          `json:"version"`
 	Jobs      int             `json:"jobs"`
 	CheckedAt int64           `json:"checkedAt"`
@@ -207,6 +208,7 @@ func (m *Monitor) apply(name string, raw json.RawMessage, err error) (v Machine,
 	}
 	was := p.State
 	p.CheckedAt = time.Now().UnixMilli()
+	p.ErrorCode = ""
 	if err != nil {
 		p.Error, p.fails = err.Error(), p.fails+1
 		e := new(CLIError)
@@ -223,6 +225,7 @@ func (m *Monitor) apply(name string, raw json.RawMessage, err error) (v Machine,
 			}
 		default:
 			p.State = "error"
+			p.ErrorCode = e.Code
 		}
 		return *p, "", ""
 	}

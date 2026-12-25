@@ -156,7 +156,7 @@ button.node:hover { border-color: var(--line-2); }
 .item { display: flex; align-items: center; gap: 13px; min-height: 56px; padding: 10px 16px; }
 .item + .item { border-top: 1px solid var(--line); }
 .item > svg { color: var(--muted); }
-.item .body { flex: 1; min-width: 0; }
+.item .body { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .item .body small { display: block; color: var(--muted); font-size: 12.5px; overflow-wrap: anywhere; }
 
 .hero { display: flex; align-items: center; gap: 18px; margin-bottom: 18px; padding: 20px 22px; border-radius: 14px; background: var(--ok-bg); }
@@ -205,7 +205,10 @@ button.node:hover { border-color: var(--line-2); }
 .drawer .layer-body { flex: 1; overflow: auto; }
 .dialog-text { padding: 4px 24px 12px; color: var(--muted); white-space: pre-line; }
 .layer-foot { display: flex; justify-content: flex-end; gap: 8px; padding: 12px 24px 20px; }
-.drawer .layer-foot { justify-content: flex-start; border-top: 1px solid var(--line); padding-block: 14px; }
+.drawer .layer-foot { justify-content: flex-start; flex-wrap: wrap; border-top: 1px solid var(--line); padding-block: 14px; }
+.sync-check, .service-check { display: grid; gap: 8px; min-width: 0; overflow-wrap: anywhere; }
+.sync-check:empty, .service-check:empty { display: none; }
+.sync-check .code { max-height: 210px; overflow: auto; }
 @keyframes fade { from { opacity: 0; } }
 @keyframes rise { from { opacity: 0; translate: 0 8px; } }
 @keyframes slide { from { translate: 40px; opacity: 0; } }

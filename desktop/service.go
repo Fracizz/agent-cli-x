@@ -206,6 +206,28 @@ func (d *Desk) PickFolder(ctx context.Context) (*Folder, error) {
 	return &Folder{Name: suggestName(paths[0]), Path: paths[0]}, nil
 }
 
+// CheckSync 只读预演。取回方向也会核对只存在于对端的文件，无需开启删除。
+// 本机目录必须由用户选择，页面不能直接指定要发给对端的目录清单。
+func (d *Desk) CheckSync(ctx context.Context, peer, dest string) (any, error) {
+	if err := errors.Join(checkPeer(peer), checkArg("对端目录", dest)); err != nil {
+		return nil, err
+	}
+	paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Parent: mygo.CallerWindow(ctx), Title: T("选择上次同步的本机目录"), Directory: true})
+	if err != nil || len(paths) == 0 {
+		return nil, err
+	}
+	var result struct {
+		Local     string   `json:"local"`
+		Conflicts []string `json:"conflicts"`
+		Count     int      `json:"conflicts_count"`
+		Denied    int      `json:"denied_count"`
+	}
+	d.cli.peers.RLock()
+	defer d.cli.peers.RUnlock()
+	err = d.cli.query(ctx, &result, "sync", peer, paths[0], dest, "--dry-run", "--pull")
+	return result, err
+}
+
 // ---------- 机器 ----------
 
 func (d *Desk) Machines(ctx context.Context) ([]Machine, error) { return d.monitor.List(ctx) }
@@ -252,24 +274,26 @@ func (d *Desk) SeenFingerprint(ctx context.Context, p Pairing) (string, error) {
 	return "", err
 }
 
-func (d *Desk) AddMachine(ctx context.Context, p Pairing, remark string) error {
+// previous 是用户在更新邀请时核对过的原指纹。普通添加不能覆盖已有名称。
+func (d *Desk) AddMachine(ctx context.Context, p Pairing, remark, previous string) error {
 	if err := errors.Join(checkPeer(p.Name), checkArg("地址", p.Addr), checkArg("令牌", p.Token), checkArg("指纹", p.Fingerprint)); err != nil {
 		return err
 	}
-	list, err := d.monitor.List(ctx)
-	if err != nil {
+	d.cli.peers.Lock()
+	defer d.cli.peers.Unlock()
+	var list []Machine
+	if err := d.cli.query(ctx, &list, "peer", "list"); err != nil {
 		return err
 	}
-	if slices.ContainsFunc(list, func(m Machine) bool { return m.Name == p.Name && m.Fingerprint != p.Fingerprint }) {
-		return errf("已经有一台叫 %s 的机器，请换个名称", p.Name)
+	if err := checkPairTarget(list, p.Name, previous); err != nil {
+		return err
 	}
+	// peer add 会先验证指纹和令牌，成功后才写回。省略 --remark 保留当前备注。
 	args := []string{"--json", "peer", "add", p.Name, p.Addr, "--token", "-", "--fingerprint", p.Fingerprint}
-	if remark = strings.TrimSpace(remark); remark != "" {
+	if remark = strings.TrimSpace(remark); previous == "" && remark != "" {
 		args = append(args, "--remark="+remark)
 	}
-	d.cli.peers.Lock()
-	_, err = d.cli.run(ctx, callTimeout, p.Token, args...)
-	d.cli.peers.Unlock()
+	_, err := d.cli.run(ctx, callTimeout, p.Token, args...)
 	return err
 }
 
@@ -346,24 +370,43 @@ func resultError(out []byte, err error) error {
 
 // ---------- 邀请与令牌 ----------
 
-// Invite 为一个访问者签发令牌。hours 为 0 表示长期有效，否则只能是 4 或 8。
-func (d *Desk) Invite(ctx context.Context, name string, hours int, noRelay bool) (any, error) {
+// 重新签发保留访问限制，临时授权仍只能选 4 或 8 小时。
+func inviteArgs(name string, hours int, noRelay, renew bool) ([]string, error) {
 	if err := checkPeer(name); err != nil {
 		return nil, err
 	}
 	args := []string{"token", "add", name}
+	if renew {
+		if name == defaultToken {
+			return nil, errf("不能重新签发默认令牌")
+		}
+		args[1] = "rotate"
+	}
 	switch hours {
 	case 0:
 	case 4, 8:
-		args = append(args, "--code", "--ttl", fmt.Sprintf("%dh", hours))
+		if !renew {
+			args = append(args, "--code")
+		}
+		args = append(args, "--ttl", fmt.Sprintf("%dh", hours))
 	default:
 		return nil, errf("有效期只能是长期、4 小时或 8 小时")
 	}
-	if noRelay {
+	if noRelay && !renew {
 		args = append(args, "--no-relay")
 	}
+	return args, nil
+}
+
+func (d *Desk) Invite(ctx context.Context, name string, hours int, noRelay, renew bool) (any, error) {
+	args, err := inviteArgs(name, hours, noRelay, renew)
+	if err != nil {
+		return nil, err
+	}
+	d.change.Lock()
+	defer d.change.Unlock()
 	var v any
-	err := d.cli.query(ctx, &v, args...)
+	err = d.cli.query(ctx, &v, args...)
 	return v, err
 }
 
@@ -377,6 +420,8 @@ func (d *Desk) RevokeToken(ctx context.Context, name string) error {
 	if err := checkPeer(name); err != nil {
 		return err
 	}
+	d.change.Lock()
+	defer d.change.Unlock()
 	_, err := d.cli.run(ctx, callTimeout, "", "--json", "token", "remove", name)
 	return err
 }

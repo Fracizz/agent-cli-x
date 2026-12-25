@@ -280,13 +280,15 @@ function machineMenu(e, name) {
   const recheck = () => call('Inspect', name)
   showMenu(e, [
     { text: tr('查看详情'), ico: 'machines', run: () => machineDrawer(name) },
+    { text: tr('更新邀请'), ico: 'access', run: () => addDialog(null, m) },
+    m.state === 'online' && { text: tr('检查同步冲突'), ico: 'folder', run: () => syncDialog(name) },
     { text: tr('复制名称'), ico: 'copy', run: () => copyText(name) },
     { text: tr('复制地址'), ico: 'copy', run: () => copyText(m.addr) },
     null,
     canUpgrade(m) && { text: tr('升级到 {0}', state.overview.cliVersion), ico: 'up', run: async () => { if (await upgradeMachine(name)) await recheck() } },
     m.state === 'online' && { text: tr('重启服务'), ico: 'refresh', run: async () => { if (await restartMachine(name)) await recheck() } },
     m.state !== 'online' && { text: tr('重新检查'), ico: 'refresh', run: recheck },
-    relation(name)?.kind === 'out' && state.overview.initialized && { text: tr('邀请它访问本机'), ico: 'share', run: () => inviteDialog(m.nodeName || name) },
+    m.state === 'online' && relation(name)?.kind === 'out' && { text: tr('邀请它访问本机'), ico: 'share', run: () => inviteBack(m.nodeName || name) },
     null,
     { text: tr('移除'), ico: 'trash', danger: true, run: () => removeMachine(name) },
   ])
@@ -309,6 +311,9 @@ function machineDrawer(name) {
       put(body, 
         h('div', { class: 'row' }, h('span', { class: `dot ${m.state}` }), STATE[m.state], m.checkedAt > 0 && h('span', { class: 'muted' }, tr('{0} 检查', clock(m.checkedAt)))),
         m.error && h('div', { class: 'callout bad' }, m.error),
+        ['auth', 'fingerprint'].includes(m.errorCode) && button(m.errorCode === 'auth' ? tr('重新授权') : tr('核对身份并重新配对'), {
+          ico: 'access', onclick: () => { layer.close(); addDialog(null, m) },
+        }),
         h('dl', { class: 'facts' },
           row(tr('地址'), h('span', { class: 'mono' }, m.addr)), row(tr('主机'), info?.hostname ?? m.nodeName),
           row(tr('系统'), [osName(m), m.arch].filter(Boolean).join(' ')), row(tr('版本'), m.version), row(tr('访问关系'), state.relations && relText(relation(m.name))), row(tr('命令行'), info?.shell ?? m.shell),
@@ -319,7 +324,7 @@ function machineDrawer(name) {
         field(tr('备注'), remark, tr('只保存在本机，AI 助手也能看到')))
       put(foot, 
         ...(canUpgrade(m) ? [button(tr('升级到 {0}', state.overview.cliVersion), { kind: 'primary', ico: 'up', onclick: async () => { if (await upgradeMachine(name)) await load() } })] : []),
-        ...(relation(name)?.kind === 'out' && state.overview.initialized ? [button(tr('邀请它访问本机'), { ico: 'share', onclick: () => inviteDialog(m.nodeName || name) })] : []),
+        ...(m.state === 'online' && relation(name)?.kind === 'out' ? [button(tr('邀请它访问本机'), { ico: 'share', onclick: () => { layer.close(); inviteBack(m.nodeName || name) } })] : []),
         ...(m.state === 'online' ? [button(tr('重启服务'), { ico: 'refresh', onclick: async () => { if (await restartMachine(name)) await load() } })]
           : [button(tr('重新检查'), { ico: 'refresh', onclick: load })]),
         button('', { kind: 'quiet', ico: 'trash', title: tr('移除'), onclick: async () => { if (await removeMachine(name)) layer.close() } }))
@@ -351,60 +356,92 @@ async function reloadMachines() {
 
 // ---------- 配对 ----------
 
-function addDialog(found) {
-  openLayer('dialog', tr('添加机器'), (layer) => {
-    const text = h('textarea', { rows: 4, placeholder: tr('agent-cli-x peer add …'), spellcheck: false, 'data-focus': '' })
-    const detail = h('div', { class: 'layer-body' })
-    const foot = h('footer', { class: 'layer-foot' })
-    let pair = null
-    const show = (p) => {
-      pair = p
+// 同一指纹可能有多个别名。无法唯一定位时，必须从目标机器发起更新。
+function pairingTarget(p) {
+  const matches = (state.machines ?? []).filter((m) => p.fingerprint && m.fingerprint.toLowerCase() === p.fingerprint)
+  return matches.length === 1 ? matches[0] : matches.find((m) => m.name === p.name)
+}
+
+function addDialog(found, target) {
+  dismissPairOffer?.()
+  const title = target ? tr('更新 {0} 的邀请', target.name) : tr('添加机器')
+  openLayer('dialog', title, (layer) => {
+    const text = h('textarea', { rows: 3, placeholder: tr('agent-cli-x peer add …'), spellcheck: false, 'data-focus': '' })
+    const detail = h('div', { class: 'layer-body' }), foot = h('footer', { class: 'layer-foot' })
+    const cancel = button(tr('取消'), { onclick: layer.close })
+    let revision = 0
+    const show = (p, fromAddress = false) => {
+      const id = ++revision
+      put(foot, cancel)
       if (!p) {
-        put(detail, ...(text.value.trim() ? [h('div', { class: 'callout warn' }, tr('没有认出配对命令。请完整复制对方给的那一行，它以 agent-cli-x peer add 开头。'))] : []))
-        put(foot, button(tr('取消'), { onclick: layer.close }))
+        put(detail, text.value.trim() && h('div', { class: 'callout warn' }, tr('没有认出配对命令。请完整复制对方给的那一行，它以 agent-cli-x peer add 开头。')))
         return
       }
-      const name = h('input', { type: 'text', value: p.name })
-      const remark = h('input', { type: 'text', maxLength: 300, placeholder: tr('可选，例如：测试环境数据库') })
-      let trusted = Boolean(p.fingerprint)
-      const print = h('div')
-      const drawPrint = () => put(print, p.fingerprint ? h('span', { class: 'mono' }, p.fingerprint) : h('span', { class: 'muted' }, tr('命令里没有指纹')))
-      drawPrint()
-      const submit = button(tr('连接并添加'), { kind: 'primary', disabled: !trusted, onclick: async () => {
-        await call('AddMachine', { ...p, name: name.value.trim() }, remark.value)
-        layer.close()
-        await reloadMachines()
-        toast(tr('已添加 {0}', name.value.trim()))
-        call('Inspect', name.value.trim()).catch(() => {})
-      } })
-      const verify = h('div')
-      if (!trusted) {
-        verify.append(button(tr('读取对方的指纹'), { onclick: async () => {
-          p.fingerprint = await call('SeenFingerprint', p)
-          drawPrint()
-          const box = h('input', { type: 'checkbox', onchange: () => { submit.disabled = !box.checked } })
-          put(verify, h('label', { class: 'check' }, box, h('span', null, tr('我已和对方核对，指纹一致'), h('small', null, tr('对方可在“健康”页看到自己的指纹')))))
+      if (!p.fingerprint) {
+        put(detail, h('span', { class: 'muted' }, tr('命令里没有指纹')), button(tr('读取对方的指纹'), { onclick: async () => {
+          const fingerprint = await call('SeenFingerprint', p)
+          if (id === revision) show({ ...p, fingerprint }, true)
         } }))
+        return
       }
-      put(detail, 
-        field(tr('名称'), name, tr('AI 助手会用这个名称指代它')),
-        h('dl', { class: 'facts' }, h('dt', null, tr('地址')), h('dd', { class: 'mono' }, p.addr), h('dt', null, tr('指纹')), h('dd', null, print)),
-        verify, field(tr('备注'), remark))
-      put(foot, button(tr('取消'), { onclick: layer.close }), submit)
+      const old = target ?? pairingTarget(p)
+      const changed = old && old.fingerprint.toLowerCase() !== p.fingerprint
+      const name = h('input', { type: 'text', value: old?.name ?? p.name })
+      const remark = h('input', { type: 'text', maxLength: 300, placeholder: tr('可选，例如：测试环境数据库') })
+      const submit = button(changed ? tr('替换并重新配对') : old ? tr('更新邀请') : tr('连接并添加'), {
+        kind: changed ? 'danger' : 'primary', disabled: changed || fromAddress, onclick: async () => {
+          const alias = old?.name ?? name.value.trim()
+          text.disabled = name.disabled = remark.disabled = true
+          try {
+            await call('AddMachine', { ...p, name: alias }, remark.value, old?.fingerprint ?? '')
+          } finally { text.disabled = name.disabled = remark.disabled = false }
+          layer.close()
+          await reloadMachines()
+          const r = await call('Inspect', alias)
+          const invite = r.machine.state === 'online' && (!state.overview.initialized || r.info?.reverse?.access === false)
+          toast(old ? tr('已更新 {0} 的邀请', alias) : tr('已添加 {0}', alias), invite ? {
+            action: tr('邀请它访问本机'), onaction: () => inviteBack(r.machine.nodeName || alias), ms: 10000,
+          } : {})
+        },
+      })
+      const verified = h('input', { type: 'checkbox', onchange: () => { submit.disabled = !verified.checked } })
+      put(detail,
+        old ? h('div', { class: 'callout' }, tr('更新 {0} 的连接，保留名称和备注。', old.name)) : field(tr('名称'), name, tr('AI 助手会用这个名称指代它')),
+        changed && h('div', { class: 'callout warn' }, tr('机器身份已变化。请和对方核对新指纹，无法确认时请取消。')),
+        h('dl', { class: 'facts' },
+          h('dt', null, tr('地址')), h('dd', { class: 'mono' }, p.addr),
+          changed && [h('dt', null, tr('原指纹')), h('dd', { class: 'mono' }, old.fingerprint)],
+          h('dt', null, changed ? tr('新指纹') : tr('指纹')), h('dd', { class: 'mono' }, p.fingerprint)),
+        (changed || fromAddress) && h('label', { class: 'check' }, verified, h('span', null, tr('我已和对方核对，指纹一致'), h('small', null, tr('对方可在“健康”页看到自己的指纹')))),
+        !old && field(tr('备注'), remark))
+      put(foot, cancel, submit)
     }
-    text.addEventListener('input', async () => show(await call('ParsePairing', text.value)))
-    const fill = (p) => { text.value = `agent-cli-x peer add ${p.name} ${p.addr} --token ${p.token}${p.fingerprint ? ` --fingerprint ${p.fingerprint}` : ''}`; show(p) }
+    text.addEventListener('input', async () => {
+      const id = ++revision
+      put(detail); put(foot, cancel)
+      try {
+        const p = await call('ParsePairing', text.value)
+        if (id === revision) show(p)
+      } catch (e) { if (id === revision) fail(e) }
+    })
+    const fill = (p) => {
+      text.value = ['agent-cli-x peer add', p.name, p.addr, '--token', p.token, ...(p.fingerprint ? ['--fingerprint', p.fingerprint] : [])].join(' ')
+      show(p)
+    }
     show(null)
+    const initial = revision
     if (found) fill(found)
-    else call('ClipboardPairing').then((p) => { if (p && !text.value && !isMine(p)) fill(p) }).catch(() => {})
-    return [layerHead(tr('添加机器'), layer, tr('粘贴对方“邀请访问本机”生成的命令')), h('div', { class: 'layer-body' }, text), detail, foot]
+    else call('ClipboardPairing').then((p) => {
+      if (p && revision === initial && !isMine(p) && (!target || target.fingerprint.toLowerCase() === p.fingerprint)) fill(p)
+    }).catch(() => {})
+    return [layerHead(title, layer, tr('粘贴对方“邀请访问本机”生成的命令')), h('div', { class: 'layer-body' }, text), detail, foot]
   })
 }
 
 const isMine = (p) => p.fingerprint && p.fingerprint === state.overview?.self?.fingerprint?.toLowerCase()
-const known = (p) => state.machines?.some((m) => m.fingerprint.toLowerCase() === p.fingerprint)
 
-// 切回窗口时，如果剪贴板里是没添加过的配对命令，直接询问是否添加。
+// 仅提示新机器或授权失效的机器，不在后台更改连接。
+let dismissPairOffer
 let offered = ''
 async function offerClipboard() {
   if (layerOpen() || !state.machines || document.querySelector('.welcome')) return
@@ -415,39 +452,53 @@ async function offerClipboard() {
     offered = j.key
     return toast(tr('剪贴板里有 Hub 的加入命令'), { kind: 'info', action: tr('加入'), onaction: () => joinHubDialog(j), ms: 12000 })
   }
-  if ( !p.fingerprint || p.token === offered || isMine(p) || known(p)) return
+  if (!p.fingerprint || p.token === offered || isMine(p) || layerOpen()) return
+  const old = pairingTarget(p)
+  if (old && old.errorCode !== 'auth') return
   offered = p.token
-  toast(tr('剪贴板里有 {0} 的配对命令', p.name), { kind: 'info', action: tr('添加'), onaction: () => addDialog(p), ms: 12000 })
+  dismissPairOffer?.()
+  dismissPairOffer = toast(tr('剪贴板里有 {0} 的配对命令', old?.name ?? p.name), { kind: 'info', action: old ? tr('重新授权') : tr('添加'), onaction: () => addDialog(p, old), ms: 12000 })
 }
 
-function inviteDialog(who) {
-  if (!state.overview?.initialized) return welcome(true)
-  openLayer('dialog', tr('邀请访问本机'), (layer) => {
-    const name = h('input', { type: 'text', value: typeof who === 'string' ? who : '', placeholder: tr('例如：zhang-laptop'), 'data-focus': '' })
-    const relay = h('input', { type: 'checkbox', checked: true })
-    let hours = 0
+async function inviteBack(who) {
+  if (!state.overview.initialized) return welcome(true, () => inviteBack(who))
+  // 临时授权到期后仍占用原名称，转到显式重新签发，避免重复创建失败。
+  const tokens = await call('Tokens').catch(() => [])
+  const expired = tokens.find((t) => t.name === who && t.expired)
+  inviteDialog(who, expired)
+}
+
+function inviteDialog(who, renewal) {
+  if (!state.overview?.initialized) return welcome(true, () => inviteDialog(who))
+  const title = renewal ? tr('重新邀请 {0}', renewal.name) : tr('邀请访问本机')
+  openLayer('dialog', title, (layer) => {
+    const name = h('input', { type: 'text', value: renewal?.name ?? (typeof who === 'string' ? who : ''), placeholder: tr('例如：zhang-laptop'), 'data-focus': '' })
+    const relay = h('input', { type: 'checkbox', checked: renewal ? renewal.no_relay : true, disabled: !!renewal })
+    let hours = renewal?.expires ? 4 : 0
+    const periods = [[4, tr('4 小时')], [8, tr('8 小时')]]
+    if (!renewal) periods.unshift([0, tr('长期')])
     const hint = h('small', { class: 'muted' })
     const setHint = () => { hint.textContent = hours ? tr('到期自动失效。如果没有其他长期访问者，本机服务届时也会一起停止。') : tr('一直有效，可随时在“访问权限”中撤销。') }
     setHint()
     const body = h('div', { class: 'layer-body' },
-      field(tr('给谁用'), name, tr('字母、数字、- 和 _，用来在活动记录里区分是谁')),
-      h('div', { class: 'field' }, h('span', null, tr('有效期')), h('div', null, segmented([[0, tr('长期')], [4, tr('4 小时')], [8, tr('8 小时')]], hours, (v) => { hours = v; setHint() }, tr('有效期'))), hint),
+      renewal ? h('div', { class: 'callout warn' }, tr('生成后旧邀请会在几秒内失效。保留原访问限制，请将新邀请私下发给对方。'))
+        : field(tr('给谁用'), name, tr('字母、数字、- 和 _，用来在活动记录里区分是谁')),
+      renewal && !hours ? hint : h('div', { class: 'field' }, h('span', null, tr('有效期')), h('div', null, segmented(periods, hours, (v) => { hours = v; setHint() }, tr('有效期'))), hint),
       h('label', { class: 'check' }, relay, h('span', null, tr('不允许借道本机访问其他机器'), h('small', null, tr('对方在本机执行命令时，不能使用本机保存的其他机器的令牌')))),
       h('div', { class: 'callout warn' }, tr('对方可以用你的身份在本机执行命令，请只邀请信任的人。')))
     const foot = h('footer', { class: 'layer-foot' }, button(tr('取消'), { onclick: layer.close }),
-      button(tr('生成邀请'), { kind: 'primary', onclick: async () => {
-        const r = await call('Invite', name.value.trim(), hours, relay.checked)
-        if (r.serve === 'not_running') await call('Fix', ['local serve'])
+      button(renewal ? tr('生成新邀请') : tr('生成邀请'), { kind: renewal ? 'danger' : 'primary', onclick: async () => {
+        const r = await call('Invite', name.value.trim(), hours, relay.checked, !!renewal)
         offered = r.token
         const parts = r.pair_command
         let cmd = parts
         const code = h('code', { class: 'code' }, cmd)
-        await call('Copy', cmd)
+        const status = h('div', { class: 'row' })
+        const service = h('div', { class: 'service-check' })
         const addr = /peer add \S+ (\S+?):(\d+) /.exec(parts)
         const ips = [addr?.[1], ...(r.other_ips ?? [])].filter(Boolean)
         put(body, 
-          h('div', { class: 'row' }, h('span', { class: 'pill ok' }, tr('已复制')), tr('把下面这行发给对方，在对方的 agent-cli-x 里点“添加机器”。')),
-          code,
+          status, code, service,
           ips.length > 1 && h('div', { class: 'field' }, h('span', null, tr('对方连不上时，换一个本机地址')),
             h('div', null, segmented(ips.map((ip) => [ip, ip]), ips[0], async (ip) => {
               cmd = parts.replace(` ${addr[1]}:`, ` ${ip}:`); code.textContent = cmd; await call('Copy', cmd); toast(tr('已复制新的命令'))
@@ -456,9 +507,51 @@ function inviteDialog(who) {
         put(foot, button(tr('再次复制'), { ico: 'copy', onclick: async () => { await call('Copy', cmd); toast(tr('已复制')) } }), button(tr('完成'), { kind: 'primary', onclick: layer.close }))
         if (state.page === 'access') drawAccess()
         loadRelations()
-        loadHealth()
+        // 令牌只返回一次。先呈现邀请，再尝试复制和启动服务，失败时仍能重试。
+        await call('Copy', cmd).then(() => put(status, h('span', { class: 'pill ok' }, tr('已复制')), tr('把下面这行发给对方，在对方的 agent-cli-x 里点“添加机器”。'))).catch(fail)
+        if (r.serve === 'not_running') {
+          const start = async () => {
+            try {
+              await call('Fix', ['local serve'])
+              put(service)
+            } catch (e) {
+              put(service, h('div', { class: 'callout bad' }, message(e)), button(tr('重新启动本机服务'), { onclick: start }))
+            } finally { await loadHealth() }
+          }
+          await start()
+        } else loadHealth()
       } }))
-    return [layerHead(tr('邀请访问本机'), layer), body, foot]
+    return [layerHead(title, layer), body, foot]
+  })
+}
+
+// 复用上次同步的目录进行只读检查。--force 会覆盖整个目录，不能当作单文件冲突处理。
+function syncDialog(peer) {
+  const title = tr('检查同步冲突')
+  openLayer('dialog', title, (layer) => {
+    const result = h('div', { class: 'sync-check' })
+    const dest = h('input', { type: 'text', placeholder: 'proj:src', 'data-focus': '', oninput: () => put(result) })
+    const check = button(tr('选择本机目录并检查'), { kind: 'primary', onclick: async () => {
+      if (!dest.value.trim()) return dest.focus()
+      put(result)
+      dest.disabled = true
+      let plan
+      try { plan = await call('CheckSync', peer, dest.value.trim()) } finally { dest.disabled = false }
+      if (!plan) return
+      const files = plan.conflicts ?? []
+      const omitted = plan.conflicts_count - files.length
+      put(result, h('p', { class: 'mono' }, plan.local),
+        plan.denied_count > 0 && h('p', { class: 'callout warn' }, tr('{0} 项没有权限检查', plan.denied_count)),
+        plan.conflicts_count ? [
+          h('p', { class: 'callout warn' }, tr('{0} 项冲突，请先手动合并，再重新检查。', plan.conflicts_count)),
+          h('div', { class: 'code' }, files.map((file) => h('div', null, file))),
+          omitted > 0 && h('small', null, tr('还有 {0} 项，处理上述冲突后重新检查。', omitted)),
+          button(tr('复制所列冲突'), { kind: 'small', onclick: () => copyText(files.join('\n')) }),
+        ] : h('p', { class: 'callout' }, tr('未检测到冲突。没有同步记录时无法判断两侧是否都改过。')))
+    } })
+    return [layerHead(title, layer, peer), h('div', { class: 'layer-body' },
+      field(tr('对端目录'), dest, tr('使用上次同步的相同路径。只发送文件清单和摘要，不写入或删除文件。')), result),
+    h('footer', { class: 'layer-foot' }, button(tr('关闭'), { onclick: layer.close }), check)]
   })
 }
 
@@ -598,20 +691,39 @@ async function drawActivity() {
 const section = (title, sub, ...actions) => h('div', { class: 'section' }, h('div', null, h('h3', null, title), sub && h('p', null, sub)), h('div', { class: 'row' }, actions))
 const item = (ico, title, sub, ...end) => h('div', { class: 'item' }, typeof ico === 'string' ? icon(ico) : ico, h('div', { class: 'body' }, h('div', null, title), sub && h('small', null, sub)), end)
 
+// 仅在访问页本地更新，不轮询 CLI。
+function remaining(t) {
+  const mins = Math.ceil((Date.parse(t.expires) - Date.now()) / 60000)
+  if (t.expired || mins <= 0) return tr('已过期')
+  return mins >= 60 ? tr('剩余 {0} 小时 {1} 分钟', Math.floor(mins / 60), mins % 60) : tr('剩余 {0} 分钟', mins)
+}
+
+let accessRevision = 0
 async function drawAccess() {
+  const revision = ++accessRevision
   if (!state.overview?.initialized) return put($('view'), needSetup())
   if (!$('view').children.length) put($('view'), ...skeleton(5, 'line'))
   put($('actions'), button(tr('邀请访问本机'), { kind: 'primary', ico: 'share', onclick: inviteDialog }))
   let tokens
   try { tokens = await call('Tokens') } catch (e) { return fail(e) }
-  if (state.page !== 'access') return
+  if (state.page !== 'access' || revision !== accessRevision) return
+  leave?.()
+  const timers = []
+  const expiry = (t) => {
+    const pill = h('span', { class: 'pill warn' }, remaining(t))
+    timers.push(() => { pill.textContent = remaining(t) })
+    return pill
+  }
+  const timer = setInterval(() => timers.forEach((tick) => tick()), 15000)
+  leave = () => clearInterval(timer)
   const folders = Object.entries(state.overview.self?.workspaces ?? {})
   put($('view'), 
     section(tr('访问者'), tr('每人一个令牌，撤销后几秒内失效')),
     h('div', { class: 'panel' }, tokens.map((t) => t.name === 'default'
       ? item('access', tr('默认令牌'), tr('初始化时生成，保存在 config.toml'))
-      : item('access', t.name, [tr('{0} 签发', when(t.created)), t.no_relay && tr('不可借道'), t.expired ? tr('已过期') : t.expires && tr('{0} 到期', when(t.expires))].filter(Boolean).join(tr('，')),
-        t.expired && h('span', { class: 'pill warn' }, tr('已过期')),
+      : item('access', t.name, [tr('{0} 签发', when(t.created)), t.no_relay && tr('不可借道'), t.expires && tr('{0} 到期', when(t.expires))].filter(Boolean).join(tr('，')),
+        t.expires && expiry(t),
+        button(tr('重新邀请'), { kind: 'small quiet', onclick: () => inviteDialog(t.name, t) }),
         button(tr('撤销访问'), { kind: 'small', onclick: async () => {
           if (!await confirmBox({ title: tr('撤销 {0} 的访问？', t.name), text: tr('对方将立即无法访问本机，需要重新邀请才能恢复。'), action: tr('撤销访问'), danger: true })) return
           await call('RevokeToken', t.name); loadRelations(); toast(tr('已撤销 {0}', t.name)); drawAccess()
@@ -751,7 +863,11 @@ function drawHealth() {
   put($('actions'), button(tr('重新检查'), { ico: 'refresh', onclick: recheck }))
   if (!state.health) { put($('view'), ...skeleton(7, 'line')); return }
   const bad = problems(), fixable = bad.filter((c) => FIX[c.check] && (c.check !== 'local serve' || c.detail.startsWith('no serve'))).map((c) => c.check)
-  const fix = async (names) => { try { await call('Fix', names) } finally { await loadHealth() } toast(tr('已修复')) }
+  const fix = async (names) => {
+    try { await call('Fix', names) } finally { await loadHealth() }
+    if (names.every((name) => state.health?.checks?.some((c) => c.check === name && c.status === 'ok'))) toast(tr('已修复'))
+    else toast(tr('请查看重新检查后的结果'), { kind: 'info' })
+  }
   const worst = bad.some((c) => c.status === 'fail') ? 'bad' : bad.length ? 'warn' : ''
   put($('view'), 
     h('div', { class: `hero ${worst}` }, icon(worst ? 'warn' : 'check'),
@@ -824,7 +940,7 @@ function updateDialog() {
 // ---------- 首次设置 ----------
 
 const SKIP = 'acx.callerOnly'
-function welcome(force) {
+function welcome(force, afterSetup) {
   if (!force && localStorage.getItem(SKIP)) return
   document.querySelector('.welcome')?.remove()
   const o = state.overview
@@ -868,6 +984,7 @@ function welcome(force) {
         if (!warnings.length) toast(tr('设置完成，本机可以被访问了'))
         route()
         loadHealth()
+        afterSetup?.()
       } }),
       button(tr('跳过，我只连接其他机器'), { kind: 'quiet', onclick: () => { localStorage.setItem(SKIP, '1'); el.remove(); route() } }))))
   document.querySelector('.app').append(el)

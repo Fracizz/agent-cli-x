@@ -109,6 +109,42 @@ func TestParsePairing(t *testing.T) {
 	}
 }
 
+func TestPairTarget(t *testing.T) {
+	list := []Machine{{Name: "build", Fingerprint: "sha256:ab"}}
+	for _, tc := range []struct {
+		name, previous string
+		ok             bool
+	}{
+		{"new", "", true}, {"build", "", false},
+		{"build", "SHA256:AB", true}, {"build", "sha256:cd", false},
+		{"removed", "sha256:ab", false},
+	} {
+		if err := checkPairTarget(list, tc.name, tc.previous); (err == nil) != tc.ok {
+			t.Errorf("%+v: %v", tc, err)
+		}
+	}
+}
+
+func TestInviteArgs(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		hours int
+		renew bool
+		want  string
+	}{
+		{"a", 0, false, "token add a --no-relay"},
+		{"a", 4, false, "token add a --code --ttl 4h --no-relay"},
+		{"a", 0, true, "token rotate a"},
+		{"a", 8, true, "token rotate a --ttl 8h"},
+		{"default", 0, true, ""}, {"a", 1, true, ""}, {"--help", 4, true, ""},
+	} {
+		args, err := inviteArgs(tc.name, tc.hours, true, tc.renew)
+		if (err != nil) != (tc.want == "") || strings.Join(args, " ") != tc.want {
+			t.Errorf("%+v: %v %v", tc, args, err)
+		}
+	}
+}
+
 // 页面和 Go 里每条需要翻译的文字都有英文，占位符一致，词典里也没有多余的条目。
 func TestTranslationsComplete(t *testing.T) {
 	han := regexp.MustCompile(`\p{Han}`)
@@ -363,7 +399,17 @@ func TestMonitorTransitions(t *testing.T) {
 	step(nil, refused, "offline", "a 掉线了")
 	step(nil, refused, "offline", "")
 	step(nil, &CLIError{Code: "auth", Detail: "bad token"}, "error", "")
+	if m.Snapshot()[0].ErrorCode != "auth" {
+		t.Fatal("授权失败应能触发重新授权")
+	}
+	step(nil, &CLIError{Code: "fingerprint"}, "error", "")
+	if m.Snapshot()[0].ErrorCode != "fingerprint" {
+		t.Fatal("指纹冲突应要求核对身份")
+	}
 	step(info, nil, "online", "")
+	if m.Snapshot()[0].ErrorCode != "" {
+		t.Fatal("连接恢复后应清除错误代码")
+	}
 	if v, _, _ := m.apply("gone", info, nil); v.Name != "" {
 		t.Fatal("已移除的机器不应写回")
 	}

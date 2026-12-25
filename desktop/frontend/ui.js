@@ -159,7 +159,8 @@ export function showMenu(e, items) {
   el.focus({ preventScroll: true })
   on(document, 'pointerdown', (ev) => { if (!el.contains(ev.target)) close() })
   on(document, 'scroll', close)
-  on(window, 'blur', close)
+  // 捕获阶段也会收到菜单把焦点交给按钮时的 blur，不能在 click 前移除菜单。
+  on(window, 'blur', (ev) => { if (ev.target === window) close() })
   on(window, 'resize', close)
   on(document, 'keydown', (ev) => {
     const all = [...el.querySelectorAll('button')], at = all.indexOf(document.activeElement)
