@@ -36,9 +36,9 @@ func TestNativeMachineMenu(t *testing.T) {
 		machines:  []Machine{{Name: "office", State: "online", Version: "0.0.29", Jobs: 1, Addr: "192.0.2.1:47821", Remark: strings.Repeat("M", 300)}, {Name: "dormant", State: "offline"}},
 		relations: RelationMap{Machines: []Relation{{Machine: "office", Kind: relationOut}}, Incoming: []Visitor{{Token: "visitor", IP: "192.0.2.2"}}},
 	}
-	tt := ui.NewTester(s.view, 860, 620)
-	for _, diagram := range []bool{false, true} {
-		s.overview.Settings.DeviceMap = diagram
+	tt := ui.NewTester(s.view, 860, 860)
+	for _, layout := range []Settings{{}, {DeviceList: true}, {DeviceMap: true}} {
+		s.overview.Settings = layout
 		tt.Frame()
 		for _, label := range []string{"office", "visitor", "dormant"} {
 			rect, ok := tt.Find(label)
@@ -73,8 +73,8 @@ func TestNativeMachineMenu(t *testing.T) {
 func TestNativeMachineRowActions(t *testing.T) {
 	old := useEnglish.Swap(false)
 	defer useEnglish.Store(old)
-	for _, width := range []int{860, 1120} {
-		s := &nativeApp{ctx: t.Context(), d: &Desk{}, ready: true, page: "machines", overview: Overview{Hostname: "home", CLIVersion: "0.0.30"},
+	for i, width := range []int{860, 1120, 860, 1120} {
+		s := &nativeApp{ctx: t.Context(), d: &Desk{}, ready: true, page: "machines", overview: Overview{Hostname: "home", CLIVersion: "0.0.30", Settings: Settings{DeviceList: i > 1}},
 			machines: []Machine{{Name: "office", State: "online", Version: "0.0.29", Jobs: 2, Addr: "192.0.2.1:47821"}},
 		}
 		tt := ui.NewTester(s.view, width, 620)
@@ -92,15 +92,56 @@ func TestNativeMachineRowActions(t *testing.T) {
 			t.Fatal("upgrade must ask first while jobs are running")
 		}
 		s.closeDialog()
+		// 没有后台任务时也要确认：前台命令不计入任务数，同样会被中断。
+		s.machines[0].Jobs = 0
+		tt.Frame()
+		if err := tt.Click(T("可升级")); err != nil {
+			t.Fatal(err)
+		}
+		if s.modal == nil || s.busy || s.modal.heading != T("升级 %s？", "office") {
+			t.Fatal("upgrade must ask first on an idle machine")
+		}
+		s.closeDialog()
 	}
 }
 
 func TestNativeMachineAlias(t *testing.T) {
 	m := Machine{Name: "192.0.2.9", State: "online", Addr: "192.0.2.9:47821", Hostname: "studio", Remark: "desk"}
 	s := &nativeApp{ctx: t.Context(), d: &Desk{}, ready: true, page: "machines", machines: []Machine{m}}
-	for width, want := range map[int]string{860: "studio · desk · " + m.Addr, 1120: "studio · desk"} {
-		if tt := ui.NewTester(s.view, width, 620); !tt.HasText(want) || !tt.HasText(m.Addr) {
-			t.Fatalf("%d: %q", width, tt.Texts())
+	for _, list := range []bool{false, true} {
+		s.overview.Settings.DeviceList = list
+		for _, width := range []int{860, 1120} {
+			want := "studio · desk"
+			if list && width == 860 {
+				want += " · " + m.Addr
+			}
+			if tt := ui.NewTester(s.view, width, 620); !tt.HasText(want) || !tt.HasText(m.Addr) {
+				t.Fatalf("list %v, %d: %q", list, width, tt.Texts())
+			}
+		}
+	}
+}
+
+func TestNativeOverviewText(t *testing.T) {
+	old := useEnglish.Swap(false)
+	defer useEnglish.Store(old)
+	s := &nativeApp{overview: Overview{Hostname: "home"}}
+	for _, test := range []struct {
+		states  []string
+		heading string
+		detail  string
+	}{
+		{nil, "还没有机器", "本机 home：仅连接其他机器"},
+		{[]string{""}, "正在检查机器…", "本机 home：仅连接其他机器"},
+		{[]string{"offline", "error"}, "没有在线的机器", "2 台离线 · 本机 home：仅连接其他机器"},
+		{[]string{"online", "offline", ""}, "1 台机器可以使用", "1 台离线 · 本机 home：仅连接其他机器"},
+	} {
+		s.machines = nil
+		for _, state := range test.states {
+			s.machines = append(s.machines, Machine{State: state})
+		}
+		if heading, detail := s.overviewText(); heading != test.heading || detail != test.detail {
+			t.Errorf("%v: %q, %q", test.states, heading, detail)
 		}
 	}
 }

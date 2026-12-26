@@ -291,7 +291,7 @@ func (s *nativeApp) historyPage(c *ui.Context) {
 		ui.Segmented(c.Key("jobs-filter"), &h.jobFilter, T("全部"), T("运行中"), T("失败")).Label(T("按状态筛选"))
 		spacer(c)
 		if running > 0 {
-			badge(c, T("%d 个正在运行", running), true)
+			statusBadge(c, T("%d 个正在运行", running), c.Theme().Accent)
 		} else if h.loaded {
 			muted(c, T("没有正在运行的任务"))
 		}
@@ -308,23 +308,21 @@ func (s *nativeApp) historyPage(c *ui.Context) {
 		return
 	}
 	_, height := c.Size()
-	listHeight := max(float32(260), height-225)
-	ui.Row(c).FillWidth().AlignItems(ui.Start).Gap(12).Children(func() {
-		width := float32(300)
+	listHeight := max(float32(260), height-228)
+	ui.Row(c).FillWidth().AlignItems(ui.Start).Gap(16).Children(func() {
+		width := float32(340)
 		if s.compact {
-			width = 244
+			width = 260
 		}
 		ui.Column(c).Width(width).Shrink(0).Children(func() {
-			card(c, func() {
-				if len(jobs) == 0 {
-					muted(c, T("没有符合条件的任务"))
-					return
-				}
-				h.taskList.Key = func(i int) any { return [2]string{jobs[i].Peer, jobs[i].ID} }
-				ui.List(c.Key("job-list"), &h.taskList, len(jobs), func(i int) {
-					s.taskRow(c, jobs[i])
-				}).FillWidth().Height(listHeight).Gap(4)
-			})
+			if len(jobs) == 0 {
+				card(c, func() { muted(c, T("没有符合条件的任务")) })
+				return
+			}
+			h.taskList.Key = func(i int) any { return [2]string{jobs[i].Peer, jobs[i].ID} }
+			ui.List(c.Key("job-list"), &h.taskList, len(jobs), func(i int) {
+				s.taskRow(c, jobs[i])
+			}).FillWidth().Height(listHeight).Gap(10)
 		})
 		ui.Column(c).Grow(1).MinWidth(0).Children(func() {
 			card(c, func() {
@@ -333,7 +331,7 @@ func (s *nativeApp) historyPage(c *ui.Context) {
 					muted(c, T("实时查看它的输出。"))
 					return
 				}
-				s.taskOutput(c, listHeight)
+				s.taskOutput(c, listHeight-36)
 			})
 		})
 	})
@@ -364,9 +362,11 @@ func historyStatus(j Job) string {
 func historyColor(t *ui.Theme, j Job) ui.Color {
 	switch {
 	case j.Status == "running":
-		return t.Success
+		return t.Accent
 	case jobFailed(j):
 		return t.Danger
+	case j.Status != "killed":
+		return t.Success
 	}
 	return t.TextMuted
 }
@@ -401,12 +401,13 @@ func historyElapsed(j Job) string {
 }
 
 func (s *nativeApp) taskRow(c *ui.Context, j Job) {
+	t := c.Theme()
 	day, clock := historyTime(j.Started)
-	rowButton := ui.ButtonBase(c).Column().AlignItems(ui.Stretch).FillWidth().Padding(9, 10).Radius(8).Gap(6).Label(j.Peer + " " + j.ID)
+	rowButton := ui.ButtonBase(c).Column().AlignItems(ui.Stretch).FillWidth().Padding(13, 15).Radius(14).Gap(7).Background(t.Surface).Border(1.5, t.Surface).FocusRingOffset(-3).Label(j.Peer + " " + j.ID)
 	if sameTask(j, s.history.selected) {
-		rowButton.Background(c.Theme().Surface.Mix(c.Theme().Accent, 0.12))
+		rowButton.Border(1.5, t.Accent)
 	} else if rowButton.Hovered() {
-		rowButton.Background(c.Theme().Surface.Mix(c.Theme().Accent, 0.05))
+		rowButton.Background(t.SurfaceHover)
 	}
 	rowButton.Children(func() {
 		row(c, func() {
@@ -483,7 +484,7 @@ func (s *nativeApp) taskOutput(c *ui.Context, height float32) {
 	h.outputList.Key = func(i int) any { return offset + int64(i) }
 	ui.List(c.Key("output-list"), &h.outputList, len(lines), func(i int) {
 		ui.Text(c, lines[i]).Font(monoFont).FontSize(12).MinHeight(17).FillWidth().Selectable()
-	}).FillWidth().Height(max(float32(150), height-105)).Padding(10).Radius(8).Background(c.Theme().Background).Border(1, c.Theme().Border)
+	}).FillWidth().Height(max(float32(150), height-105)).Padding(12).Radius(12).Background(c.Theme().Background)
 }
 
 func activityOp(op string) string {
@@ -606,7 +607,7 @@ func (s *nativeApp) activityPage(c *ui.Context) {
 				s.activityRow(c, clock, a)
 				line(c)
 			})
-		}).FillWidth().Height(max(float32(280), height-207))
+		}).FillWidth().Height(max(float32(280), height-270))
 	})
 }
 

@@ -2,6 +2,13 @@
 
 Chinese version: [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md). Every release needs an entry in both files; the release workflow combines them into bilingual release notes.
 
+## 0.0.33
+
+- The desktop machines page has a new look, with a summary banner and a choice of cards, list or diagram. Your choice is saved.
+- Updating a single machine from the desktop app now always asks first, because its service restarts and foreground commands are interrupted.
+- `fetch` can now save to disks without hard links, such as exFAT and FAT32 USB drives. Previously the finished download was deleted. If the file can't be created, the verified download is kept and the error shows its path.
+- `fetch` prints a progress line to stderr every 30 seconds during slow downloads.
+
 ## 0.0.32
 
 - Open Settings → About Agent CLI X to see the desktop and CLI versions, copy both versions in one click, and check for updates. Copied text excludes the local CLI path.

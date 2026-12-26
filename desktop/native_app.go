@@ -258,7 +258,7 @@ func (s *nativeApp) confirm(heading, description, submit string, danger bool, fn
 func (s *nativeApp) reveal(heading, description, value string) {
 	s.dialog(heading, func(c *ui.Context) {
 		muted(c, description)
-		ui.Text(c, value).Padding(12).Background(c.Theme().Surface).Radius(8).Font(monoFont).FontSize(13).Selectable()
+		ui.Text(c, value).Padding(12).Background(c.Theme().Background).Radius(10).Font(monoFont).FontSize(13).Selectable()
 		row(c, func() { spacer(c); s.copy(c, "copy-secret", T("复制"), value) })
 	})
 }
@@ -280,7 +280,7 @@ func (s *nativeApp) drawDialog(c *ui.Context) {
 	}
 	open := true
 	_, h := c.Size()
-	ui.Modal(c.Key(s.serial), &open, func() {
+	modal := ui.Modal(c.Key(s.serial), &open, func() {
 		ui.Row(c).Width(512).AlignItems(ui.Center).Gap(10).Children(func() {
 			ui.Text(c, m.heading).FontSize(18).Bold().Grow(1).MinWidth(0).SingleLine()
 			if s.busy {
@@ -293,6 +293,7 @@ func (s *nativeApp) drawDialog(c *ui.Context) {
 		}
 		ui.Scroll(c.Key(s.serial)).Width(512).MaxHeight(h-238).Gap(12).Padding(3, 9, 4, 3).Children(func() { m.draw(c) })
 	})
+	modal.Background(c.Theme().Surface).Radius(16)
 	if !open && s.modal == m && !s.busy {
 		s.closeDialog()
 	}

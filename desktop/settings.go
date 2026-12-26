@@ -8,8 +8,10 @@ import (
 
 // Settings 是桌面版自己的偏好，保存在 agent-cli-x 目录下的 desktop.json。
 type Settings struct {
-	DeviceMap bool `json:"deviceMap,omitempty"`
-	SkipSetup bool `json:"skipSetup,omitempty"`
+	// 机器页默认显示卡片，DeviceMap 优先于 DeviceList。
+	DeviceMap  bool `json:"deviceMap,omitempty"`
+	DeviceList bool `json:"deviceList,omitempty"`
+	SkipSetup  bool `json:"skipSetup,omitempty"`
 	// Notify 控制机器掉线、恢复和任务结束的系统通知。
 	Notify bool `json:"notify"`
 	// Theme：system / light / dark
