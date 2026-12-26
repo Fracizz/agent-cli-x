@@ -13,7 +13,7 @@ import (
 )
 
 func (s *nativeApp) hubActions(c *ui.Context) {
-	s.btn(c, "hub-refresh", T("刷新"), "", s.reload)
+	s.btn(c, "hub-refresh", T("刷新"), "quiet", s.reload)
 	if s.hub.Joined || s.hub.Hosting {
 		s.btn(c, "hub-invite", T("邀请机器加入"), "primary", s.inviteHubDialog)
 	}
@@ -55,18 +55,14 @@ func hubSummary(h HubState, initialized bool) (string, string) {
 func (s *nativeApp) hubPage(c *ui.Context) {
 	h := s.hub
 	if !h.Hosting && !h.Joined {
-		card(c, func() {
-			title(c, T("还没有使用 Hub"))
-			body(c, T("自建 Hub 可以找回机器的新地址。两台机器无法直连时，在被访问的机器上开启中继，就能通过 Hub 建立端到端加密连接。访问仍需配对。"))
-			row(c, func() {
-				s.btn(c, "hub-join", T("加入已有的 Hub"), "primary", func() { s.joinHubDialog(nil) })
-				s.btn(c, "hub-host", T("在本机运行 Hub"), "", func() {
-					s.confirm(T("在本机运行 Hub？"), T("适合一直开机、IP 固定的电脑。Hub 会立即启动，并随开机自动运行。\n\n需要管理员确认，并会为 Hub 添加防火墙放行规则。"), T("开始运行"), false, func() {
-						s.run(func() error { return s.d.HostHub(s.ctx) }, func() {
-							s.toast(T("Hub 已在本机运行"))
-							s.reload()
-							s.inviteHubDialog()
-						})
+		empty(c, pageIcons["hub"], T("还没有使用 Hub"), T("自建 Hub 可以找回机器的新地址。两台机器无法直连时，在被访问的机器上开启中继，就能通过 Hub 建立端到端加密连接。访问仍需配对。"), func() {
+			s.btn(c, "hub-join", T("加入已有的 Hub"), "primary", func() { s.joinHubDialog(nil) })
+			s.btn(c, "hub-host", T("在本机运行 Hub"), "", func() {
+				s.confirm(T("在本机运行 Hub？"), T("适合一直开机、IP 固定的电脑。Hub 会立即启动，并随开机自动运行。\n\n需要管理员确认，并会为 Hub 添加防火墙放行规则。"), T("开始运行"), false, func() {
+					s.run(func() error { return s.d.HostHub(s.ctx) }, func() {
+						s.toast(T("Hub 已在本机运行"))
+						s.reload()
+						s.inviteHubDialog()
 					})
 				})
 			})
@@ -315,6 +311,34 @@ func (s *nativeApp) healthSummary() string {
 	return T("正在检查…")
 }
 
+// healthColor 与 healthSummary 对应，只看其他机器能否访问本机。
+func (s *nativeApp) healthColor(t *ui.Theme) ui.Color {
+	if !s.overview.Initialized {
+		return t.TextMuted
+	}
+	if s.healthErr != "" {
+		return t.Danger
+	}
+	for _, item := range s.health {
+		if str(item["check"]) == "local serve" {
+			return healthStatusColor(t, str(item["status"]))
+		}
+	}
+	return t.TextMuted
+}
+
+func healthStatusColor(t *ui.Theme, status string) ui.Color {
+	switch status {
+	case "ok":
+		return t.Success
+	case "warn":
+		return t.Warning
+	case "fail":
+		return t.Danger
+	}
+	return t.TextMuted
+}
+
 func healthLabel(check string) string {
 	switch check {
 	case "config":
@@ -497,15 +521,7 @@ func (s *nativeApp) healthPage(c *ui.Context) {
 			check, status, detail := str(item["check"]), str(item["status"]), str(item["detail"])
 			id := "health-" + strconv.Itoa(i)
 			row(c, func() {
-				color := c.Theme().TextMuted
-				switch status {
-				case "ok":
-					color = c.Theme().Success
-				case "warn":
-					color = c.Theme().Warning
-				case "fail":
-					color = c.Theme().Danger
-				}
+				color := healthStatusColor(c.Theme(), status)
 				ui.Box(c).Size(8, 8).Shrink(0).Radius(4).Background(color).Label(status)
 				group(c, func() {
 					body(c, healthLabel(check))

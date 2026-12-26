@@ -233,7 +233,7 @@ func (s *nativeApp) addDialog(found *Pairing, target string) {
 		muted(c, T("地址"))
 		body(c, p.Addr)
 		if changed {
-			action, kind = T("替换并重新配对"), "danger"
+			action, kind = T("替换并重新配对"), "destroy"
 			note(c, T("机器身份已变化。请和对方核对新指纹，无法确认时请取消。"))
 			muted(c, T("原指纹"))
 			body(c, old.Fingerprint)
@@ -243,12 +243,10 @@ func (s *nativeApp) addDialog(found *Pairing, target string) {
 		}
 		body(c, p.Fingerprint)
 		if changed || observed {
-			s.toggle(c, "pair-verify", T("我已和对方核对，指纹一致"), verified, false, func(on bool) { verified = on })
-			muted(c, T("对方可在“健康”页看到自己的指纹"))
+			s.toggle(c, "pair-verify", T("我已和对方核对，指纹一致"), T("对方可在“健康”页看到自己的指纹"), verified, false, func(on bool) { verified = on })
 		}
 		if p.Addr != "hub://" {
-			s.toggle(c, "pair-relay", T("仅通过 Hub 连接"), relay, false, func(on bool) { relay = on })
-			muted(c, T("双方需加入同一 Hub，对方需开启中继。"))
+			s.toggle(c, "pair-relay", T("仅通过 Hub 连接"), T("双方需加入同一 Hub，对方需开启中继。"), relay, false, func(on bool) { relay = on })
 		}
 		if old == nil {
 			s.field(c, "pair-remark", T("备注"), T("可选，例如：测试环境数据库"), &remark, false)
@@ -345,7 +343,7 @@ func (s *nativeApp) inviteDialog(who string, renewal *tokenInfo) {
 	period := 0
 	periods := []string{T("4 小时"), T("8 小时")}
 	if renewal != nil {
-		heading, action, kind = T("重新邀请 %s", pairInviteName(*renewal)), T("生成新邀请"), "danger"
+		heading, action, kind = T("重新邀请 %s", pairInviteName(*renewal)), T("生成新邀请"), "destroy"
 		name, restricted = renewal.Name, renewal.NoRelay
 	} else {
 		periods = append(periods, T("长期"))
@@ -369,8 +367,7 @@ func (s *nativeApp) inviteDialog(who string, renewal *tokenInfo) {
 		} else {
 			muted(c, T("到期自动失效。如果没有其他长期访问者，本机服务届时也会一起停止。"))
 		}
-		s.toggle(c, "invite-relay", T("不允许借道本机访问其他机器"), restricted, renewal != nil, func(on bool) { restricted = on })
-		muted(c, T("对方在本机执行命令时，不能使用本机保存的其他机器的令牌"))
+		s.toggle(c, "invite-relay", T("不允许借道本机访问其他机器"), T("对方在本机执行命令时，不能使用本机保存的其他机器的令牌"), restricted, renewal != nil, func(on bool) { restricted = on })
 		note(c, T("对方可以用你的身份在本机执行命令，请只邀请信任的人。"))
 		row(c, func() {
 			spacer(c)
@@ -542,7 +539,7 @@ func (s *nativeApp) accessActions(c *ui.Context) {
 	if !s.overview.Initialized {
 		return
 	}
-	s.btn(c, "access-refresh", T("刷新"), "", s.loadAccess)
+	s.btn(c, "access-refresh", T("刷新"), "quiet", s.loadAccess)
 	s.btn(c, "access-invite", T("邀请访问本机"), "primary", func() { s.inviteDialog("", nil) })
 }
 

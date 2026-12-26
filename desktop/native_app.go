@@ -249,7 +249,7 @@ func (s *nativeApp) confirm(heading, description, submit string, danger bool, fn
 			s.btn(c, "back", T("取消"), "", s.closeDialog)
 			kind := "primary"
 			if danger {
-				kind = "danger"
+				kind = "destroy"
 			}
 			s.btn(c, "confirm", submit, kind, func() { s.closeDialog(); fn() })
 		})
@@ -258,7 +258,7 @@ func (s *nativeApp) confirm(heading, description, submit string, danger bool, fn
 func (s *nativeApp) reveal(heading, description, value string) {
 	s.dialog(heading, func(c *ui.Context) {
 		muted(c, description)
-		ui.Text(c, value).Padding(12).Background(c.Theme().Surface).Radius(8).FontSize(13).Selectable()
+		ui.Text(c, value).Padding(12).Background(c.Theme().Surface).Radius(8).Font(monoFont).FontSize(13).Selectable()
 		row(c, func() { spacer(c); s.copy(c, "copy-secret", T("复制"), value) })
 	})
 }

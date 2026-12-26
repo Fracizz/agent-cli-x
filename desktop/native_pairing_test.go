@@ -114,7 +114,7 @@ func TestNativeVerifySwitch(t *testing.T) {
 	var checked bool
 	s := &nativeApp{}
 	tt := ui.NewTester(func(c *ui.Context) {
-		s.toggle(c, "verified", "test", checked, false, func(on bool) { checked = on })
+		s.toggle(c, "verified", "test", "", checked, false, func(on bool) { checked = on })
 	}, 300, 100)
 	label, _ := tt.Find("test")
 	tt.ClickAt(280, label.Y+label.H/2)

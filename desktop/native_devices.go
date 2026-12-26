@@ -6,6 +6,7 @@ import (
 	"net"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -132,11 +133,11 @@ func deviceRelationText(r Relation) string {
 func deviceRelationLabel(r Relation) string {
 	switch r.Kind {
 	case relationBoth:
-		return T("双向")
+		return T("互相可访问")
 	case relationOut:
-		return T("仅本机访问它")
+		return T("仅本机可访问它")
 	default:
-		return T("反向未确认")
+		return T("本机可访问它")
 	}
 }
 
@@ -171,7 +172,7 @@ func deviceVisitor(v Visitor) (name, details string) {
 }
 
 func (s *nativeApp) devicesActions(c *ui.Context) {
-	s.btn(c, "refresh-machines", T("刷新"), "", func() {
+	s.btn(c, "refresh-machines", T("刷新"), "quiet", func() {
 		var machines []Machine
 		var relations RelationMap
 		s.run(func() error {
@@ -190,13 +191,9 @@ func (s *nativeApp) devicesActions(c *ui.Context) {
 
 func (s *nativeApp) devicesPage(c *ui.Context) {
 	if len(s.machines) == 0 && len(s.relations.Incoming) == 0 {
-		card(c, func() {
-			title(c, T("还没有机器"))
-			body(c, T("在另一台电脑上打开 agent-cli-x，点“邀请访问本机”，把生成的命令发过来，粘贴到这里即可。"))
-			row(c, func() {
-				s.btn(c, "empty-add-machine", T("添加机器"), "primary", func() { s.addDialog(nil, "") })
-				s.btn(c, "empty-invite", T("邀请访问本机"), "", func() { s.inviteDialog("", nil) })
-			})
+		empty(c, pageIcons["machines"], T("还没有机器"), T("在另一台电脑上打开 agent-cli-x，点“邀请访问本机”，把生成的命令发过来，粘贴到这里即可。"), func() {
+			s.btn(c, "empty-add-machine", T("添加机器"), "primary", func() { s.addDialog(nil, "") })
+			s.btn(c, "empty-invite", T("邀请访问本机"), "", func() { s.inviteDialog("", nil) })
 		})
 		return
 	}
@@ -212,8 +209,13 @@ func (s *nativeApp) devicesPage(c *ui.Context) {
 	}
 	showMap := s.overview.Settings.DeviceMap
 	row(c, func() {
-		muted(c, T("%d 台在线，共 %d 台", online, len(s.machines)))
-		spacer(c)
+		if showMap {
+			ui.Text(c, T("箭头指向被访问的一方")).Grow(1).MinWidth(0).FontSize(13).TextColor(c.Theme().TextMuted).SingleLine()
+		} else {
+			count := func(label string, n int) string { return label + " " + strconv.Itoa(n) }
+			ui.Segmented(c.Key("device-filter"), &s.devices.filter, count(T("全部"), len(s.machines)), count(T("在线"), online), count(T("离线"), len(s.machines)-online)).Shrink(0).Label(T("按状态筛选"))
+			ui.TextInput(c.Key("search-machines"), &s.devices.query).Grow(1).MinWidth(0).Label(T("搜索机器")).Placeholder(T("搜索名称、地址、备注"))
+		}
 		if len(upgrades) > 1 {
 			s.btn(c, "upgrade-all", T("全部升级（%d 台）", len(upgrades)), "", func() { s.upgradeDevices(upgrades) })
 		}
@@ -221,7 +223,7 @@ func (s *nativeApp) devicesPage(c *ui.Context) {
 		if showMap {
 			layout = 1
 		}
-		if ui.Segmented(c.Key("device-layout"), &layout, T("列表"), T("关系图")).Label(T("显示方式")).Disabled(s.busy).Changed() {
+		if ui.Segmented(c.Key("device-layout"), &layout, T("列表"), T("关系图")).Shrink(0).Label(T("显示方式")).Disabled(s.busy).Changed() {
 			settings := s.overview.Settings
 			settings.DeviceMap = layout == 1
 			s.run(func() error { return s.d.SaveSettings(settings) }, func() { s.overview.Settings = settings; s.reload() })
@@ -231,40 +233,130 @@ func (s *nativeApp) devicesPage(c *ui.Context) {
 		s.deviceMap(c)
 		return
 	}
-	row(c, func() {
-		ui.TextInput(c.Key("search-machines"), &s.devices.query).Grow(1).MinWidth(0).Label(T("搜索机器")).Placeholder(T("搜索名称、地址、备注"))
-		ui.Segmented(c.Key("device-filter"), &s.devices.filter, T("全部"), T("在线"), T("离线")).Label(T("按状态筛选"))
-	})
 	list := s.devices.visible(s.machines)
 	if len(list) == 0 && len(s.machines) > 0 {
 		muted(c, T("没有符合条件的机器"))
 	}
 	if len(list) > 0 {
-		columns := 3
-		if s.compact {
-			columns = 2
-		}
-		ui.Grid(c).FillWidth().Columns(columns).Gap(12).Children(func() {
-			for _, m := range list {
-				s.deviceCard(c, m, false)
+		deviceList(c, func() {
+			for i, m := range list {
+				if i > 0 {
+					line(c)
+				}
+				s.deviceRow(c, m)
 			}
 		})
 	}
 	if len(s.relations.Incoming) > 0 {
-		card(c, func() {
-			title(c, T("只能访问本机"))
+		ui.Column(c).Gap(3).Padding(8, 0, 0, 0).Children(func() {
+			ui.Text(c, T("只能访问本机")).FontSize(14).FontWeight(650)
 			muted(c, T("它们可以访问本机，但不在你的机器列表里"))
-			for _, v := range s.relations.Incoming {
-				line(c)
+		})
+		deviceList(c, func() {
+			for i, v := range s.relations.Incoming {
+				if i > 0 {
+					line(c)
+				}
 				name, details := deviceVisitor(v)
-				row(c, func() {
-					group(c, func() { body(c, name); muted(c, details) })
+				ui.Row(c).FillWidth().Padding(10, 14).Gap(8).AlignItems(ui.Center).Children(func() {
+					group(c, func() { ui.Text(c, name).FontWeight(600); muted(c, details) })
 					id := v.Token + "-" + v.IP
 					s.copy(c, "visitor-copy-"+id, T("复制名称"), name)
-					s.btn(c, "visitor-"+id, T("管理"), "quiet", func() { s.goPage("access") })
+					s.btn(c, "visitor-"+id, T("管理访问权限"), "quiet", func() { s.goPage("access") })
 				})
 			}
 		})
+	}
+}
+
+func deviceList(c *ui.Context, draw func()) {
+	t := c.Theme()
+	ui.Column(c).FillWidth().Shrink(0).Background(t.Surface).Border(1, t.Border).Radius(10).Clip().Children(draw)
+}
+
+func deviceColor(t *ui.Theme, m Machine) ui.Color {
+	switch m.State {
+	case "online":
+		return t.Success
+	case "error":
+		return t.Danger
+	}
+	return t.TextMuted
+}
+
+// deviceRow 每台机器一行，各列对齐，方便扫读。窄窗口里地址并入备注那一行。
+func (s *nativeApp) deviceRow(c *ui.Context, m Machine) {
+	t := c.Theme()
+	name, detail := deviceLabels(m)
+	relation := s.deviceRelation(m.Name)
+	r := ui.ButtonBase(c.Key("machine-"+m.Name)).FillWidth().Height(60).Padding(0, 10, 0, 14).Gap(12).AlignItems(ui.Center).Justify(ui.Start).Label(name).Cursor(ui.CursorPointer).FocusRingOffset(-2).Disabled(s.busy)
+	if r.Pressed() {
+		r.Background(t.SurfacePressed)
+	} else if r.Hovered() {
+		r.Background(t.SurfaceHover)
+	}
+	menu := func(menu *ui.Menu) { s.deviceMenu(c, menu, m, relation) }
+	r.ContextMenu(menu)
+	r.Children(func() {
+		icon := osIcons[m.OS]
+		if icon == nil {
+			icon = pageIcons["machines"]
+		}
+		iconTile(c, icon, 36)
+		ui.Column(c).Grow(1).Basis(0).MinWidth(0).Gap(3).Children(func() {
+			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, name).MinWidth(0).FontWeight(650).SingleLine().Tooltip(name)
+				if deviceUpgradeAvailable(m, s.overview.CLIVersion) {
+					if chip(c, "upgrade-"+m.Name, T("可升级")).Tooltip(T("升级到 %s", s.overview.CLIVersion)).Clicked() {
+						s.upgradeDevice(m)
+					}
+				}
+			})
+			parts := []string{}
+			if detail != m.Addr {
+				parts = append(parts, detail) // 用 IP 登记的机器在这里显示电脑名
+			}
+			if m.Remark != "" {
+				parts = append(parts, m.Remark)
+			}
+			if s.compact {
+				parts = append(parts, m.Addr)
+			} else {
+				parts = append(parts, strings.TrimSpace(deviceOS(m)+" "+m.Version))
+			}
+			note := strings.Join(slices.DeleteFunc(parts, func(p string) bool { return p == "" }), " · ")
+			ui.Text(c, note).FillWidth().SingleLine().FontSize(12).TextColor(t.TextMuted).Tooltip(note)
+		})
+		if !s.compact {
+			ui.Text(c, m.Addr).Width(165).Shrink(0).SingleLine().Font(monoFont).FontSize(12).TextColor(t.TextMuted).Tooltip(m.Addr)
+		}
+		ui.Row(c).Width(122).Shrink(0).Gap(6).AlignItems(ui.Center).Tooltip(deviceRelationText(relation)).Children(func() {
+			icon := iconOut
+			if relation.Kind == relationBoth {
+				icon = iconBoth
+			}
+			ui.Icon(c, icon).Size(14, 14).Shrink(0).TextColor(t.TextMuted)
+			ui.Text(c, deviceRelationLabel(relation)).MinWidth(0).FontSize(12).TextColor(t.TextMuted).SingleLine()
+		})
+		ui.Row(c).Width(104).Shrink(0).Children(func() {
+			if m.Jobs > 0 && chip(c, "jobs-"+m.Name, T("%d 个任务运行中", m.Jobs)).Clicked() {
+				s.goPage("jobs")
+			}
+		})
+		ui.Row(c).Width(76).Shrink(0).Gap(6).AlignItems(ui.Center).Children(func() {
+			color := deviceColor(t, m)
+			ui.Box(c).Size(7, 7).Shrink(0).Radius(4).Background(color)
+			ui.Text(c, deviceStatus(m)).MinWidth(0).FontSize(12).FontWeight(500).TextColor(color).SingleLine().Tooltip(cmp.Or(m.Error, deviceStatus(m)))
+		})
+		more := ui.ButtonBase(c.Key("more-"+m.Name)).Size(30, 30).Shrink(0).Radius(7).Label(T("%s 的更多操作", name)).Disabled(s.busy)
+		if more.Hovered() {
+			more.Background(t.SurfacePressed)
+		}
+		more.Children(func() { ui.Icon(c, iconMore).Size(18, 18).TextColor(t.TextMuted) })
+		more.Menu(menu)
+	})
+	if r.Clicked() {
+		s.machineDrawer(m.Name)
 	}
 }
 
@@ -273,63 +365,33 @@ func deviceTile(c *ui.Context, id, label string) ui.Element {
 	tile := ui.ButtonBase(c.Key(id)).Column().AlignItems(ui.Stretch).Justify(ui.Start).Clip().Label(label).MinWidth(0).Padding(12).Gap(6).Radius(10).Cursor(ui.CursorPointer)
 	bg, border := t.Surface, t.Border
 	if tile.Hovered() || tile.FocusVisible() {
-		bg, border = t.Surface.Mix(t.Accent, .045), t.Accent
+		bg, border = t.SurfaceHover, t.TextMuted
 	}
 	if tile.Pressed() {
-		bg = t.Surface.Mix(t.Accent, .12)
+		bg = t.SurfacePressed
 	}
 	return tile.Background(bg).Border(1, border)
 }
 
-func (s *nativeApp) deviceCard(c *ui.Context, m Machine, small bool) {
+// mapNode 是关系图里的一台机器。
+func (s *nativeApp) mapNode(c *ui.Context, m Machine) {
+	t := c.Theme()
 	name, details := deviceLabels(m)
 	relation := s.deviceRelation(m.Name)
-	tile := deviceTile(c, "machine-"+m.Name, name).Tooltip(deviceRelationText(relation)).Disabled(s.busy)
-	if small {
-		tile.Height(mapNodeHeight).Padding(10, 12).FillWidth()
-	}
+	tile := deviceTile(c, "machine-"+m.Name, name).FillWidth().Height(mapNodeHeight).Padding(10, 12).Tooltip(deviceRelationText(relation)).Disabled(s.busy)
 	tile.ContextMenu(func(menu *ui.Menu) { s.deviceMenu(c, menu, m, relation) })
 	tile.Children(func() {
 		row(c, func() {
-			col := c.Theme().TextMuted
-			if m.State == "online" {
-				col = c.Theme().Success
-			} else if m.State == "error" {
-				col = c.Theme().Danger
-			}
-			ui.Box(c).Size(8, 8).Radius(4).Background(col).Tooltip(deviceStatus(m))
+			ui.Box(c).Size(8, 8).Shrink(0).Radius(4).Background(deviceColor(t, m)).Tooltip(deviceStatus(m))
 			ui.Text(c, name).Grow(1).MinWidth(0).FontWeight(600).SingleLine().Tooltip(name)
-			if small && relation.Kind == relationUnknown {
-				ui.Text(c, T("反向未确认")).TextColor(c.Theme().TextMuted).FontSize(11)
-			} else if m.Jobs > 0 && !small {
-				badge(c, T("%d 个任务", m.Jobs), true)
+			if relation.Kind == relationUnknown {
+				ui.Text(c, T("反向未确认")).TextColor(t.TextMuted).FontSize(11)
 			}
 		})
-		if small && name == m.Name {
+		if name == m.Name {
 			details = cmp.Or(m.Remark, details)
 		}
-		ui.Text(c, details).FillWidth().SingleLine().Tooltip(details).TextColor(c.Theme().TextMuted).FontSize(13)
-		if small {
-			return
-		}
-		if m.Remark != "" {
-			ui.Text(c, m.Remark).FillWidth().SingleLine().Tooltip(m.Remark).FontSize(13)
-		}
-		ui.Row(c).FillWidth().Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
-			if m.OS != "" {
-				muted(c, deviceOS(m))
-			}
-			status := deviceStatus(m)
-			if deviceUpgradeAvailable(m, s.overview.CLIVersion) {
-				status = T("%s 可升级", m.Version)
-			} else if m.State == "online" && m.Version != "" {
-				status = m.Version
-			}
-			badge(c, status, m.State == "online")
-			if relation.Kind != relationUnknown {
-				badge(c, deviceRelationLabel(relation), relation.Kind == relationBoth)
-			}
-		})
+		ui.Text(c, details).FillWidth().SingleLine().Tooltip(details).TextColor(t.TextMuted).FontSize(13)
 	})
 	if tile.Clicked() {
 		s.machineDrawer(m.Name)
@@ -358,7 +420,7 @@ func deviceLane(c *ui.Context, edges []deviceEdge, incoming bool, w, h float32) 
 				col = t.Success
 			}
 			if incoming {
-				col = ui.Hex("#508ad5")
+				col = t.Warning
 			}
 			offset := float32(i) - float32(len(edges)-1)/2
 			from := r.Y + r.H/2 + offset*min(float32(13), float32(54)/float32(max(1, len(edges)-1)))
@@ -384,7 +446,6 @@ func deviceLane(c *ui.Context, edges []deviceEdge, incoming bool, w, h float32) 
 }
 
 func (s *nativeApp) deviceMap(c *ui.Context) {
-	muted(c, T("箭头指向被访问的一方"))
 	incoming := s.relations.Incoming
 	left := make([]deviceEdge, len(incoming))
 	for i, v := range incoming {
@@ -445,15 +506,39 @@ func (s *nativeApp) deviceMap(c *ui.Context) {
 				muted(c, T("还没有机器"))
 			}
 			for _, m := range machines {
-				s.deviceCard(c, m, true)
+				s.mapNode(c, m)
 			}
 		})
 	})
-	ui.Row(c).FillWidth().Gap(10).Wrap().Children(func() {
-		badge(c, T("双向"), true)
-		muted(c, T("仅本机可以访问"))
-		muted(c, T("只能访问本机"))
-		muted(c, T("虚线：当前离线或还没有访问过"))
+	mapLegend(c)
+}
+
+// mapLegend 用和图中一样的线条说明含义。
+func mapLegend(c *ui.Context) {
+	t := c.Theme()
+	item := func(label string, color ui.Color, both, dash bool) {
+		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+			ui.Box(c).Size(34, 12).Draw(func(p *ui.Painter, r ui.Rect) {
+				y, from, to := r.Y+r.H/2, r.X+1, r.X+r.W-1
+				path := (&ui.Path{}).MoveTo(from, y).LineTo(to, y)
+				if dash {
+					p.StrokePath(path.Dash(0, 4, 4), 1.5, color)
+					return
+				}
+				p.StrokePath(path, 1.5, color)
+				p.StrokePath((&ui.Path{}).MoveTo(to-6, y-4).LineTo(to, y).LineTo(to-6, y+4), 1.5, color)
+				if both {
+					p.StrokePath((&ui.Path{}).MoveTo(from+6, y-4).LineTo(from, y).LineTo(from+6, y+4), 1.5, color)
+				}
+			})
+			ui.Text(c, label).FontSize(12).TextColor(t.TextMuted).SingleLine()
+		})
+	}
+	ui.Row(c).FillWidth().Gap(20).Wrap().Padding(8, 0).Children(func() {
+		item(T("互相可访问"), t.Success, true, false)
+		item(T("仅本机可访问它"), t.TextMuted, false, false)
+		item(T("只能访问本机"), t.Warning, false, false)
+		item(T("离线或还没有访问过"), t.TextMuted, false, true)
 	})
 }
 
@@ -616,7 +701,7 @@ func (s *nativeApp) machineDrawer(name string) {
 		}
 		relation := s.deviceRelation(name)
 		row(c, func() {
-			badge(c, deviceStatus(m), m.State == "online")
+			statusBadge(c, deviceStatus(m), deviceColor(c.Theme(), m))
 			if m.CheckedAt > 0 {
 				muted(c, T("%s 检查", time.UnixMilli(m.CheckedAt).Format("15:04:05")))
 			}

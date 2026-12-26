@@ -67,7 +67,7 @@ func (s *shell) open(page string) {
 		Title: "agent-cli-x", Content: ui.View(v.view),
 		Width: 1120, Height: 740, MinWidth: 860, MinHeight: 560,
 		StateKey:        "main",
-		BackgroundColor: "light-dark(#f4f5f4, #131514)",
+		BackgroundColor: "light-dark(#f6f6f5, #161817)",
 	})
 	s.win = w
 	v.post = func(fn func()) {

@@ -303,6 +303,10 @@ func (s *nativeApp) historyPage(c *ui.Context) {
 		muted(c, T("正在读取…"))
 		return
 	}
+	if len(h.jobs.Jobs) == 0 && h.selected.ID == "" {
+		empty(c, pageIcons["jobs"], T("没有任务"), T("让 AI 助手把构建、测试等耗时命令放到后台执行，进度和结果会出现在这里。"), nil)
+		return
+	}
 	_, height := c.Size()
 	listHeight := max(float32(260), height-225)
 	ui.Row(c).FillWidth().AlignItems(ui.Start).Gap(12).Children(func() {
@@ -313,8 +317,7 @@ func (s *nativeApp) historyPage(c *ui.Context) {
 		ui.Column(c).Width(width).Shrink(0).Children(func() {
 			card(c, func() {
 				if len(jobs) == 0 {
-					title(c, T("没有任务"))
-					muted(c, T("让 AI 助手把构建、测试等耗时命令放到后台执行，进度和结果会出现在这里。"))
+					muted(c, T("没有符合条件的任务"))
 					return
 				}
 				h.taskList.Key = func(i int) any { return [2]string{jobs[i].Peer, jobs[i].ID} }
@@ -358,6 +361,16 @@ func historyStatus(j Job) string {
 	return T("失败 %d", *j.Code)
 }
 
+func historyColor(t *ui.Theme, j Job) ui.Color {
+	switch {
+	case j.Status == "running":
+		return t.Success
+	case jobFailed(j):
+		return t.Danger
+	}
+	return t.TextMuted
+}
+
 func historyTime(stamp string) (day, clock string) {
 	ts, err := time.Parse(time.RFC3339, stamp)
 	if err != nil {
@@ -389,7 +402,7 @@ func historyElapsed(j Job) string {
 
 func (s *nativeApp) taskRow(c *ui.Context, j Job) {
 	day, clock := historyTime(j.Started)
-	rowButton := ui.ButtonBase(c).Column().FillWidth().Padding(9).Radius(8).Gap(6).Label(j.Peer + " " + j.ID)
+	rowButton := ui.ButtonBase(c).Column().AlignItems(ui.Stretch).FillWidth().Padding(9, 10).Radius(8).Gap(6).Label(j.Peer + " " + j.ID)
 	if sameTask(j, s.history.selected) {
 		rowButton.Background(c.Theme().Surface.Mix(c.Theme().Accent, 0.12))
 	} else if rowButton.Hovered() {
@@ -397,10 +410,10 @@ func (s *nativeApp) taskRow(c *ui.Context, j Job) {
 	}
 	rowButton.Children(func() {
 		row(c, func() {
-			badge(c, historyStatus(j), j.Status == "running")
-			ui.Text(c, j.Peer).Grow(1).MinWidth(0).SingleLine().Tooltip(j.Peer).Bold()
+			ui.Text(c, j.Peer).Grow(1).MinWidth(0).SingleLine().Tooltip(j.Peer).FontWeight(600)
+			statusBadge(c, historyStatus(j), historyColor(c.Theme(), j))
 		})
-		ui.Text(c, strings.Join(strings.Fields(j.Cmd), " ")).FontSize(13).SingleLine().Tooltip(j.Cmd)
+		ui.Text(c, strings.Join(strings.Fields(j.Cmd), " ")).Font(monoFont).FontSize(12).SingleLine().Tooltip(j.Cmd)
 		muted(c, strings.TrimSpace(day+" "+clock+"  "+historyElapsed(j)))
 	})
 	if rowButton.Clicked() {
@@ -436,12 +449,12 @@ func (s *nativeApp) taskOutput(c *ui.Context, height float32) {
 	j := h.selected
 	row(c, func() {
 		ui.Text(c, j.Peer).Grow(1).MinWidth(0).SingleLine().Tooltip(j.Peer).Bold()
-		badge(c, historyStatus(j), j.Status == "running")
+		statusBadge(c, historyStatus(j), historyColor(c.Theme(), j))
 		if j.Status == "running" {
 			s.btn(c, "stop-job", T("终止"), "danger", func() { s.stopTask(j) })
 		}
 	})
-	ui.Text(c, j.Cmd).FontSize(13).MaxLines(2).Tooltip(j.Cmd).Selectable()
+	ui.Text(c, j.Cmd).Font(monoFont).FontSize(13).MaxLines(2).Tooltip(j.Cmd).Selectable()
 	ui.Row(c).FillWidth().Gap(4).Wrap().Children(func() {
 		s.copy(c, "copy-command", T("复制命令"), j.Cmd)
 		s.copy(c, "copy-id", T("复制任务 ID"), j.ID)
@@ -462,15 +475,15 @@ func (s *nativeApp) taskOutput(c *ui.Context, height float32) {
 	}
 	if h.log.lostBytes > 0 {
 		muted(c, T("已省略 %d 行，合计 %d 字节。查看完整日志", h.log.lostLines, h.log.lostBytes))
-		ui.Text(c, fmt.Sprintf("agent-cli-x job logs %s %s --full", j.Peer, j.ID)).FontSize(12).Selectable()
+		ui.Text(c, fmt.Sprintf("agent-cli-x job logs %s %s --full", j.Peer, j.ID)).Font(monoFont).FontSize(12).Selectable()
 	}
 	// A virtualized list can build its rows after another list handles a
 	// click. Keep this frame's length, keys and text on the same snapshot.
 	lines, offset := h.log.lines, h.log.lostLines
 	h.outputList.Key = func(i int) any { return offset + int64(i) }
 	ui.List(c.Key("output-list"), &h.outputList, len(lines), func(i int) {
-		ui.Text(c, lines[i]).FontSize(13).MinHeight(17).FillWidth().Selectable()
-	}).FillWidth().Height(max(float32(150), height-105)).Padding(10).Radius(8).Border(1, c.Theme().Border)
+		ui.Text(c, lines[i]).Font(monoFont).FontSize(12).MinHeight(17).FillWidth().Selectable()
+	}).FillWidth().Height(max(float32(150), height-105)).Padding(10).Radius(8).Background(c.Theme().Background).Border(1, c.Theme().Border)
 }
 
 func activityOp(op string) string {
@@ -569,10 +582,13 @@ func (s *nativeApp) activityPage(c *ui.Context) {
 			indexes = append(indexes, i)
 		}
 	}
+	if len(h.activity) == 0 {
+		empty(c, pageIcons["activity"], T("没有记录"), T("其他机器访问本机后，每次操作都会记录在这里，文件改动可以撤销。"), nil)
+		return
+	}
 	card(c, func() {
 		if len(indexes) == 0 {
-			title(c, T("没有记录"))
-			muted(c, T("其他机器访问本机后，每次操作都会记录在这里，文件改动可以撤销。"))
+			muted(c, T("没有符合条件的记录"))
 			return
 		}
 		_, height := c.Size()

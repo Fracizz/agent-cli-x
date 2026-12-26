@@ -199,13 +199,10 @@ type updateView struct {
 }
 
 func (u *updateView) view(c *ui.Context) {
-	theme := *c.Theme()
-	theme.Accent = ui.Hex("#0b7d4e")
-	if theme.Dark {
-		theme.Accent = ui.Hex("#34d389")
-	}
+	theme := *desktopTheme(c.Theme().Dark)
+	theme.Accent = theme.Success
 	theme.InactiveAccent = theme.Accent
-	ui.Themed(c, &theme).Fill().Children(func() { u.content(c) })
+	ui.Themed(c, &theme).Fill().Background(theme.Background).Children(func() { u.content(c) })
 }
 
 func (u *updateView) content(c *ui.Context) {

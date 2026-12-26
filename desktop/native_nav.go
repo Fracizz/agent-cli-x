@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"github.com/egoist/mygo/ui"
 	"time"
 )
@@ -19,15 +20,49 @@ var pageIcons = map[string]*ui.SVG{
 	"settings": navIcon("M4 7h10M18 7h2M4 17h2M10 17h10M14 4.5v5M6 14.5v5"),
 }
 
+var osIcons = map[string]*ui.SVG{
+	"windows": navIcon("M4 5.5l7-1v7H4zM13 4.2l7-1v8.3h-7zM4 13.5h7v7l-7-1zM13 13.5h7v8.3l-7-1z"),
+	"linux":   navIcon("M4 4h16v6H4zM4 14h16v6H4zM8 7v.01M8 17v.01M12 7h4M12 17h4"),
+	"macos":   navIcon("M5 5h14v10H5zM2.5 19h19"),
+}
+
+var (
+	iconBoth = navIcon("M4 9h15M15 5l4 4-4 4M20 16H5M9 12l-4 4 4 4")
+	iconOut  = navIcon("M4 12h15M14 7l5 5-5 5")
+	iconMore = navIcon("M5 12v.01M12 12v.01M19 12v.01")
+)
+
 type navItem struct{ id, label string }
 
 func navPages() []navItem {
 	return []navItem{
-		{"machines", T("机器")}, {"jobs", T("任务")}, {"activity", T("活动")}, {"access", T("访问权限")}, {"hub", "Hub"}, {"health", T("健康")}, {"settings", T("设置")},
+		{"machines", T("机器")}, {"jobs", T("任务")}, {"access", T("访问权限")}, {"activity", T("活动")}, {"hub", "Hub"}, {"health", T("健康")}, {"settings", T("设置")},
 	}
 }
 
-var dayColors, nightColors = desktopTheme(false), desktopTheme(true)
+func pageHint(page string) string {
+	switch page {
+	case "machines":
+		return T("AI 助手可以操作的电脑和服务器")
+	case "jobs":
+		return T("AI 助手放到后台执行的命令")
+	case "access":
+		return T("谁可以访问本机，以及开放了哪些目录")
+	case "activity":
+		return T("其他机器在本机上做过什么")
+	case "hub":
+		return T("机器换了 IP 或不在同一网络时，用它互相找到")
+	case "health":
+		return T("其他机器能否正常访问本机")
+	}
+	return T("语言、外观、通知和 AI 助手技能")
+}
+
+var (
+	dayColors, nightColors   = desktopTheme(false), desktopTheme(true)
+	daySidebar, nightSidebar = sidebarTheme(false), sidebarTheme(true)
+	daySwitch, nightSwitch   = switchTheme(false), switchTheme(true)
+)
 var desktopLogo, _ = ui.DecodeBitmap(updateIcon)
 
 func (s *nativeApp) view(c *ui.Context) {
@@ -40,7 +75,9 @@ func (s *nativeApp) view(c *ui.Context) {
 	case "light":
 		dark = false
 	}
+	side := daySidebar
 	if dark {
+		side = nightSidebar
 		c.SetTheme(nightColors)
 	} else {
 		c.SetTheme(dayColors)
@@ -56,60 +93,7 @@ func (s *nativeApp) view(c *ui.Context) {
 	heading := ""
 	pages := navPages()
 	ui.Row(c).Fill().Background(t.Background).Children(func() {
-		ui.Column(c).Width(width).FillHeight().Padding(17, 11, 13, 11).Gap(4).Background(t.Background.Mix(t.Success, 0.045)).Border(1, t.Border).BorderWidth(0, 1, 0, 0).Children(func() {
-			ui.Row(c).Gap(9).Padding(4, 8, 15, 8).AlignItems(ui.Center).Children(func() {
-				ui.Image(c, desktopLogo).Size(30, 30)
-				ui.Text(c, "Agent CLI X").SingleLine().FontSize(16).Bold()
-			})
-			for _, p := range pages {
-				b := ui.ButtonBase(c.Key("nav-"+p.id)).FillWidth().Height(39).Padding(0, 9).Gap(7).Radius(8).AlignItems(ui.Center).Justify(ui.Start).Label(p.label).Disabled(s.busy)
-				if b.Clicked() {
-					s.goPage(p.id)
-				}
-				col := t.TextMuted
-				if p.id == s.page {
-					b.Background(t.Surface).Border(1, t.Border)
-					col = t.Success
-				} else if b.Hovered() {
-					b.Background(t.SurfaceHover)
-				}
-				b.Children(func() {
-					ui.Icon(c, pageIcons[p.id]).Size(18, 18).TextColor(col)
-					ui.Text(c, p.label).FontWeight(550).TextColor(col).SingleLine()
-					if p.id == "machines" && len(s.machines) > 0 {
-						online := 0
-						for _, m := range s.machines {
-							if m.State == "online" {
-								online++
-							}
-						}
-						spacer(c)
-						ui.Textf(c, "%d/%d", online, len(s.machines)).FontSize(12).TextColor(t.TextMuted).SingleLine()
-					}
-				})
-			}
-			spacer(c)
-			if s.update != "" {
-				s.btn(c, "update", T("更新到 %s", s.update), "primary", s.updateDialog)
-			}
-			b := ui.ButtonBase(c.Key("local")).FillWidth().Padding(10).Radius(10).Background(t.Surface).Label(T("查看本机健康状况"))
-			b.Children(func() {
-				name := str(asMap(s.overview.Self)["node_name"])
-				if name == "" {
-					name = s.overview.Hostname
-				}
-				if name == "" {
-					name = T("本机")
-				}
-				group(c, func() {
-					ui.Text(c, name).SingleLine().Bold()
-					ui.Text(c, s.healthSummary()).FontSize(12).TextColor(t.TextMuted).MaxLines(2)
-				})
-			})
-			if b.Clicked() {
-				s.goPage("health")
-			}
-		})
+		ui.Themed(c, side).FillHeight().Shrink(0).Children(func() { s.sidebar(c, pages, width) })
 		for _, p := range pages {
 			if s.page == p.id {
 				heading = p.label
@@ -131,9 +115,14 @@ func (s *nativeApp) view(c *ui.Context) {
 			content = s.settingsPage
 		}
 		ui.Column(c).Grow(1).MinWidth(0).FillHeight().Children(func() {
-			ui.Row(c).FillWidth().Height(74).Padding(0, pad).Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, heading).FontSize(22).Bold().SingleLine()
-				spacer(c)
+			ui.Row(c).FillWidth().Height(80).Padding(0, pad).Gap(8).AlignItems(ui.Center).Children(func() {
+				ui.Column(c).Grow(1).MinWidth(0).Gap(3).Children(func() {
+					ui.Text(c, heading).FontSize(20).FontWeight(650).SingleLine()
+					if !s.compact {
+						hint := pageHint(s.page)
+						ui.Text(c, hint).FillWidth().FontSize(13).TextColor(t.TextMuted).SingleLine().Tooltip(hint)
+					}
+				})
 				if s.busy {
 					muted(c, T("处理中…"))
 				}
@@ -173,5 +162,86 @@ func (s *nativeApp) view(c *ui.Context) {
 	if left := time.Until(s.until); left > 0 && s.notice != "" {
 		ui.Column(c).Absolute().Right(22).Bottom(20).MaxWidth(w-260).Background(t.Text).Padding(12, 16).Radius(10).Children(func() { ui.Text(c, s.notice).MaxLines(5).TextColor(t.Surface).Selectable() })
 		c.After(left)
+	}
+}
+
+func (s *nativeApp) sidebar(c *ui.Context, pages []navItem, width float32) {
+	t := c.Theme()
+	ui.Column(c).Width(width).FillHeight().Padding(16, 10, 12, 10).Gap(2).Background(t.Background).Border(1, t.Border).BorderWidth(0, 1, 0, 0).Children(func() {
+		ui.Row(c).Gap(10).Padding(2, 8, 4, 8).AlignItems(ui.Center).Children(func() {
+			ui.Image(c, desktopLogo).Size(28, 28)
+			ui.Text(c, "Agent CLI X").SingleLine().FontSize(15).FontWeight(650).TextColor(t.Text)
+		})
+		for _, p := range pages {
+			section := ""
+			switch p.id {
+			case "machines":
+				section = T("远程机器")
+			case "access":
+				section = T("本机")
+			case "settings":
+				spacer(c)
+			}
+			if section != "" {
+				ui.Text(c, section).FontSize(12).TextColor(t.TextMuted).Padding(12, 10, 4, 10).SingleLine()
+			}
+			s.navButton(c, p)
+		}
+		if s.update != "" {
+			s.btn(c, "update", T("更新到 %s", s.update), "primary", s.updateDialog)
+		}
+		s.localStatus(c)
+	})
+}
+
+func (s *nativeApp) navButton(c *ui.Context, p navItem) {
+	t := c.Theme()
+	b := ui.ButtonBase(c.Key("nav-"+p.id)).FillWidth().Height(36).Shrink(0).Padding(0, 10).Gap(10).Radius(7).AlignItems(ui.Center).Justify(ui.Start).Label(p.label).Disabled(s.busy)
+	if b.Clicked() {
+		s.goPage(p.id)
+	}
+	text, icon, weight := t.TextMuted, t.TextMuted, 450
+	switch {
+	case p.id == s.page:
+		text, icon, weight = t.Text, t.Success, 600
+		b.Background(t.Background.Mix(t.Text, .12))
+	case b.Hovered():
+		text, icon = t.Text, t.Text
+		b.Background(t.SurfaceHover)
+	}
+	b.Children(func() {
+		ui.Icon(c, pageIcons[p.id]).Size(17, 17).TextColor(icon)
+		ui.Text(c, p.label).FontWeight(weight).TextColor(text).SingleLine()
+		if p.id != "jobs" {
+			return
+		}
+		running := 0
+		for _, m := range s.machines {
+			running += m.Jobs
+		}
+		if running > 0 {
+			spacer(c)
+			ui.Textf(c, "%d", running).FontSize(12).TextColor(text).SingleLine().Tooltip(T("%d 个正在运行", running))
+		}
+	})
+}
+
+// localStatus 始终显示本机能否被访问，点击进入健康页。
+func (s *nativeApp) localStatus(c *ui.Context) {
+	t := c.Theme()
+	b := ui.ButtonBase(c.Key("local")).FillWidth().Shrink(0).Margin(6, 0, 0, 0).Padding(9, 10).Gap(10).Radius(8).AlignItems(ui.Center).Border(1, t.Background.Mix(t.Text, .14)).Label(T("查看本机健康状况"))
+	if b.Hovered() {
+		b.Background(t.SurfaceHover)
+	}
+	b.Children(func() {
+		ui.Box(c).Size(8, 8).Radius(4).Shrink(0).Background(s.healthColor(t))
+		name := cmp.Or(str(asMap(s.overview.Self)["node_name"]), s.overview.Hostname, T("本机"))
+		group(c, func() {
+			ui.Text(c, name).FillWidth().SingleLine().FontWeight(600).TextColor(t.Text).Tooltip(name)
+			ui.Text(c, s.healthSummary()).FontSize(12).TextColor(t.TextMuted).MaxLines(2)
+		})
+	})
+	if b.Clicked() {
+		s.goPage("health")
 	}
 }

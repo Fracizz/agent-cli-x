@@ -24,21 +24,19 @@ func (s *nativeApp) settingsPage(c *ui.Context) {
 			s.saveDesktopSettings(opts, nil)
 		})
 		line(c)
-		s.toggle(c, "notify", T("系统通知"), o.Settings.Notify, false, func(v bool) {
+		s.toggle(c, "notify", T("系统通知"), T("机器掉线、恢复，以及后台任务结束时提醒"), o.Settings.Notify, false, func(v bool) {
 			opts := o.Settings
 			opts.Notify = v
 			s.saveDesktopSettings(opts, nil)
 		})
-		muted(c, T("机器掉线、恢复，以及后台任务结束时提醒"))
 		if o.CLIPath != "" && s.boot != "unsupported" {
 			line(c)
 			s.bootSettings(c)
 		}
 		line(c)
-		s.toggle(c, "open-login", T("登录后自动打开"), o.OpenAtLogin, false, func(v bool) {
+		s.toggle(c, "open-login", T("登录后自动打开"), T("在托盘中运行，持续关注机器状态"), o.OpenAtLogin, false, func(v bool) {
 			s.run(func() error { return s.d.SetOpenAtLogin(v) }, func() { s.overview.OpenAtLogin = v; s.reload() })
 		})
-		muted(c, T("在托盘中运行，持续关注机器状态"))
 	})
 
 	card(c, func() {
@@ -152,15 +150,17 @@ func (s *nativeApp) bootSettings(c *ui.Context) {
 		})
 	}
 	repair := s.boot == "misconfigured"
-	s.toggle(c, "boot", label, repair || s.boot == "enabled", false, set)
+	hint := T("重启后无需登录即可连接。仅修改计划任务，不调整防火墙。")
+	if repair {
+		hint = ""
+	}
+	s.toggle(c, "boot", label, hint, repair || s.boot == "enabled", false, set)
 	if repair {
 		row(c, func() {
 			muted(c, T("自启任务需要修复"))
 			spacer(c)
 			s.btn(c, "repair-boot", T("修复"), "", func() { set(true) })
 		})
-	} else {
-		muted(c, T("重启后无需登录即可连接。仅修改计划任务，不调整防火墙。"))
 	}
 }
 
