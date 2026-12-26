@@ -14,7 +14,7 @@ on:
         required: true
         type: string
       intel_only:
-        description: Build only the Intel Mac archive if its macos-latest job is also blocked
+        description: Build only the Intel Mac archive if its release job is also blocked
         type: boolean
         default: false
 

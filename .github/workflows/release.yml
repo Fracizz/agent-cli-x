@@ -34,11 +34,11 @@ jobs:
           - os: ubuntu-24.04
             target: aarch64-unknown-linux-musl
             archive: agent-cli-x-${{ github.ref_name }}-aarch64-linux-musl.tar.gz
-          # Apple 芯片与 Intel Mac；x86_64 在同一 arm64 runner 上交叉编译
+          # Intel 版用 Intel runner 原生构建，不受 macos-latest（arm64）排队影响
           - os: macos-latest
             target: aarch64-apple-darwin
             archive: agent-cli-x-${{ github.ref_name }}-aarch64-macos.tar.gz
-          - os: macos-latest
+          - os: macos-15-intel
             target: x86_64-apple-darwin
             archive: agent-cli-x-${{ github.ref_name }}-x86_64-macos.tar.gz
           - os: windows-latest
