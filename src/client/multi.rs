@@ -4,10 +4,8 @@ use super::output::{self, emit, HeadTail};
 use super::Client;
 use crate::config;
 use crate::error::{AppError, Result};
-use crate::{http, util};
+use crate::http;
 use serde_json::{json, Value};
-use std::fs;
-use std::io::Write;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -84,7 +82,8 @@ struct ExecResult {
     chunks: Vec<(bool, String)>,
     omitted: usize,
     omitted_bytes: usize,
-    log: Option<std::path::PathBuf>,
+    log: Option<String>,
+    log_error: Option<String>,
     error: Option<AppError>,
     ms: u64,
 }
@@ -110,36 +109,24 @@ struct Capture {
     ht: HeadTail,
     chunks: Vec<(bool, String)>,
     full: bool,
-    kept: usize,
-    omitted: usize,
-    omitted_bytes: usize,
+    budget: output::FullBudget,
 }
 
 impl Capture {
-    fn new(full: bool) -> Self {
+    fn new(full: bool, smart: bool) -> Self {
         Self {
-            ht: HeadTail::new(output::PER_PEER),
+            ht: HeadTail::with_smart(output::PER_PEER, smart),
             chunks: Vec::new(),
             full,
-            kept: 0,
-            omitted: 0,
-            omitted_bytes: 0,
+            budget: output::FullBudget::default(),
         }
     }
 
     fn feed(&mut self, err: bool, text: &str) {
         if self.full {
-            // --full explicitly increases the budget, but one slow peer cannot consume unbounded memory.
-            let room = MEM_CAP.saturating_sub(self.kept);
-            let mut n = text.len().min(room);
-            while !text.is_char_boundary(n) {
-                n -= 1;
-            }
-            self.kept += n;
-            self.omitted_bytes += text.len() - n;
-            self.omitted += text[n..].matches('\n').count();
-            if n > 0 {
-                self.chunks.push((err, text[..n].to_string()));
+            let keep = self.budget.take(text, MEM_CAP);
+            if !keep.is_empty() {
+                self.chunks.push((err, keep.to_owned()));
             }
         } else {
             self.ht
@@ -150,14 +137,23 @@ impl Capture {
     fn finish(mut self) -> (Vec<(bool, String)>, usize, usize) {
         if !self.full {
             self.chunks.extend(self.ht.finish());
-            self.omitted += self.ht.omitted;
-            self.omitted_bytes += self.ht.omitted_bytes;
+            return (self.chunks, self.ht.omitted, self.ht.omitted_bytes);
         }
-        (self.chunks, self.omitted, self.omitted_bytes)
+        (
+            self.chunks,
+            self.budget.omitted_lines,
+            self.budget.omitted_bytes,
+        )
     }
 }
 
-fn exec_one(peer: &str, body: &Value, read_timeout: Duration, full: bool) -> ExecResult {
+fn exec_one(
+    peer: &str,
+    body: &Value,
+    read_timeout: Duration,
+    full: bool,
+    smart: bool,
+) -> ExecResult {
     let started = Instant::now();
     let mut r = ExecResult {
         peer: peer.to_string(),
@@ -166,18 +162,12 @@ fn exec_one(peer: &str, body: &Value, read_timeout: Duration, full: bool) -> Exe
         omitted: 0,
         omitted_bytes: 0,
         log: None,
+        log_error: None,
         error: None,
         ms: 0,
     };
-    let dir = config::home_dir().join("logs");
-    let _ = fs::create_dir_all(&dir);
-    let log_path = dir.join(format!(
-        "{}-{peer}-{}.log",
-        util::compact_ts(),
-        util::random_hex(2)
-    ));
-    let mut log = fs::File::create(&log_path).ok();
-    let mut capture = Capture::new(full);
+    let mut log = output::LocalLog::new(peer);
+    let mut capture = Capture::new(full, smart);
     let res = Client::load(peer).and_then(|c| {
         c.stream(exec_path(body), body, read_timeout, |v| {
             let is_err = match v["t"].as_str() {
@@ -190,16 +180,13 @@ fn exec_one(peer: &str, body: &Value, read_timeout: Duration, full: bool) -> Exe
                 _ => return Ok(()),
             };
             let text = v["d"].as_str().unwrap_or_default();
-            if let Some(f) = log.as_mut() {
-                let _ = f.write_all(text.as_bytes());
-            }
+            log.write(text);
             capture.feed(is_err, text);
             Ok(())
         })
     });
     (r.chunks, r.omitted, r.omitted_bytes) = capture.finish();
-    drop(log);
-    r.log = Some(log_path);
+    (r.log, r.log_error) = log.finish(r.truncated());
     r.ms = started.elapsed().as_millis() as u64;
     match res {
         Err(e) => r.error = Some(e),
@@ -219,10 +206,12 @@ fn print_output(r: &ExecResult) {
         println!();
     }
     if r.truncated() {
-        let log = r.log.as_ref().map(|p| p.to_string_lossy().to_string());
+        if let Some(err) = &r.log_error {
+            eprintln!("[agent-cli-x: {err}]");
+        }
         eprintln!(
             "{}",
-            output::omit_note(r.omitted, r.omitted_bytes, log.as_deref())
+            output::omit_note(r.omitted, r.omitted_bytes, r.log.as_deref())
         );
     }
 }
@@ -242,6 +231,7 @@ pub fn exec_many(
     body: &Value,
     timeout: Option<u64>,
     full: bool,
+    smart: bool,
     json: bool,
 ) -> i32 {
     let read_timeout = Duration::from_secs(timeout.unwrap_or(3600) + 60);
@@ -252,7 +242,7 @@ pub fn exec_many(
             .map(|p| {
                 let p = p.clone();
                 let b = body.clone();
-                thread::spawn(move || exec_one(&p, &b, read_timeout, full))
+                thread::spawn(move || exec_one(&p, &b, read_timeout, full, smart))
             })
             .collect();
         handles
@@ -270,31 +260,28 @@ pub fn exec_many(
         let list: Vec<Value> = results
             .iter()
             .map(|r| {
-                let log = r.log.as_ref().map(|p| p.to_string_lossy().to_string());
                 let pick = |want_err: bool| -> String {
                     r.chunks.iter().filter(|(e, _)| *e == want_err).map(|(_, t)| t.as_str()).collect()
                 };
                 let out = pick(false);
                 let err = pick(true);
-                let keep_log = r.truncated();
-                if !keep_log {
-                    if let Some(p) = &r.log {
-                        let _ = fs::remove_file(p);
-                    }
-                }
-                json!({
+                let mut value =                 json!({
                     "peer": r.peer,
                     "exit_code": r.code(),
                     "timed_out": r.exit.as_ref().and_then(|x| x["timed_out"].as_bool()).unwrap_or(false),
                     "ms": r.ms,
                     "stdout": out,
                     "stderr": err,
-                    "truncated": keep_log,
+                    "truncated": r.truncated(),
                     "omitted_lines": r.omitted,
                     "omitted_bytes": r.omitted_bytes,
-                    "log": if keep_log { log } else { None },
+                    "log": r.log,
                     "error": r.error.as_ref().map(http::error_json),
-                })
+                });
+                if let Some(err) = &r.log_error {
+                    value["log_error"] = json!(err);
+                }
+                value
             })
             .collect();
         println!("{}", json!({"exit_code": overall, "results": list}));
@@ -314,11 +301,6 @@ pub fn exec_many(
             r.ms as f64 / 1000.0
         );
         print_output(r);
-        if !r.truncated() {
-            if let Some(p) = &r.log {
-                let _ = fs::remove_file(p);
-            }
-        }
         if r.code() != 0 {
             failed.push(format!("{}({})", r.peer, r.code()));
         }
@@ -408,7 +390,7 @@ mod output_tests {
 
     #[test]
     fn rolling_capture_preserves_the_true_tail_past_eight_megabytes() {
-        let mut capture = Capture::new(false);
+        let mut capture = Capture::new(false, false);
         let chunk = "padding padding padding padding\n".repeat(256);
         for _ in 0..1200 {
             capture.feed(false, &chunk);
@@ -424,7 +406,7 @@ mod output_tests {
 
     #[test]
     fn full_capture_has_an_explicit_shared_byte_cap() {
-        let mut capture = Capture::new(true);
+        let mut capture = Capture::new(true, false);
         let text = "汉".repeat(MEM_CAP / 3 + 20);
         capture.feed(false, &text);
         capture.feed(true, "error\n");

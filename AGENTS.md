@@ -41,7 +41,7 @@ agent-cli-x 的主要使用者是 AI agent，它的每一行输出都会进入�
 
 ## 技能文档（`skills/agent-cli-x/SKILL.md`）
 
-- 触发后整篇都会进入上下文，目标保持在约 1k token（当前约 4KB）以内。
+- 篇幅按实际任务需要决定，不设固定的 token 数或文件大小目标。精简时优先去除重复内容，保留影响命令选择、操作安全和失败恢复的关键信息。
 - 只写 AI 高频需要的命令、规则和安全约束；低频内容（开机自启、升级细节、配置项说明）放 `docs/reference.md`（README 只做介绍和入门），在 SKILL.md 里一句话指过去。
 - 新增功能时先问：AI 不知道它会不会犯错或多走几轮？不会就不写进 SKILL.md。
 - SKILL.md 通过 `include_str!` 编进二进制（`agent-cli-x skill`），修改后要重新构建。

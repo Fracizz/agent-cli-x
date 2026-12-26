@@ -554,6 +554,21 @@ func TestUpdater(t *testing.T) {
 	}
 }
 
+func TestRelayPairAndAudit(t *testing.T) {
+	p, ok := parsePairing("agent-cli-x peer add dev hub:// --token t --fingerprint sha256:" + strings.Repeat("ab", 32))
+	if !ok || p.Addr != "hub://" || p.Fingerprint == "" {
+		t.Fatal("中继配对命令解析失败")
+	}
+	seen := visits([]Activity{
+		{TS: "3", IP: "hub:127.0.0.1", Caller: "a", Op: "pair", Text: "via-hub", OK: true},
+		{TS: "2", IP: "127.0.0.1", Caller: "a", OK: true},
+		{TS: "1", IP: "hub:invalid", Caller: "a", OK: true},
+	})
+	if len(seen) != 1 || seen[0].hostname != "via-hub" {
+		t.Fatal(seen)
+	}
+}
+
 func TestBootRequiresConfiguredService(t *testing.T) {
 	t.Setenv("AGENT_CLI_X_HOME", t.TempDir())
 	// A nil CLI ensures no command, UAC request or firewall change is attempted.

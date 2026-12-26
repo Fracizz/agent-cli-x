@@ -1,5 +1,7 @@
 //! Bounded command output. Complete decoded output is kept locally whenever anything is omitted.
 
+mod smart;
+
 use crate::config;
 use crate::util;
 use serde_json::{json, Value};
@@ -84,6 +86,7 @@ struct Line {
 /// The sink receives completed head lines; finish flushes an unterminated line and returns the tail.
 pub struct HeadTail {
     lim: Limits,
+    smart: Option<Box<smart::Smart>>,
     head_lines: usize,
     head_bytes: usize,
     head_done: bool,
@@ -99,9 +102,19 @@ pub struct HeadTail {
 }
 
 impl HeadTail {
+    #[cfg(test)]
     pub fn new(lim: Limits) -> Self {
+        Self::with_smart(lim, false)
+    }
+
+    pub fn is_smart(&self) -> bool {
+        self.smart.is_some()
+    }
+
+    pub fn with_smart(lim: Limits, smart: bool) -> Self {
         Self {
             lim,
+            smart: smart.then(|| Box::new(smart::Smart::default())),
             head_lines: 0,
             head_bytes: 0,
             head_done: false,
@@ -148,6 +161,11 @@ impl HeadTail {
             self.cur_chars += keep.chars().count();
             self.cur_kept_bytes += keep.len();
             self.append(is_err, keep);
+            if let Some(smart) = &mut self.smart {
+                if keep.len() < body.len() {
+                    smart.overflow(&self.cur, is_err, &body[keep.len()..]);
+                }
+            }
             if newline {
                 self.push_line(true, sink);
             }
@@ -158,6 +176,20 @@ impl HeadTail {
         let cut = self.cur_source_bytes > self.cur_kept_bytes;
         let mut source_kept = self.cur_kept_bytes + usize::from(newline);
         let source_total = self.cur_source_bytes + usize::from(newline);
+        if let Some(smart) = &mut self.smart {
+            smart.push(
+                std::mem::take(&mut self.cur),
+                self.cur_err,
+                newline,
+                source_total,
+                cut,
+                self.lim,
+            );
+            self.cur_chars = 0;
+            self.cur_source_bytes = 0;
+            self.cur_kept_bytes = 0;
+            return;
+        }
         // A single retained line must fit either byte window, even for custom tiny limits.
         let line_budget = if self.head_done {
             self.lim.tail_bytes
@@ -247,6 +279,12 @@ impl HeadTail {
                 last_head.push((err, text.to_string()))
             });
         }
+        if let Some(smart) = &mut self.smart {
+            let (chunks, lines, bytes) = std::mem::take(smart).finish(self.lim);
+            self.omitted = lines;
+            self.omitted_bytes = bytes;
+            return chunks;
+        }
         last_head.extend(self.tail.drain(..).flat_map(|line| line.chunks));
         self.tail_bytes = 0;
         last_head
@@ -278,10 +316,95 @@ pub fn clip_text(chunks: &[&str], lim: Limits, log: Option<&str>) -> (String, us
 
 pub fn omit_note(omitted: usize, bytes: usize, log: Option<&str>) -> String {
     let suffix = log.map_or_else(
-        || "; use --full to retrieve it".to_string(),
+        || "; no complete local copy".to_string(),
         |p| format!(", full output: {p}"),
     );
     format!("[agent-cli-x: {omitted} lines omitted ({bytes} bytes){suffix}]")
+}
+
+/// Only publish a path when every decoded byte made it to disk.
+pub(super) struct LocalLog {
+    path: PathBuf,
+    file: std::io::Result<File>,
+    bytes: u64,
+}
+
+impl LocalLog {
+    pub(super) fn new(peer: &str) -> Self {
+        let dir = config::home_dir().join("logs");
+        util::prune_older_than(&dir, 7);
+        let path = dir.join(format!(
+            "{}-{peer}-{}.log",
+            util::compact_ts(),
+            util::random_hex(6)
+        ));
+        let file = fs::create_dir_all(dir).and_then(|_| File::create_new(&path));
+        Self {
+            path,
+            file,
+            bytes: 0,
+        }
+    }
+
+    pub(super) fn write(&mut self, text: &str) {
+        self.bytes += text.len() as u64;
+        if let Ok(file) = &mut self.file {
+            if let Err(e) = file.write_all(text.as_bytes()) {
+                self.file = Err(e);
+            }
+        }
+    }
+
+    pub(super) fn finish(self, keep: bool) -> (Option<String>, Option<String>) {
+        if !keep {
+            if self.file.is_ok() {
+                drop(self.file);
+                let _ = fs::remove_file(self.path);
+            }
+            return (None, None);
+        }
+        let result = self.file.and_then(|f| {
+            f.sync_all()?;
+            if fs::metadata(&self.path)?.len() != self.bytes {
+                return Err(std::io::Error::other("log size changed"));
+            }
+            Ok(())
+        });
+        match result {
+            Ok(()) => (Some(self.path.to_string_lossy().into_owned()), None),
+            Err(e) => (
+                None,
+                Some(format!(
+                    "full log unavailable: {e}; check log directory and free space"
+                )),
+            ),
+        }
+    }
+}
+
+/// Single-peer JSON and grouped output both cap --full in memory.
+/// A cut inside a UTF-8 character must not splice in a later chunk.
+#[derive(Default)]
+pub(super) struct FullBudget {
+    kept: usize,
+    pub omitted_lines: usize,
+    pub omitted_bytes: usize,
+}
+
+impl FullBudget {
+    pub fn take<'a>(&mut self, text: &'a str, cap: usize) -> &'a str {
+        let room = if self.omitted_bytes == 0 {
+            cap.saturating_sub(self.kept)
+        } else {
+            0
+        };
+        let keep = prefix_bytes(text, room);
+        self.kept += keep.len();
+        let cut = &text[keep.len()..];
+        self.omitted_bytes += cut.len();
+        self.omitted_lines += cut.matches('\n').count();
+        keep
+    }
 }
 
 pub struct ExecOutput {
@@ -290,11 +413,8 @@ pub struct ExecOutput {
     ht: HeadTail,
     json_out: String,
     json_err: String,
-    full_kept: usize,
-    full_omitted_bytes: usize,
-    full_omitted_lines: usize,
-    log: Option<File>,
-    log_path: PathBuf,
+    budget: FullBudget,
+    log: LocalLog,
     /// 附加到 JSON 结果的字段（如 exec --out 的文件信息）
     extra: serde_json::Map<String, Value>,
 }
@@ -304,44 +424,27 @@ impl ExecOutput {
         self.extra.insert(key.to_string(), v);
     }
 
-    pub fn new(json: bool, full: bool, peer: &str) -> Self {
-        let dir = config::home_dir().join("logs");
-        let _ = fs::create_dir_all(&dir);
-        util::prune_older_than(&dir, 7);
-        let log_path = dir.join(format!(
-            "{}-{peer}-{}.log",
-            util::compact_ts(),
-            util::random_hex(2)
-        ));
-        let log = File::create(&log_path).ok();
+    pub fn new(json: bool, full: bool, smart: bool, peer: &str) -> Self {
         Self {
             json,
             full,
-            ht: HeadTail::new(SINGLE),
+            ht: HeadTail::with_smart(SINGLE, smart),
             json_out: String::new(),
             json_err: String::new(),
-            full_kept: 0,
-            full_omitted_bytes: 0,
-            full_omitted_lines: 0,
-            log,
-            log_path,
+            budget: FullBudget::default(),
+            log: LocalLog::new(peer),
             extra: serde_json::Map::new(),
         }
     }
 
     pub fn feed(&mut self, is_err: bool, text: &str) {
-        if let Some(f) = self.log.as_mut() {
-            let _ = f.write_all(text.as_bytes());
-        }
+        self.log.write(text);
         if self.full {
             if !self.json {
                 emit(is_err, text);
                 return;
             }
-            let keep = prefix_bytes(text, JSON_FULL_CAP.saturating_sub(self.full_kept));
-            self.full_kept += keep.len();
-            self.full_omitted_bytes += text.len() - keep.len();
-            self.full_omitted_lines += text[keep.len()..].matches('\n').count();
+            let keep = self.budget.take(text, JSON_FULL_CAP);
             if is_err {
                 self.json_err.push_str(keep);
             } else {
@@ -362,25 +465,34 @@ impl ExecOutput {
     }
 
     pub fn finish(mut self, exit: &Value) -> i32 {
-        drop(self.log.take());
         let code = exit["code"].as_i64().unwrap_or(-1) as i32;
         let timed_out = exit["timed_out"].as_bool().unwrap_or(false);
-        let log_str = self.log_path.to_string_lossy().to_string();
         let tail = if self.full {
             Vec::new()
         } else {
             self.ht.finish()
         };
-        let omitted = self.ht.omitted + self.full_omitted_lines;
-        let omitted_bytes = self.ht.omitted_bytes + self.full_omitted_bytes;
-        let truncated = self.ht.truncated() || self.full_omitted_bytes > 0;
+        let omitted = self.ht.omitted + self.budget.omitted_lines;
+        let omitted_bytes = self.ht.omitted_bytes + self.budget.omitted_bytes;
+        let truncated = self.ht.truncated() || self.budget.omitted_bytes > 0;
+        let (log, log_error) = self.log.finish(truncated);
+        if let Some(err) = log_error {
+            if self.json {
+                self.extra.insert("log_error".into(), json!(err));
+            } else {
+                eprintln!("[agent-cli-x: {err}]");
+            }
+        }
         if self.json {
-            if truncated {
+            if truncated && !self.ht.is_smart() {
                 if !self.json_out.is_empty() && !self.json_out.ends_with('\n') {
                     self.json_out.push('\n');
                 }
-                self.json_out
-                    .push_str(&omit_note(omitted, omitted_bytes, Some(&log_str)));
+                // Keep the gap visible for existing consumers. The recovery
+                // path and exact byte count already have dedicated JSON fields.
+                self.json_out.push_str(&format!(
+                    "[agent-cli-x: {omitted} lines omitted ({omitted_bytes} bytes)]"
+                ));
                 self.json_out.push('\n');
             }
             for (err, text) in tail {
@@ -394,7 +506,7 @@ impl ExecOutput {
                 "exit_code": code, "timed_out": timed_out, "ms": exit["ms"],
                 "stdout": self.json_out, "stderr": self.json_err, "truncated": truncated,
                 "omitted_lines": omitted, "omitted_bytes": omitted_bytes,
-                "log": truncated.then_some(log_str),
+                "log": log,
             });
             if let Some(o) = v.as_object_mut() {
                 o.extend(std::mem::take(&mut self.extra));
@@ -402,7 +514,7 @@ impl ExecOutput {
             println!("{v}");
         } else {
             if truncated {
-                eprintln!("\n{}", omit_note(omitted, omitted_bytes, Some(&log_str)));
+                eprintln!("\n{}", omit_note(omitted, omitted_bytes, log.as_deref()));
             }
             for (err, line) in tail {
                 emit(err, &line);
@@ -410,9 +522,6 @@ impl ExecOutput {
             if timed_out {
                 eprintln!("[agent-cli-x: command timed out, process tree killed]");
             }
-        }
-        if !truncated {
-            let _ = fs::remove_file(&self.log_path);
         }
         let _ = std::io::stdout().flush();
         if timed_out {
@@ -519,6 +628,15 @@ mod tests {
     }
 
     #[test]
+    fn full_budget_keeps_a_contiguous_utf8_prefix() {
+        let mut budget = FullBudget::default();
+        assert_eq!(budget.take("ok汉", 4), "ok");
+        assert_eq!(budget.take("x\n", 4), "");
+        assert_eq!(budget.omitted_bytes, 5);
+        assert_eq!(budget.omitted_lines, 1);
+    }
+
+    #[test]
     fn a_single_cut_line_counts_as_truncated() {
         let text = "x".repeat(5000);
         let mut ht = HeadTail::new(SINGLE);
@@ -605,6 +723,29 @@ mod tests {
     }
 
     #[test]
+    fn failed_or_short_writes_never_publish_a_complete_log() {
+        let path = std::env::temp_dir().join(format!("acx-write-{}.log", util::random_hex(8)));
+        let mut log = LocalLog {
+            file: File::create_new(&path),
+            path: path.clone(),
+            bytes: 0,
+        };
+        log.write("first line\n");
+        log.file.as_ref().unwrap().set_len(1).unwrap();
+        let (full, err) = log.finish(true);
+        assert!(full.is_none() && err.is_some());
+        let mut log = LocalLog {
+            file: File::open(&path),
+            path: path.clone(),
+            bytes: 0,
+        };
+        log.write("can't write to a read-only handle");
+        let (full, err) = log.finish(true);
+        assert!(full.is_none() && err.is_some());
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn a_single_cut_line_preserves_the_complete_local_log() {
         let log_path =
             std::env::temp_dir().join(format!("agent-cli-x-output-{}.log", util::random_hex(8)));
@@ -615,11 +756,12 @@ mod tests {
             ht: HeadTail::new(SINGLE),
             json_out: String::new(),
             json_err: String::new(),
-            full_kept: 0,
-            full_omitted_bytes: 0,
-            full_omitted_lines: 0,
-            log: Some(log),
-            log_path: log_path.clone(),
+            budget: FullBudget::default(),
+            log: LocalLog {
+                file: Ok(log),
+                bytes: 0,
+                path: log_path.clone(),
+            },
             extra: serde_json::Map::new(),
         };
         let text = "x".repeat(5000) + "\n";
@@ -627,6 +769,101 @@ mod tests {
         assert_eq!(output.finish(&json!({"code": 0})), 0);
         assert_eq!(fs::read_to_string(&log_path).unwrap(), text);
         fs::remove_file(log_path).unwrap();
+    }
+
+    fn smart_view(parts: &[(bool, &str)], limits: Limits) -> (String, String, usize, usize) {
+        let mut ht = HeadTail::with_smart(limits, true);
+        for &(err, data) in parts {
+            ht.feed(err, data, &mut |_, _| panic!("premature output"));
+        }
+        let (mut out, mut err) = (String::new(), String::new());
+        for (e, s) in ht.finish() {
+            if e {
+                err.push_str(&s);
+            } else {
+                out.push_str(&s);
+            }
+        }
+        assert!(out.len() + err.len() <= limits.head_bytes + limits.tail_bytes);
+        assert!(out.lines().count() + err.lines().count() <= limits.head_lines + limits.tail_lines);
+        (out, err, ht.omitted, ht.omitted_bytes)
+    }
+
+    #[test]
+    fn smart_folds_only_exact_adjacent_complete_lines_on_one_stream() {
+        let (out, err, rows, bytes) = smart_view(
+            &[
+                (false, "step 1\nste"),
+                (false, "p 1\nstep 2\nstep 1\n"),
+                (true, "step 1\nstep 1\n"),
+                (false, "step 1\nstep 1"),
+            ],
+            SINGLE,
+        );
+        assert_eq!(out, "[L1 ×2] step 1\nstep 2\nstep 1\nstep 1\nstep 1");
+        assert_eq!(err, "[L5 ×2] step 1\n");
+        assert_eq!((rows, bytes), (2, 14));
+        let text = format!("{}A\n{}B\n", "a".repeat(2800), "a".repeat(2800));
+        let (out, _, rows, _) = smart_view(&[(false, &text)], SINGLE);
+        assert_eq!(rows, 0);
+        assert!(out.contains("A\n") && out.ends_with("B\n") && !out.contains('×'));
+    }
+
+    #[test]
+    fn smart_keeps_context_under_warning_pressure_and_respects_both_budgets() {
+        let noise = (0..600)
+            .map(|n| format!("WARNING {n}\n"))
+            .collect::<String>();
+        let evidence = "step 20\nworker 14\nTraceback\n  File \"main.py\", line 91\nCaused by: Exception\n  at Foo.java:10\nnote\n";
+        for lim in [SINGLE, PER_PEER] {
+            let (out, err, rows, bytes) =
+                smart_view(&[(false, &noise), (true, evidence), (false, &noise)], lim);
+            assert!(err.contains(evidence), "{err}");
+            assert!(out.starts_with("WARNING 0\n") && out.ends_with("WARNING 599\n"));
+            assert_eq!(
+                rows,
+                1200 + evidence.lines().count() - lim.head_lines - lim.tail_lines
+            );
+            assert!(bytes > 0);
+            let wide = (0..700)
+                .map(|i| format!("{i} {}\n", "汉".repeat(400)))
+                .collect::<String>();
+            let (_, err, _, _) = smart_view(
+                &[(false, &wide), (true, "ERROR: only\n"), (false, &wide)],
+                lim,
+            );
+            assert!(err.contains("ERROR: only"));
+        }
+    }
+
+    #[test]
+    fn smart_long_utf8_line_keeps_diagnostic_and_tail_with_exact_source_counts() {
+        for n in [580, 592, 1500, 7000, 30000] {
+            let before = format!("start {}ERR", "汉".repeat(n));
+            let after = format!("OR: 中文!{}end\n", "π".repeat(2300));
+            let (out, _, rows, bytes) = smart_view(&[(false, &before), (false, &after)], SINGLE);
+            assert!(
+                out.starts_with("start ") && out.contains("ERROR: 中文!") && out.ends_with("end\n"),
+                "n={n}"
+            );
+            assert!(out.chars().count() <= MAX_LINE_CHARS);
+            assert_eq!(rows, 0);
+            assert_eq!(
+                bytes,
+                before.len() + after.len() - out.replace(LINE_CUT_MARK, "").len()
+            );
+        }
+    }
+
+    #[test]
+    fn smart_non_diagnostic_output_retains_head_and_tail() {
+        let s = (1..=1000)
+            .map(|i| format!("item {i}\n"))
+            .collect::<String>();
+        let (out, _, rows, _) = smart_view(&[(false, &s)], SINGLE);
+        assert!(out.contains("item 100\n") && out.contains("item 901\n"));
+        assert!(!out.contains("item 500\n"));
+        assert_eq!(rows, 800);
     }
 
     #[test]

@@ -1,15 +1,13 @@
 <div align="center">
 
-# agent-cli-x
+# agent-cli-x · AI Remote Assistant
 
-### Your AI agent, on every machine you own.
-
-**Build on the Linux server, package on the Windows box, query the test database, all from the Claude Code or Codex session you already have open.**<br>
-One small binary per machine. Output is trimmed before it reaches the model, and file changes can be undone.
+**Build on Linux, package on Windows and troubleshoot a test server from one Claude Code or Codex session.**<br>
+Works on Windows, Linux and macOS. Connect directly or use a self-hosted hub for end-to-end encrypted access across networks.
 
 [![Release](https://img.shields.io/github/v/release/Fracizz/agent-cli-x?label=release&color=111111)](https://github.com/Fracizz/agent-cli-x/releases/latest) [![CI](https://github.com/Fracizz/agent-cli-x/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/Fracizz/agent-cli-x/actions/workflows/ci.yml) [![License](https://img.shields.io/badge/license-MIT-111111)](LICENSE) ![Windows](https://img.shields.io/badge/Windows-x64-0078D4) ![Linux](https://img.shields.io/badge/Linux-x64%20%7C%20ARM64-FCC624)
 
-**[Download](https://github.com/Fracizz/agent-cli-x/releases/latest)** &nbsp;·&nbsp; **[Quick start](#quick-start)** &nbsp;·&nbsp; **[Full reference](docs/reference.md)** &nbsp;·&nbsp; **[Agent Skill](skills/agent-cli-x/SKILL.md)** &nbsp;·&nbsp; **[Changelog](CHANGELOG.md)** &nbsp;·&nbsp; **English** · [简体中文](README.zh-CN.md)
+**[Download](https://github.com/Fracizz/agent-cli-x/releases/latest)** &nbsp;·&nbsp; **[Quick start](#quick-start)** &nbsp;·&nbsp; **[Self-hosted hub](docs/reference.md#self-hosted-hub)** &nbsp;·&nbsp; **[Full reference](docs/reference.md)** &nbsp;·&nbsp; **[Agent Skill](skills/agent-cli-x/SKILL.md)** &nbsp;·&nbsp; **[Changelog](CHANGELOG.md)** &nbsp;·&nbsp; **English** · [简体中文](README.zh-CN.md)
 
 <br>
 
@@ -22,18 +20,15 @@ One small binary per machine. Output is trimmed before it reaches the model, and
 
 <br>
 
-## Is agent-cli-x for you?
+## What can your AI assistant do remotely?
 
-Your agent runs on one machine, but the project often needs another. An agent can use SSH for that, but nested quoting breaks commands, one build log can fill the context window, and Windows hosts need different handling from Linux ones. agent-cli-x is a remote command line designed for an agent to use:
+Open a project on your laptop and ask your agent to sync it to `build-01`, run the tests and explain any failures. Once the machines are paired, the agent uses agent-cli-x to run commands, inspect logs and edit files on the remote machine. Results come back to the same session.
 
-- **Output that fits the context.** Logs, file reads and listings are limited by default and say how to get the rest. A command that prints 5,000 lines returns the first and last 100; the full log is saved on your machine.
-- **Fewer wasted turns.** Exit codes are stable, errors name the next command to run, and `exec --script` sends a local file so nothing needs nested quoting.
-- **The same on Windows, Linux and macOS.** Same commands, same `workspace:path` syntax. Windows needs no SSH server.
-- **Changes you can take back.** Writes, edits, uploads and deletions return an operation ID for `rollback`.
+- **Keep output manageable.** A command that prints 5,000 lines returns at most the first and last 100 by default. The agent can read more from the full log saved locally.
+- **Work across platforms.** All three systems use the same commands and `workspace:path` syntax. Send a multiline script with `exec --script`.
+- **Undo file changes.** Writes, edits, uploads and deletions return an operation ID you can use with `rollback`.
 
-It is for you if your agent has to work on machines other than the one it runs on. If everything happens on one machine, you don't need it. If you only log in to servers by hand, SSH is enough.
-
-It is **not a sandbox**: `exec` runs with the full rights of the user who started `serve`. Use it on machines you own, over a trusted network.
+**Before granting access**, remember that `exec` runs with the full rights of the user who started `serve`. Use it on machines you manage and issue tokens only to trusted callers.
 
 ## See it work
 
@@ -59,6 +54,8 @@ $ agent-cli-x exec build-01 --cwd proj: "python test_pager.py"
 ```
 
 ## Quick start
+
+These steps assume the machines can connect directly. If they cannot, follow the [self-hosted hub guide](docs/reference.md#self-hosted-hub) for pairing in step 3.
 
 **1 · Install** on both machines: the one your agent runs on and the one it should reach.
 
@@ -167,14 +164,14 @@ If a peer has Codex, Claude Code or Gemini CLI installed, your agent can push th
 
 `info @all` shows which peers are online and their versions, `doctor` checks this machine's setup, and `upgrade <peer> --latest` updates a peer remotely.
 
-### Find machines whose IP changed
+### Self-hosted hub and cross-network access
 
 ```bash
 agent-cli-x hub serve     # on one machine with a fixed address
 agent-cli-x hub invite    # prints the join command to run on the others
 ```
 
-Once your machines have joined this small address book, a new DHCP lease no longer breaks them. When a registered peer doesn't answer at its old address, agent-cli-x asks the hub, checks the peer's pinned fingerprint at the new address, updates `peers.toml` and runs your command. The hub is optional, and commands and files never pass through it. See [setup](docs/reference.md#hub-peers-whose-ip-changes).
+Join both machines to the same hub. Paired machines try direct connections first and look up changed addresses automatically. If they cannot reach each other, run `agent-cli-x hub relay on` on the destination to relay end-to-end encrypted traffic. Both machines need outbound access to the hub on TCP 47822. See [pairing and deployment](docs/reference.md#self-hosted-hub) for Docker Compose and systemd.
 
 ## Desktop app (Windows)
 
@@ -191,7 +188,7 @@ Nobody can restart `serve` remotely once it is down, so set up autostart on ever
 - **File commands** stay inside registered workspaces and follow per-path read, create, update and delete rules. `.env` files and private keys are denied by default.
 - **`exec` is not covered by those file rules.** For hard isolation, run `serve` as a separate low-privilege user.
 - **Every request** is written to an audit log on the machine being accessed.
-- **No relay server and no telemetry.** Machines connect to each other directly. On its own, agent-cli-x only checks GitHub for a new release once a day; set `AGENT_CLI_X_NO_UPDATE_CHECK=1` to turn it off. If you join a machine to your own hub, it also reports its name, certificate fingerprint and addresses there.
+- **Direct by default, no telemetry.** On its own, agent-cli-x only checks GitHub for a new release once a day; set `AGENT_CLI_X_NO_UPDATE_CHECK=1` to turn it off. If you join a machine to your own hub, it also reports its name, certificate fingerprint and addresses there.
 
 Details are in the [security model](docs/reference.md#security-model).
 
@@ -201,7 +198,7 @@ Details are in the [security model](docs/reference.md#security-model).
 | :-- | :-- |
 | **[Commands](docs/reference.md#commands)** | Every command and option |
 | **[Output limits](docs/reference.md#output-limits)** | Default budgets and how to get omitted data |
-| **[Multiple machines](docs/reference.md#multiple-machines)** | Tokens, remote upgrades, port changes, peers whose IP changes (hub), one-way access |
+| **[Multiple machines](docs/reference.md#multiple-machines)** | Tokens, remote upgrades, port changes, hub discovery and relay, one-way access |
 | **[Configuration](docs/reference.md#configuration)** | `config.toml`, path permissions, performance |
 | **[Remote development on Windows](docs/reference.md#remote-development-on-windows)** | POSIX tools, bash, environment |
 | **[Exit codes](docs/reference.md#exit-codes)** | What each code means |

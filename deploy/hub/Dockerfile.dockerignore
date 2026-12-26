@@ -1,0 +1,8 @@
+**
+!Cargo.toml
+!Cargo.lock
+!src/
+!src/**
+!skills/
+!skills/agent-cli-x/
+!skills/agent-cli-x/SKILL.md

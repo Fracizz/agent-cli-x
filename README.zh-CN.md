@@ -1,15 +1,13 @@
 <div align="center">
 
-# agent-cli-x
+# agent-cli-x · AI 远程助手
 
-### 一个 AI 助手，用上你所有的机器。
-
-**在 Linux 服务器上编译，在 Windows 主机上打包，在测试机上查数据库，都在你正开着的 Claude Code 或 Codex 会话里完成。**<br>
-每台机器只放一个小巧的二进制文件。输出先精简再交给模型，文件改错了可以撤销。
+**在同一个 Claude Code 或 Codex 会话里，让 AI 在 Linux 上编译、在 Windows 上打包、在测试机上排查故障。**<br>
+支持 Windows、Linux 和 macOS。优先直连，跨网络时可通过自部署 Hub 建立端到端加密连接。
 
 [![Release](https://img.shields.io/github/v/release/Fracizz/agent-cli-x?label=release&color=111111)](https://github.com/Fracizz/agent-cli-x/releases/latest) [![CI](https://github.com/Fracizz/agent-cli-x/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/Fracizz/agent-cli-x/actions/workflows/ci.yml) [![License](https://img.shields.io/badge/license-MIT-111111)](LICENSE) ![Windows](https://img.shields.io/badge/Windows-x64-0078D4) ![Linux](https://img.shields.io/badge/Linux-x64%20%7C%20ARM64-FCC624)
 
-**[下载](https://github.com/Fracizz/agent-cli-x/releases/latest)** &nbsp;·&nbsp; **[快速开始](#快速开始)** &nbsp;·&nbsp; **[使用参考](docs/reference.zh-CN.md)** &nbsp;·&nbsp; **[Agent Skill](skills/agent-cli-x/SKILL.md)** &nbsp;·&nbsp; **[更新日志](CHANGELOG.zh-CN.md)** &nbsp;·&nbsp; [English](README.md) · **简体中文**
+**[下载](https://github.com/Fracizz/agent-cli-x/releases/latest)** &nbsp;·&nbsp; **[快速开始](#快速开始)** &nbsp;·&nbsp; **[自部署 Hub](docs/reference.zh-CN.md#自部署-hub)** &nbsp;·&nbsp; **[使用参考](docs/reference.zh-CN.md)** &nbsp;·&nbsp; **[Agent Skill](skills/agent-cli-x/SKILL.md)** &nbsp;·&nbsp; **[更新日志](CHANGELOG.zh-CN.md)** &nbsp;·&nbsp; [English](README.md) · **简体中文**
 
 <br>
 
@@ -22,18 +20,19 @@
 
 <br>
 
-## agent-cli-x 适合你吗？
+## AI 远程助手能做什么？
 
-AI 助手运行在一台机器上，项目却常常要用到另一台。让助手直接用 SSH 也可以，但多层引号容易写错，一次构建日志就可能占满上下文，Windows 和 Linux 主机还得用两套办法。agent-cli-x 是专门给 AI 助手用的远程命令行：
+**在一个 AI 会话里操作多台已配对的机器，从同步代码、编译测试到排查故障、取回产物。**
 
-- **输出不撑爆上下文**：日志、文件读取和列表默认都有上限，并说明怎么取其余内容。命令打印了 5000 行，只返回头尾各 100 行，完整日志保存在你的电脑上。
-- **少走弯路**：退出码稳定，报错直接给出下一条可执行的命令；`exec --script` 发送本地脚本文件，不用处理多层引号。
-- **Windows、Linux 和 macOS 一个用法**：命令相同，`工作区:路径` 写法也相同，Windows 主机不用装 SSH 服务。
-- **改错了能撤销**：写入、编辑、上传和删除都会返回操作 ID，用 `rollback` 恢复。
+- **远程执行命令**。在多台机器上并行跑测试，把耗时的构建放到后台，随时查看进度和日志。
+- **远程查改文件**。搜索代码、定位报错、修改文件，再在原环境里重跑测试。文件改动可用 `rollback` 撤销。
+- **同步项目和传输文件**。双向同步代码，只传有变化的文件。也可以把构建产物从编译机直接复制到测试机。
+- **跨网络访问**。优先直连。两台机器无法直连时，可通过[自部署 Hub](docs/reference.zh-CN.md#自部署-hub)建立端到端加密连接。
+- **让远端 AI 协作**。把任务交给另一台机器上的 Codex、Claude Code 或 Gemini CLI，在当前会话里审阅结果和代码差异。
 
-如果你的 AI 助手需要操作它所在机器以外的机器，它就适合你。如果所有工作都在一台机器上完成，就不需要它；如果只是自己手动登录服务器，SSH 就够了。
+日志和文件读取默认限制输出量，节省模型上下文。完整命令日志保存在本机，可按需查看。
 
-它**不是沙箱**：`exec` 拥有启动 `serve` 的用户的全部权限。请只用在自己管理的机器和可信网络上。
+**授权前请注意**，`exec` 拥有启动 `serve` 的用户的全部权限。请只在自己管理的机器上使用，并只向可信的调用方签发令牌。
 
 ## 实际效果
 
@@ -59,6 +58,8 @@ $ agent-cli-x exec build-01 --cwd proj: "python test_pager.py"
 ```
 
 ## 快速开始
+
+以下步骤适用于两台机器可以直连的情况。若两端无法直连，请在第 3 步按[自部署 Hub 指南](docs/reference.zh-CN.md#自部署-hub)完成跨网配对。
 
 **1 · 安装**。两台机器都要装：AI 助手所在的机器，和它要操作的机器。
 
@@ -167,14 +168,14 @@ AI 助手习惯写 POSIX 命令。在 Windows 对端上，agent-cli-x 会自动�
 
 `info @all` 查看各对端是否在线和版本，`doctor` 检查本机配置，`upgrade <peer> --latest` 远程升级对端。
 
-### 机器换了 IP 也能找到
+### 自部署 Hub 与跨网络访问
 
 ```bash
 agent-cli-x hub serve     # 在一台地址固定的机器上运行
 agent-cli-x hub invite    # 打印加入命令，拿到其他机器上执行
 ```
 
-机器加入这个小型地址簿后，DHCP 换了地址也不会失联。已登记的对端在旧地址上连不通时，agent-cli-x 会向 hub 查询，在新地址上核对登记的证书指纹，更新 `peers.toml`，再执行你的命令。hub 是可选的，命令和文件都不经过它。配置方法见[使用参考](docs/reference.zh-CN.md#hub对端-ip-会变时)。
+两端加入同一个 Hub 后，已配对的机器优先直连，换 IP 时自动找回新地址。两端无法直连时，在被访问端运行 `agent-cli-x hub relay on`，即可通过 Hub 转发端到端加密的流量。只需两端都能访问 Hub 的 TCP 47822 端口。首次跨网配对、Docker Compose 和 systemd 部署见[使用参考](docs/reference.zh-CN.md#自部署-hub)。
 
 ## 桌面版（Windows）
 
@@ -191,7 +192,7 @@ agent-cli-x hub invite    # 打印加入命令，拿到其他机器上执行
 - **文件命令**只能访问登记过的工作区，并遵守按路径设置的读、建、改、删权限。`.env` 和私钥文件默认禁止访问。
 - **`exec` 不受上面的文件规则限制**。需要强隔离时，请用单独的低权限用户运行 `serve`。
 - **每次请求**都会写入被访问机器上的审计日志。
-- **没有中转服务器，也没有遥测**：机器之间直接连接。agent-cli-x 默认只会自己发起每天一次的 GitHub 新版本检查，设置 `AGENT_CLI_X_NO_UPDATE_CHECK=1` 即可关闭。如果把机器加入了你自建的 hub，它还会向 hub 上报机器名、证书指纹和地址。
+- **默认直连，无遥测**。agent-cli-x 默认只会自己发起每天一次的 GitHub 新版本检查，设置 `AGENT_CLI_X_NO_UPDATE_CHECK=1` 即可关闭。如果把机器加入了你自建的 hub，它还会向 hub 上报机器名、证书指纹和地址。
 
 详见[安全与权限](docs/reference.zh-CN.md#安全与权限)。
 
@@ -201,7 +202,7 @@ agent-cli-x hub invite    # 打印加入命令，拿到其他机器上执行
 | :-- | :-- |
 | **[使用参考](docs/reference.zh-CN.md)** | 授权、同步、转发、代理和输出上限的中文说明 |
 | **[完整参考](docs/reference.md)**（英文） | 全部命令、配置字段和安全规则 |
-| **[多台机器](docs/reference.md#multiple-machines)**（英文） | 令牌、远程升级、更换端口、对端 IP 变化（hub）、单向访问 |
+| **[多台机器](docs/reference.md#multiple-machines)**（英文） | 令牌、远程升级、更换端口、Hub 地址发现与中继、单向访问 |
 | **[配置](docs/reference.md#configuration)**（英文） | `config.toml`、路径权限和性能 |
 | **[退出码](docs/reference.md#exit-codes)**（英文） | 每个退出码的含义 |
 | **[Agent Skill](skills/agent-cli-x/SKILL.md)** | 给 AI 助手看的简短指南 |

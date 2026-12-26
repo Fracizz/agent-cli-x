@@ -54,6 +54,7 @@ pub const FEATURES: &[&str] = &[
     "set_port",
     "workspace",
     "net_proxy",
+    "fetch",
     "exec_stdin",
     "forward",
     "sync",
@@ -92,6 +93,7 @@ pub struct Ctx {
     pub local_port: u16,
     /// 连接来自本机（回环地址，或源地址与本机监听地址相同）；stop 只接受本机请求。
     pub same_host: bool,
+    relayed: bool,
 }
 
 /// 启动服务端。`wait_port_secs > 0` 时端口被占用会重试这么久（升级后新进程等待旧进程退出）。
@@ -305,6 +307,20 @@ fn serve_inner(home: &Path, wait_port_secs: u64, background_child: bool) -> Resu
     st.net.set_active(h);
     {
         let st = Arc::clone(&st);
+        let target = Arc::clone(&st);
+        hub::relay::start(home, move |cfg, ticket| {
+            // 在反向拨号前占用普通连接名额，限制并发握手与工作线程数。
+            let Some(permit) = ActiveGuard::acquire(&target.active) else {
+                return;
+            };
+            let st = Arc::clone(&target);
+            let _ = thread::Builder::new().spawn(move || {
+                let _permit = permit;
+                if let Ok(tcp) = hub::relay::accept(&st.home, &cfg, &ticket) {
+                    handle_conn(st, tcp, true);
+                }
+            });
+        });
         hub::start_reporter(home, st.cfg.node_name(), move || st.net.listen());
     }
     if background_child {
@@ -384,13 +400,13 @@ fn spawn_connection(st: &Arc<State>, tcp: TcpStream) {
     // spawn 失败会销毁闭包，释放 permit 与 socket；不会 panic 中止整个服务。
     if let Err(e) = thread::Builder::new().spawn(move || {
         let _permit = permit;
-        handle_conn(st, tcp);
+        handle_conn(st, tcp, false);
     }) {
         crate::slog!("failed to start connection worker: {e}");
     }
 }
 
-fn handle_conn(st: Arc<State>, tcp: TcpStream) {
+fn handle_conn(st: Arc<State>, tcp: TcpStream, relayed: bool) {
     let ip = tcp
         .peer_addr()
         .map(|a| a.ip().to_string())
@@ -399,6 +415,12 @@ fn handle_conn(st: Arc<State>, tcp: TcpStream) {
     let same_host = match (tcp.peer_addr(), tcp.local_addr()) {
         (Ok(p), Ok(l)) => p.ip().is_loopback() || p.ip() == l.ip(),
         _ => false,
+    };
+    // 即使 Hub 与 serve 同机，中继连接也不能 stop 或确认新监听端口。
+    let (ip, local_port, same_host) = if relayed {
+        (format!("hub:{ip}"), 0, false)
+    } else {
+        (ip, local_port, same_host)
     };
     let _ = tcp.set_read_timeout(Some(Duration::from_secs(30)));
     let _ = tcp.set_write_timeout(Some(Duration::from_secs(120)));
@@ -453,6 +475,7 @@ fn handle_conn(st: Arc<State>, tcp: TcpStream) {
                 no_relay: caller.no_relay,
                 local_port,
                 same_host,
+                relayed,
             };
             // 隧道需要接管整条连接，结束时由它自己收尾
             if req.path == "/v1/connect" {
@@ -527,6 +550,10 @@ fn dispatch(ctx: Ctx, req: http::Request, conn: &mut Conn) {
     };
     let result = match req.path.as_str() {
         "/v1/info" => Ok(info(&ctx, &body)),
+        "/v1/fetch" => {
+            netproxy::fetch(&ctx, body, w);
+            return;
+        }
         "/v1/desktop/windows" => desktop::windows(&ctx, body),
         "/v1/desktop/screenshot" => {
             desktop::screenshot(&ctx, body, w);
@@ -612,6 +639,9 @@ fn info(ctx: &Ctx, body: &Value) -> Value {
         );
     }
     let mut v = info_base(ctx);
+    if ctx.relayed {
+        v["via_hub"] = json!(true);
+    }
     if let (Some(obj), Value::Object(extra)) = (v.as_object_mut(), ctx.st.execenv.info()) {
         obj.extend(extra);
     }

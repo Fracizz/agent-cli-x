@@ -66,8 +66,12 @@ pub fn base64_decode(text: &str) -> Option<Vec<u8>> {
 
 /// 流式计算文件的 SHA-256（十六进制）。
 pub fn sha256_file(path: &Path) -> std::io::Result<String> {
-    use std::io::Read;
-    let mut f = fs::File::open(path)?;
+    let file = fs::File::open(path)?;
+    Ok(hex(sha256_reader(file)?.finish().as_ref()))
+}
+
+/// Leave the digest open so a resumed download can extend it.
+pub fn sha256_reader(mut f: impl std::io::Read) -> std::io::Result<ring::digest::Context> {
     let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
     let mut buf = vec![0u8; 256 * 1024];
     loop {
@@ -77,7 +81,7 @@ pub fn sha256_file(path: &Path) -> std::io::Result<String> {
         }
         ctx.update(&buf[..n]);
     }
-    Ok(hex(ctx.finish().as_ref()))
+    Ok(ctx)
 }
 
 pub fn random_hex(n_bytes: usize) -> String {

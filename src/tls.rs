@@ -6,18 +6,35 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+use rustls::RootCertStore;
 use rustls::{
     ClientConfig, DigitallySignedStruct, DistinguishedName, ServerConfig, SignatureScheme,
 };
 use std::fs;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// 指纹不匹配时放进 rustls 错误里的标记，客户端据此给出明确提示。
 pub const MISMATCH_TAG: &str = "agent-cli-x-fingerprint-mismatch";
 
 pub fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
+}
+
+/// Public HTTPS downloads use WebPKI roots. Peer connections use their own pinned verifier.
+pub(crate) fn origin_config() -> Result<Arc<ClientConfig>> {
+    static CFG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+    if let Some(c) = CFG.get() {
+        return Ok(c.clone());
+    }
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let cfg = ClientConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| AppError::internal(e.to_string()))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(CFG.get_or_init(|| Arc::new(cfg)).clone())
 }
 
 pub fn fingerprint(der: &[u8]) -> String {
@@ -217,7 +234,7 @@ impl ClientCertVerifier for AnyClientCert {
     }
 }
 
-/// `identity` 非空时附带客户端证书（仅 hub 上报使用）。
+/// `identity` 非空时附带客户端证书（Hub 上报及反向连接使用）。
 pub fn client_config(
     pin: Option<&str>,
     identity: Option<Identity>,

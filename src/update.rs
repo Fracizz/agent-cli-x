@@ -7,14 +7,14 @@
 use crate::error::{AppError, Result};
 use crate::{config, http, platform, util};
 use rustls::pki_types::ServerName;
-use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
+use rustls::{ClientConnection, StreamOwned};
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{BufRead, BufReader, Cursor, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 const REPO: &str = "Fracizz/agent-cli-x";
@@ -132,21 +132,6 @@ fn tcp_connect(addr: &str, timeout: Duration) -> Result<TcpStream> {
     )))
 }
 
-fn tls_config() -> Result<Arc<ClientConfig>> {
-    static CFG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
-    if let Some(c) = CFG.get() {
-        return Ok(c.clone());
-    }
-    let mut roots = RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let cfg = ClientConfig::builder_with_provider(crate::tls::provider())
-        .with_safe_default_protocol_versions()
-        .map_err(|e| AppError::internal(e.to_string()))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    Ok(CFG.get_or_init(|| Arc::new(cfg)).clone())
-}
-
 /// 建立到 `u.host` 的 TLS 连接（有代理则先 CONNECT）。
 fn open(u: &Url, timeout: Duration) -> Result<StreamOwned<ClientConnection, TcpStream>> {
     let tcp = match proxy_addr()? {
@@ -177,7 +162,7 @@ fn open(u: &Url, timeout: Duration) -> Result<StreamOwned<ClientConnection, TcpS
     tcp.set_write_timeout(Some(timeout))?;
     let name = ServerName::try_from(u.host.clone())
         .map_err(|e| AppError::bad_request(format!("invalid host {}: {e}", u.host)))?;
-    let conn = ClientConnection::new(tls_config()?, name)
+    let conn = ClientConnection::new(crate::tls::origin_config()?, name)
         .map_err(|e| AppError::connect(format!("TLS error: {e}")))?;
     Ok(StreamOwned::new(conn, tcp))
 }
@@ -309,16 +294,7 @@ fn get_once(url: &str, max_body: u64, timeout: Duration, progress: bool) -> Resu
         progress,
         last_report: started,
     };
-    s.inner.write_all(
-        format!(
-            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: agent-cli-x/{}\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
-            u.path,
-            u.host,
-            http::VERSION
-        )
-        .as_bytes(),
-    )?;
-    s.inner.flush()?;
+    http::write_get(&mut s.inner, &u.host, &u.path, "")?;
     let mut r = BufReader::new(s);
     let head = http::read_response_head(&mut r)?;
     let location = head.header("location").map(str::to_string);

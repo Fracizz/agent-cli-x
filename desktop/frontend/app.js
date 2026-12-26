@@ -19,7 +19,7 @@ const PAGES = {
   jobs: { title: tr('任务'), draw: drawJobs },
   activity: { title: tr('活动'), sub: tr('其他机器对本机做过的操作'), draw: drawActivity },
   access: { title: tr('访问权限'), sub: tr('谁能访问本机，能访问哪些目录'), draw: drawAccess },
-  hub: { title: 'Hub', sub: tr('机器换了 IP，也能自动找到'), draw: drawHub },
+  hub: { title: 'Hub', sub: tr('自动更新地址，跨网络加密中继'), draw: drawHub },
   health: { title: tr('健康'), sub: tr('本机能否被稳定访问'), draw: drawHealth },
   settings: { title: tr('设置'), draw: drawSettings },
 }
@@ -329,7 +329,7 @@ function machineDrawer(name) {
           ico: 'access', onclick: () => { layer.close(); addDialog(null, m) },
         }),
         h('dl', { class: 'facts' },
-          row(tr('地址'), h('span', { class: 'mono' }, m.addr)), row(tr('主机'), info?.hostname ?? m.nodeName),
+          row(tr('地址'), h('span', { class: 'mono' }, m.addr, info?.via_hub && h('span', { class: 'pill' }, tr('经 Hub 中继')))), row(tr('主机'), info?.hostname ?? m.nodeName),
           row(tr('系统'), [osName(m), m.arch].filter(Boolean).join(' ')), row(tr('版本'), m.version), row(tr('访问关系'), state.relations && relText(relation(m.name))), row(tr('命令行'), info?.shell ?? m.shell),
           row(tr('运行身份'), info && `${info.exec_user}${info.exec_elevated ? tr('（管理员）') : ''}`),
           row(tr('目录'), info?.workspaces?.length && info.workspaces.map((w) => h('div', { class: 'mono' }, `${w.name}  ${w.path}`))),
@@ -400,7 +400,8 @@ function addDialog(found, target) {
       }
       const old = target ?? pairingTarget(p)
       const changed = old && old.fingerprint.toLowerCase() !== p.fingerprint
-      const fallback = addressAlias(hostPart(p.addr))
+      const fallback = p.addr === 'hub://' ? p.name : addressAlias(hostPart(p.addr))
+      const relay = h('input', { type: 'checkbox' })
       const name = h('input', { type: 'text', placeholder: fallback, maxLength: 64 })
       const remark = h('input', { type: 'text', maxLength: 300, placeholder: tr('可选，例如：测试环境数据库') })
       const submit = button(changed ? tr('替换并重新配对') : old ? tr('更新邀请') : tr('连接并添加'), {
@@ -408,7 +409,7 @@ function addDialog(found, target) {
           const alias = old?.name ?? (name.value.trim() || fallback)
           text.disabled = name.disabled = remark.disabled = true
           try {
-            await call('AddMachine', { ...p, name: alias }, remark.value, old?.fingerprint ?? '')
+            await call('AddMachine', { ...p, name: alias, addr: relay.checked ? 'hub://' : p.addr }, remark.value, old?.fingerprint ?? '')
           } finally { text.disabled = name.disabled = remark.disabled = false }
           layer.close()
           await reloadMachines()
@@ -428,6 +429,7 @@ function addDialog(found, target) {
           changed && [h('dt', null, tr('原指纹')), h('dd', { class: 'mono' }, old.fingerprint)],
           h('dt', null, changed ? tr('新指纹') : tr('指纹')), h('dd', { class: 'mono' }, p.fingerprint)),
         (changed || fromAddress) && h('label', { class: 'check' }, verified, h('span', null, tr('我已和对方核对，指纹一致'), h('small', null, tr('对方可在“健康”页看到自己的指纹')))),
+        p.addr !== 'hub://' && h('label', { class: 'check' }, relay, h('span', null, tr('仅通过 Hub 连接'), h('small', null, tr('双方需加入同一 Hub，对方需开启中继。')))),
         !old && field(tr('备注'), remark))
       put(foot, cancel, submit)
     }
@@ -774,7 +776,7 @@ async function drawHub() {
   put($('actions'), s.joined || s.hosting ? [button('', { ico: 'refresh', title: tr('刷新'), onclick: drawHub }), invite] : null)
 
   if (!s.joined && !s.hosting) {
-    return put($('view'), empty('hub', tr('还没有使用 Hub'), tr('路由器重新分配 IP 后，原来的地址就连不上了。Hub 是一个地址簿：机器把当前地址报给它，连不上时自动查到新地址。命令和文件不经过它，它也不保存访问令牌。'),
+    return put($('view'), empty('hub', tr('还没有使用 Hub'), tr('自建 Hub 可以找回机器的新地址。两台机器无法直连时，在被访问的机器上开启中继，就能通过 Hub 建立端到端加密连接。访问仍需配对。'),
       button(tr('加入已有的 Hub'), { kind: 'primary', ico: 'plus', onclick: () => joinHubDialog() }),
       button(tr('在本机运行 Hub'), { onclick: async () => {
         if (!await confirmBox({ title: tr('在本机运行 Hub？'), text: tr('适合一直开机、IP 固定的电脑。Hub 会立即启动，并随开机自动运行。\n\n需要一次管理员确认。'), action: tr('开始运行') })) return
@@ -783,26 +785,34 @@ async function drawHub() {
   }
   const where = s.hosting ? tr('本机') : s.addr
   const leaveHub = button(tr('离开'), { kind: 'small', onclick: async () => {
-    if (!await confirmBox({ title: tr('离开 Hub？'), text: tr('本机换了 IP 后，其他机器将无法自动找到它；其他机器换了 IP，本机也找不到。已登记的机器不受影响。'), action: tr('离开'), danger: true })) return
+    if (!await confirmBox({ title: tr('离开 Hub？'), text: tr('离开后将停止自动查找地址和建立新的中继连接，仍可直连已登记的机器。'), action: tr('离开'), danger: true })) return
     await call('LeaveHub'); toast(tr('已离开 Hub')); await reload()
   } })
   const stopHub = button(tr('停止运行'), { kind: 'small', onclick: async () => {
-    if (!await confirmBox({ title: tr('停止在本机运行 Hub？'), text: tr('已加入的机器换了 IP 后将无法自动找到{0}。地址没变的机器照常使用。\n\n登记记录会保留，需要一次管理员确认。', s.nodes.length > 1 ? tr('，目前有 {0} 台', s.nodes.length) : ''), action: tr('停止运行'), danger: true })) return
+    if (!await confirmBox({ title: tr('停止在本机运行 Hub？'), text: tr('已加入的机器将无法自动查找地址，中继连接也会断开{0}。仍可直连。\n\n登记记录会保留，需要一次管理员确认。', s.nodes.length > 1 ? tr('，目前有 {0} 台', s.nodes.length) : ''), action: tr('停止运行'), danger: true })) return
     await call('UnhostHub'); toast(tr('Hub 已停止')); await reload()
   } })
   // 本机每 10 分钟上报一次，超过两轮没有上报说明有问题
   const stale = s.registered && s.seenSecs > 1500
-  const bad = s.error || !s.joined, warn = !bad && state.overview.initialized && (!s.registered || stale)
+  const bad = s.error || !s.joined, warn = !bad && state.overview.initialized && !s.relayOnline && (!s.registered || stale)
   const now = Date.now() / 1000
   put($('view'),
     h('div', { class: `hero ${bad ? 'bad' : warn ? 'warn' : ''}` }, icon(bad || warn ? 'warn' : 'check'), h('div', { class: 'grow' },
       h('h2', null, s.error ? tr('连不上 Hub') : !s.joined ? tr('本机还没有加入自己运行的 Hub') : warn ? (stale ? tr('本机的地址没有及时上报') : tr('已连接，正在等待本机上报地址')) : s.hosting ? tr('Hub 正在本机运行') : tr('已连接 Hub')),
-      h('p', null, s.error ? tr('地址没变的机器照常使用；换了 IP 的机器暂时找不到。') : !s.joined ? tr('点“加入”，让本机也上报地址。') : warn ? tr('刚加入时需要等十几秒。如果一直这样，请到“健康”页确认本机服务正在运行。') : tr('机器换了 IP 后会自动更新，不需要重新配对。'))),
+      h('p', null, s.error ? tr('地址查找和中继暂不可用，仍可直连。') : !s.joined ? tr('点“加入”，让本机也上报地址。') : warn ? tr('刚加入时需要等十几秒。如果一直这样，请到“健康”页确认本机服务正在运行。') : tr('机器换了 IP 后会自动更新，不需要重新配对。'))),
       bad && !s.joined && button(tr('加入'), { kind: 'primary', onclick: async () => { const i = await call('InviteHub'); const j = await call('ParseHub', i.join); await call('JoinHub', { ...j, addr: '127.0.0.1:47822' }); await reload() } })),
     s.error && h('div', { class: 'callout bad' }, s.error),
     section(tr('连接')),
     h('div', { class: 'panel' },
       item('hub', s.hosting ? tr('Hub 由本机运行') : tr('Hub 地址'), s.hosting ? tr('开机自动运行，端口 47822。请保持这台电脑的 IP 不变') : where, s.hosting ? stopHub : s.joined && leaveHub),
+      s.joined && !s.error && state.overview.initialized && item('hub', tr('允许通过 Hub 访问本机'),
+        !s.relayEnabled ? tr('中继已关闭') : s.relayOnline ? tr('中继在线，已配对的机器可跨网络访问') : tr('中继未连接，请确认本机服务正在运行'),
+        button(s.relayEnabled ? tr('关闭中继') : tr('开启中继'), { kind: 'small', onclick: async () => {
+          if (!s.relayEnabled && !await confirmBox({ title: tr('开启中继'), text: tr('本机会主动连接 Hub。即使服务只监听回环地址，持有有效配对令牌的机器也能通过 Hub 访问本机。'), action: tr('开启') })) return
+          await call('SetHubRelay', !s.relayEnabled)
+          await reload()
+          setTimeout(() => { if (state.page === 'hub') drawHub() }, 6500)
+        } })),
       s.joined && !s.error && item('machines', tr('本机登记的地址'), s.registered ? tr('{0}，{1}上报', s.addrs.join(tr('，')), ago(s.seenSecs)) : state.overview.initialized ? tr('还没有上报') : tr('本机没有开放访问，不需要上报'))),
     s.hosting && [section(tr('已加入的机器'), tr('最近 25 分钟内上报过的显示为绿色')),
       h('div', { class: 'panel' }, s.nodes.length ? s.nodes.map((n) => item(h('span', { class: `dot ${now - n.seen < 1500 ? 'online' : 'offline'}` }), n.name, n.addrs.join(tr('，')), h('span', { class: 'muted' }, ago(Math.max(0, now - n.seen)))))
@@ -849,7 +859,7 @@ async function inviteHubDialog() {
       ips.length > 1 && h('div', { class: 'field' }, h('span', null, tr('其他机器连不上时，换一个本机地址')), h('div', null, segmented(ips.map((ip) => [ip, ip]), addr, async (ip) => {
         cmd = r.join.replace(`hub join ${addr} `, `hub join ${ip} `); code.textContent = cmd; await call('Copy', cmd); toast(tr('已复制新的命令'))
       }, tr('本机地址')))),
-      h('div', { class: 'callout' }, tr('所有机器用同一条命令，可以重复使用。命令里的密钥能查到机器地址，但不能访问任何机器。'))),
+      h('div', { class: 'callout' }, tr('同一条命令可重复使用。密钥可用于地址查询和申请中继连接，访问机器仍需配对。'))),
       h('footer', { class: 'layer-foot' }, button(tr('再次复制'), { ico: 'copy', onclick: async () => { await call('Copy', cmd); toast(tr('已复制')) } }), button(tr('完成'), { kind: 'primary', onclick: layer.close }))]
   })
 }
@@ -870,7 +880,7 @@ function explain(c) {
     'local serve': () => addr ? tr('正在运行，{0}，{1} 启动', addr[1], when(addr[3])) : d.startsWith('no serve') ? tr('没有运行，其他机器现在无法访问本机') : d.startsWith('running serve is') ? tr('正在运行的是另一个版本，重启后生效') : d.startsWith('something listens') && tr('端口被另一个程序或另一份 agent-cli-x 占用，请先关闭它，或在配置文件中修改 listen'),
     autostart: () => c.status === 'ok' ? tr('重启电脑后自动运行，无需登录') : /not found/.test(d) ? tr('没有设置，重启电脑后其他机器将无法访问') : /is disabled/.test(d) ? tr('自启任务被停用了') : /path differs/.test(d) ? tr('自启任务指向另一份 agent-cli-x，重启后可能运行旧版本') : d.startsWith('scheduled task') && tr('自启任务的设置不完整，长时间运行或使用电池时可能停止'),
     firewall: () => c.status === 'ok' ? (/is off/.test(d) ? tr('Windows 防火墙已关闭，当前不影响连接') : tr('已允许其他机器连接')) : c.status === 'warn' && tr('没有放行，其他机器可能连不上本机'),
-    hub: () => c.status === 'ok' ? tr('已连接，本机地址变化后其他机器仍能找到') : tr('连不上 Hub，本机地址变化后其他机器可能找不到'),
+    hub: () => c.status === 'ok' ? (d.includes('inbound relay online') ? tr('中继在线，已配对的机器可跨网络访问') : tr('已连接，本机地址变化后其他机器仍能找到')) : tr('请检查 Hub 连接、地址上报和中继状态'),
   }
   return table[c.check]?.() || d
 }

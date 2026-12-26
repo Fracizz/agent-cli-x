@@ -46,8 +46,80 @@ struct Target {
 
 /// 接管整条连接：成功时回 200，之后连接里就是目标地址的原始字节流。
 pub fn serve(ctx: Ctx, body: &[u8], conn: Conn) {
-    let opened = open(&ctx, body);
+    let opened = authorize(&ctx).and_then(|_| {
+        serde_json::from_slice(body)
+            .map_err(|e| AppError::bad_request(format!("bad proxy target: {e}")))
+            .and_then(|target| open(&ctx, target))
+    });
     relay(opened, conn, tunnel::LIMITS);
+}
+
+/// No client-controlled paths. Unlink the open file immediately on Unix;
+/// Windows closes and deletes it even if the connection or process dies.
+fn scratch(dir: &std::path::Path) -> Result<std::fs::File> {
+    let path = dir.join(format!(".fetch-{}.tmp", crate::util::random_hex(16)));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create_new(true).read(true).write(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(&path)?;
+    #[cfg(unix)]
+    std::fs::remove_file(path)?;
+    Ok(file)
+}
+
+pub fn fetch(ctx: &Ctx, body: serde_json::Value, mut w: impl Write) {
+    let result = (|| -> Result<_> {
+        authorize(ctx)?;
+        let req = serde_json::from_value(body)
+            .map_err(|_| AppError::bad_request("invalid fetch request"))?;
+        let mut file = scratch(&ctx.st.home)?;
+        let mut slot = None;
+        let max = ctx
+            .st
+            .cfg
+            .policy
+            .max_transfer_mb
+            .saturating_mul(1024 * 1024);
+        let meta = crate::fetch::spool(
+            &req,
+            |host, port| {
+                drop(slot.take());
+                let (stream, permit) = open(
+                    ctx,
+                    Target {
+                        host: host.into(),
+                        port,
+                    },
+                )?;
+                slot = Some(permit);
+                stream.set_read_timeout(Some(crate::fetch::STALL))?;
+                stream.set_write_timeout(Some(crate::fetch::STALL))?;
+                Ok(stream)
+            },
+            &mut file,
+            max,
+        )?;
+        Ok((file, meta, slot))
+    })();
+    match result {
+        Err(e) => {
+            let _ = http::write_error(&mut w, &e);
+        }
+        Ok((mut file, meta, _slot)) => {
+            let _ = http::write_head(&mut w, 200, "application/octet-stream")
+                .and_then(|_| crate::frame::write_header(&mut w, &meta))
+                .and_then(|_| std::io::copy(&mut file, &mut w));
+        }
+    }
 }
 
 /// `/v1/forward`：连到本机回环地址上的端口（`forward` 命令），之后同 `/v1/connect`。
@@ -96,7 +168,7 @@ fn relay(opened: Result<(TcpStream, Permit)>, mut conn: Conn, limits: tunnel::Li
     }
 }
 
-fn open(ctx: &Ctx, body: &[u8]) -> Result<(TcpStream, Permit)> {
+fn authorize(ctx: &Ctx) -> Result<()> {
     let audit = |ok: bool, detail| {
         ctx.st
             .audit
@@ -117,8 +189,16 @@ fn open(ctx: &Ctx, body: &[u8]) -> Result<(TcpStream, Permit)> {
         audit(false, json!({"error": reason}));
         return Err(AppError::denied(reason));
     }
-    let t: Target = serde_json::from_slice(body)
-        .map_err(|e| AppError::bad_request(format!("bad proxy target: {e}")))?;
+    Ok(())
+}
+
+fn open(ctx: &Ctx, t: Target) -> Result<(TcpStream, Permit)> {
+    let audit = |ok: bool, detail| {
+        ctx.st
+            .audit
+            .log(&ctx.ip, &ctx.caller, "net_connect", ok, detail)
+    };
+    let policy = &ctx.st.cfg.policy;
     if t.port == 0
         || t.host.is_empty()
         || t.host.len() > 255

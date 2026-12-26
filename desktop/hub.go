@@ -28,12 +28,14 @@ type HubNode struct {
 
 type HubState struct {
 	// Joined 表示本机加入了一个 Hub；Error 非空表示现在连不上它。
-	Joined     bool     `json:"joined"`
-	Addr       string   `json:"addr"`
-	Registered bool     `json:"registered"`
-	Addrs      []string `json:"addrs"`
-	SeenSecs   int64    `json:"seenSecs"`
-	Error      string   `json:"error,omitempty"`
+	Joined       bool     `json:"joined"`
+	Addr         string   `json:"addr"`
+	Registered   bool     `json:"registered"`
+	Addrs        []string `json:"addrs"`
+	SeenSecs     int64    `json:"seenSecs"`
+	RelayEnabled bool     `json:"relayEnabled"`
+	RelayOnline  bool     `json:"relayOnline"`
+	Error        string   `json:"error,omitempty"`
 	// Hosting 表示 Hub 由本机运行。
 	Hosting bool      `json:"hosting"`
 	Nodes   []HubNode `json:"nodes"`
@@ -96,15 +98,18 @@ func (d *Desk) Hub(ctx context.Context) HubState {
 	}
 	s.Joined = true
 	var v struct {
-		Hub        string   `json:"hub"`
-		Registered bool     `json:"registered"`
-		Addrs      []string `json:"addrs"`
-		SeenSecs   int64    `json:"seen_secs"`
+		Hub          string   `json:"hub"`
+		Registered   bool     `json:"registered"`
+		Addrs        []string `json:"addrs"`
+		SeenSecs     int64    `json:"seen_secs"`
+		RelayEnabled bool     `json:"relay_enabled"`
+		RelayOnline  bool     `json:"relay_online"`
 	}
 	if err := d.cli.query(ctx, &v, "hub", "status"); err != nil {
 		s.Error = err.Error()
 		return s
 	}
+	s.RelayEnabled, s.RelayOnline = v.RelayEnabled, v.RelayOnline
 	s.Addr, s.Registered, s.SeenSecs = v.Hub, v.Registered, v.SeenSecs
 	if v.Addrs != nil {
 		s.Addrs = v.Addrs
@@ -125,6 +130,15 @@ func (d *Desk) JoinHub(ctx context.Context, j HubJoin) error {
 		return err
 	}
 	_, err := d.cli.run(ctx, callTimeout, j.Key, "--json", "hub", "join", j.Addr, "--key", "-", "--fingerprint", j.Fingerprint)
+	return err
+}
+
+func (d *Desk) SetHubRelay(ctx context.Context, enabled bool) error {
+	mode := "off"
+	if enabled {
+		mode = "on"
+	}
+	_, err := d.cli.run(ctx, callTimeout, "", "--json", "hub", "relay", mode)
 	return err
 }
 

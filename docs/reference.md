@@ -41,7 +41,7 @@ Each host can run the same binary as a client and server. Pairing authorises a c
 | `autostart status\|enable\|disable` | start `serve` at boot (Windows scheduled task, for the current user). `enable` registers or repairs the task and needs one UAC prompt; `--firewall` adds the inbound rule with the same prompt. Without an interactive terminal it prints the command to run instead, unless `--uac` is given. `--hub` manages `hub serve` instead: `enable --hub` also starts it, `disable --hub` stops it. On Linux see [Start at boot](#start-at-boot-recommended) |
 | `token add\|list\|set\|remove\|rotate` | per-caller tokens for this machine (`rotate default` replaces the config token); `add <name> --no-relay` / `set <name> --no-relay\|--allow-relay` stops that caller from hopping to other machines through this one; `add <name> --code [--ttl 8h]` issues an authorization code: a full-access temporary token valid 4h by default (or 8h), rejected with 101 once expired; when every code has expired and no permanent caller token exists (the default token does not count), `serve` stops itself (exit 0); `rotate <name> [--ttl 8h]` renews it |
 | `peer add\|set\|list\|remove` | manage peers (`~/.agent-cli-x/peers.toml`); `list` shows the cached OS/arch and shell, refreshed by `peer add`, `info`, `upgrade` and `cp`; `set <name> --addr <ip:port>` / `--token <t>` changes a peer's address or token after checking it against the registered fingerprint; peers with no cached OS (registered by an older version) are looked up automatically (an unreachable one is retried at most once a day) |
-| `hub serve\|invite\|join\|status\|leave` | address book for machines whose IP changes: unreachable peers are found again by certificate fingerprint; see [Hub](#hub-peers-whose-ip-changes) |
+| `hub serve\|invite\|join\|relay\|status\|leave` | self-hosted address discovery and optional encrypted relay, see [Hub](#self-hosted-hub) |
 | `info <peer>` | OS, shell, the user `exec` runs as, installed dev tools (git, rg, python, node, cargo, go, docker ...), Windows POSIX tools and Git Bash, workspaces, deny rules; `info @all` is a one-line-per-peer overview. `--json` adds `reverse`: `{"access":true,"token":"<name>"}` when the peer has this machine registered with a token that still works, `{"access":false}` when it has not (`"registered":true`: its token was revoked or expired); absent when the peer is older than 0.0.28 or this machine has no `init` |
 | `desktop windows <peer> [--title text] [--max N] [--offset N]` | visible Windows top-level windows, IDs, physical rectangles and per-window DPI |
 | `desktop screenshot <peer> [--window foreground\|ID\|--screen\|--region X,Y,W,H] [--out local.png]` | native PNG capture, automatically downloaded to this machine; foreground window by default |
@@ -62,11 +62,12 @@ Each host can run the same binary as a client and server. Pairing authorises a c
 | `sync <peer> <local-dir> <dest> [--pull] [--delete] [--dry-run] [--force]` | keep a local directory and a peer directory in step: sends a manifest (path, size, sha256) and only new or changed files move. Pushes by default; `--pull` brings the peer's changes into the local directory. Honors `.gitignore` (`--no-ignore` to include ignored files) and `--exclude`, skips `.git` and symlinks. Each sync is remembered (`~/.agent-cli-x/sync/`), so the next one is a three-way comparison: a file changed only on the receiving side is left alone and reported, a file changed on both sides is a conflict (exit 105, nothing is changed). `--delete` removes files the sending side no longer has, except files ignored by either side's `.gitignore` and files created on the receiving side since the last sync. `--force` ignores the record and makes the receiving side match the sending side. Pushed changes form one operation (`rollback <op_id>`); local files a pull replaces or deletes are copied to `~/.agent-cli-x/sync-backup/` (kept 7 days). Files the peer's path rules don't allow are skipped and listed |
 | `cp <src-peer> <src> <dst-peer> <dest>` | copy between two peers: streamed through this machine without touching its disk (`--exclude`; undo on the destination with `rollback`). The destination needs 0.0.4+; with an older one it falls back to a temporary local copy that is deleted afterwards |
 | `rollback <peer> <op_id>` | undo a write/edit/put/rm; peer `@local` undoes a change a caller made on this machine (op IDs are in `~/.agent-cli-x/audit/`) |
+| `fetch <peer> <URL> --out <file> [--sha256 HEX]` | Download one HTTP(S) file, automatically retry and verify it. See [File downloads](#file-downloads) |
 | `proxy <peer> -- <command>` | run a **local** command with its HTTP(S) downloads going out through the peer; see [Network proxy](#network-proxy) |
 | `forward <peer> <port\|local:remote>... [-- <command>]` | reach TCP ports on the peer's loopback from `127.0.0.1` here (dev servers, debuggers, databases); see [Port forwarding](#port-forwarding) |
 | `skill` | print the agent guide |
 
-Paths use `workspace:relative/path`. See `agent-cli-x --help`.
+Paths use `workspace:relative/path`. Use `agent-cli-x -h` for the grouped index, `agent-cli-x --help` for guidance on choosing commands, and `agent-cli-x help exec` for individual options. `job list B --max 10` accepts the original `--limit` spelling. For `ls` and `grep`, pass `next_offset` to `--offset` to skip rows. For `job logs`, use the byte `offset` returned by the last read.
 
 After verifying the fingerprint, `peer add` shares the caller’s hostname with the peer. On successful authentication the peer logs the source IP and hostname for display. The hostname plays no role in authentication. Routine `info` checks do not send it.
 
@@ -90,10 +91,15 @@ The same data budgets apply to ordinary output and JSON. JSON escaping, metadata
 | `desktop windows` | 50 windows / 32KB of entries; titles clipped to 200 characters | `--offset` / `next_offset`, `--max`; `--full` preserves titles and raises the page byte cap to 8MB, while `--max` still applies |
 | `desktop screenshot` | PNG preview: longest edge <=1600 pixels and <=1MB; shrinks further if needed | `--max-edge N`, a smaller `--region`, or `--full` for original pixels (hard cap 64M pixels / 32MB PNG) |
 
+- Use `agent-cli-x exec B --smart "cargo test"` or `agent-cli-x job logs B ID --smart --follow` for noisy logs. The view is produced at the end of the call. It shares the usual combined line and byte budget, folds consecutive identical complete lines on the same stream (`[L12 ×8]` means eight occurrences starting at line 12 of this read), and favors errors, nearby lines, stack frames and warnings even on exit 0. Long lines can show the beginning, a diagnostic excerpt and the end. Selection is heuristic. Use regular output for data or patches. `--smart` conflicts with `--full`, `--out` and `--detach`.
+- Folded copies count as omitted. The local `log` contains the unabridged decoded text received in this call. Check `log_error` if saving failed (`log` is null) and `remote_log_error` for an incomplete job log on the peer. Check disk space before retrying a log read. Avoid re-running a command with side effects.
+- `agent-cli-x job logs B ID --json` returns `status`, `exit_code` and the next UTF-8 byte `offset`. Pass it unchanged to `agent-cli-x job logs B ID --offset N --follow`. This reads only new bytes, including after a folded view. The cursor advances over omitted text. Reuse the earlier offset to recover that range. Invalid byte boundaries or offsets past EOF return 110 on updated peers.
+- For job logs, success requires `status=exited` and `exit_code=0`. A poll of a running job returns CLI 0 with JSON `exit_code=null`. A lost job returns CLI 1 with a null code. A killed job returns 137. A timeout returns CLI 104 with `status=timed_out`. An interrupted read with complete frames reports `status=unknown`, a resume offset and an error.
+- In JSON, read `log` for the recovery path and `log_error` for save failures. The inline omission marker in a regular log view no longer repeats the path.
 - JSON reports `truncated`, omitted line/byte/character counts, and a log path or continuation cursor. List/search pages stop after detecting another result, so the remaining count is a lower bound. Ordinary output gives the equivalent retrieval command on stderr. Page order is stable while the tree and file contents remain unchanged.
 - `ls` / `grep --full` removes byte and row clipping; `--max` still applies. Old peers without pagination reject a requested nonzero offset with an upgrade hint rather than silently repeating the first page.
 - An explicit `read --lines START:END` permits long lines but remains capped by `max_read_kb`; a single line exceeding that cap returns an error with a download command.
-- Explicit large-output representations remain memory-bounded: single-peer `--full --json` keeps at most 1MB total, and multi-peer `--full` keeps 8MB per peer. Any remainder is available in the full local log. Single-peer ordinary `--full` streams all output.
+- Explicit large-output representations remain memory-bounded: single-peer `--full --json` keeps at most 1MB total, and multi-peer `--full` keeps 8MB per peer. Check the local log for the remainder and verify there is no `log_error`. Single-peer ordinary `--full` streams all output.
 
 ### Native Windows desktop observation
 
@@ -135,6 +141,18 @@ How it works: while the command runs, this machine listens on a random `127.0.0.
 - The peer refuses loopback, link-local and its own addresses unless `net_proxy_local = true`. Other LAN addresses the peer can reach **are** reachable.
 - Tokens issued with `--no-relay` are refused. Every target `host:port` is written to the peer's audit log.
 - Limits: 48 simultaneous connections (further ones wait), idle connections close after 5 minutes. Revoking a token doesn't cut connections already open.
+
+### File downloads
+
+```bash
+agent-cli-x fetch dev https://example.com/big.zip --out ./big.zip
+agent-cli-x fetch dev "$URL" --out ./tool.zip --sha256 "$SHA256" --json
+```
+
+- `--via auto` uses the existing proxy tunnel. If the connection fails before a valid HTTP response, it tries the peer download endpoint. `--via proxy` keeps HTTPS termination on the caller. `--via peer` sends the full URL, including any query string, to the peer. The peer downloads into an automatically deleted file and sends back the data and SHA-256 over the authenticated connection. This route needs a peer with `fetch` support and respects `max_transfer_mb`. Both routes require `net_proxy` and apply `net_proxy_local` and `--no-relay` on every hop. No external downloader is needed.
+- Supply the publisher's 64-digit hexadecimal `--sha256` to verify the artifact against a known digest. The built-in check compares the received bytes to the saved file. Existing output and digest mismatches return 105. The file is published only after verification, using a hard link in the destination directory.
+- Transient failures get two retries by default (`--retries 0` to `8`). Re-run the same command to resume. A partial file stays beside the output in a hidden `.acx-fetch-*` directory when a strong ETag or expected hash is available. If the origin ignores the range, the download starts over. An invalid range gets one clean restart. Each body has a 30-minute limit and read stalls time out after 30 seconds.
+- Success prints one line. JSON includes `via`, `attempts`, `resumed_bytes`, `bytes`, `sha256` and `out`. Use `--via proxy` with private HTTPS URLs if the peer should only see the destination host and port.
 
 ### Port forwarding
 
@@ -200,37 +218,61 @@ Every machine runs `serve` and registers the others as peers, so A, B and C can 
 - **Broken config at startup.** Every time `serve` starts successfully it saves a copy as `~/.agent-cli-x/config.toml.last-good`. If `config.toml` later fails to parse or validate, `serve` logs the error and runs on that copy instead of exiting, so the machine stays reachable. `info` then shows a `配置异常` line (`config_error` in `--json`), `info @all` marks the peer, and `doctor` on the machine reports the config as failed. Fix the file and run `restart <peer>`. Note that the old copy may carry looser rules than the ones you were trying to set. A missing `config.toml` does not fall back.
 - **Change the listen port.** `set-port <peer> <port>` asks the peer to listen on the new port as well, confirms through the new port that this machine can reach it, and only then writes `listen` into the peer's `config.toml` and closes the old port. No restart is needed. If the new port can't be reached (a firewall or cloud security group), the change is rolled back and the old port keeps working. Other machines that registered the peer must run `peer set <name> --addr <ip:new-port>`, and the command prints that line for you. Firewall: when the peer's `serve` runs as admin/root it opens the new port itself (Windows: the per-program rule covers every port; Linux: allows the new port in ufw/firewalld) and, once switched, removes the rule it had added for the old port (on Windows, an old per-port `agent-cli-x` rule once the per-program rule exists; on Linux, only ports agent-cli-x opened itself). A rolled-back or expired switch removes the rule for the new port again. Without those rights the error tells you to run `agent-cli-x firewall open` on the peer.
 - **Handshake failures.** When TCP connects but TLS fails, the error says why. A dropped connection usually means something other than `serve` is on that port, for example a port forwarder whose backend `serve` has exited. Check the peer's `~/.agent-cli-x/serve-logs/`.
-- **Not supported:** relaying through another machine (A → B → C) or finding unregistered machines. A [hub](#hub-peers-whose-ip-changes) only finds the new address of a peer you already registered. Every pair of machines must reach each other directly on the listen port. ([`proxy`](#network-proxy) only forwards a local command's internet traffic; it doesn't forward agent-cli-x calls.)
+- A [hub](#self-hosted-hub) can relay a paired connection. It grants no access to other peers or to the host running the hub.
 
-### Hub: peers whose IP changes
+### Self-hosted hub
 
-`peers.toml` stores each peer's address, so a new DHCP lease normally means `peer set <name> --addr` on every caller. A hub does this automatically. It is an address book on one machine; calls still go directly between machines.
+Run a hub on a server both machines can reach. Discovery and relay share one TCP port (47822 by default). The hub needs neither a regular `serve` process nor any peer tokens.
 
 ```bash
-# On the hub machine (its own address must not change)
-agent-cli-x hub serve                  # foreground, port 47822; run it under a service manager, see below
-agent-cli-x hub invite                 # prints the join command, including the join key
-
-# On every other machine: the printed command
-agent-cli-x hub join 10.0.0.2 --key <join key> --fingerprint <hub fingerprint>
-agent-cli-x hub status                 # hub reachable? which address does it have for this machine?
+# In separate terminals on the server, substitute a reachable IP or DNS name
+agent-cli-x hub serve
+agent-cli-x hub invite --host hub.example.org
 ```
 
+Alternatively, build and run the [Compose service](../deploy/hub/compose.yaml) from source.
+
+```bash
+cd deploy/hub
+docker compose up -d --build
+docker compose exec hub agent-cli-x hub invite --host hub.example.org
+```
+
+Keep the named `hub-data` volume across upgrades for the certificate, join key and address records. To use a different external port, e.g. 16003, set `export HUB_PORT=16003` before starting Compose and add `--port 16003` to the invite command. Any reverse proxy must pass raw TCP through unchanged.
+
+**Connect A to B**
+
+1. Run the printed `agent-cli-x hub join …` on A and B. Share the join key only with trusted machines.
+2. On B, run a relay-capable `serve` and enable inbound relay with `agent-cli-x hub relay on` or add `--relay` when joining. Check for `inbound relay online` in `agent-cli-x hub status` after a few seconds. On Windows use the Hub page.
+3. If paired already, run `agent-cli-x info B` on A. Relayed calls show `via hub` (`via_hub: true` in JSON). For first pairing without direct access, run `agent-cli-x token add A` on B. Replace the address in the printed pairing command with `hub://`, keep B’s token and fingerprint and run it on A. On desktop select “Connect only through the hub” when adding the machine.
+
+```bash
+# On A, supply B's token on stdin
+agent-cli-x peer add B hub:// --fingerprint <B-fingerprint> --token -
+agent-cli-x exec B "echo ok"
+# Change an existing pairing to relay only, or back to direct first
+agent-cli-x peer set B --addr hub://
+agent-cli-x peer set B --addr 10.0.0.3:47821
+```
+
+- **Relay.** B opens an outbound control connection using its own certificate. A pins B’s certificate again inside the tunnel before sending the peer token. The hub can observe timing and volume. Commands, files and forwarded traffic stay encrypted end to end and B enforces the same token and policies. Audit records show `hub:IP` for the relay source. Even a loopback-only service accepts remote connections when explicitly enabled.
+- **Stopping.** `hub relay off` stops new inbound relay connections. `hub leave` leaves the hub. Existing sessions can finish. In `hub status --json`, `relay_enabled` is the local switch, `relay_online` indicates a live control connection and `registered` indicates an address record.
+- **Limits.** Up to 32 relay listeners share the hub’s 64 connection handlers with requests and active tunnels. Tunnels idle in both directions for about 30 minutes are closed.
 - **Reporting.** On a joined machine, `serve` reports its LAN addresses at startup, within 10 seconds of a change (IP, or port after `set-port`) and every 10 minutes. `join` and `leave` need no `serve` restart. VPN/proxy/container adapters are skipped as in `whoami --pair`; use `hub join ... --advertise <host[:port]>` to report a fixed address instead (port mapping, NAT). A `serve` listening only on loopback reports nothing.
-- **Looking up.** Only when connecting to a registered peer fails (100), or a different machine answers at its address (106). The caller asks the hub, connects to the reported addresses with the **registered** fingerprint, and on a match saves the address and prints `[agent-cli-x: B moved <old> -> <new>; peers.toml updated]` on stderr. This happens before the request is sent, so a command never runs twice. If it doesn't help, the original error and exit code stay, with a note such as `hub: same address, machine last reported 3h ago` (the machine is probably off). `peer add`, `peer set --addr` and `set-port` never replace the address you gave.
+- **Looking up.** Only when connecting to a registered peer fails (100), or a different machine answers at its address (106). The caller asks the hub, connects to the reported addresses with the **registered** fingerprint, and on a match saves the address and prints `[agent-cli-x: B moved <old> -> <new>; peers.toml updated]` on stderr. When the relay is online and a short search for a direct address fails, the caller falls back to relay without changing the stored address. Route selection ends before sending a request. `hub://` always uses the relay. `set-port` requires direct verification. If it doesn't help, the original error and exit code stay, with a note such as `hub: same address, machine last reported 3h ago` (the machine is probably off). `peer add`, `peer set --addr` and `set-port` never replace the address you gave.
 - **Windows.** `agent-cli-x autostart enable --hub --firewall` runs the hub now and at every boot as a scheduled task (`agent-cli-x-hub`), with one UAC prompt; `autostart disable --hub` stops and removes it.
 - **More machines.** Any joined machine can print the join command with `hub invite`.
 - **Callers only.** A machine that only calls others doesn't need `init`: `hub join` is enough.
 - **Security.** The hub knows fingerprints, machine names and addresses, never peer tokens. Reports are authenticated by the machine's own TLS certificate, so holding the join key is not enough to register an address for someone else. A compromised hub can reveal the address list or return wrong addresses (the call then fails), but can't impersonate a peer. The join key is in `~/.agent-cli-x/hub.toml` on each machine and `~/.agent-cli-x/hub/join-key` on the hub. To replace it, delete `join-key`, restart the hub and join again everywhere.
-- **If the hub is down**, peers whose address hasn't changed work as before. Its records survive a restart (`~/.agent-cli-x/hub/nodes.json`).
-- **Versions.** The caller and the moved machine both need 0.0.26 or newer.
+- **If the hub is down**, peers whose address hasn't changed work as before. Relay sessions drop and listeners reconnect automatically. Address records survive a restart (`~/.agent-cli-x/hub/nodes.json`).
+- **Versions.** Address discovery requires 0.0.26 or newer. Relay requires support on all three machines. Existing configurations keep inbound relay off.
 
 The hub needs no access to the machine it runs on, so on Linux run it as a throwaway system user:
 
 ```ini
 # /etc/systemd/system/agent-cli-x-hub.service
 [Unit]
-Description=agent-cli-x hub (address book)
+Description=agent-cli-x hub
 After=network-online.target
 Wants=network-online.target
 

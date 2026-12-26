@@ -1,6 +1,6 @@
-//! hub 服务端：保存“证书指纹 → 地址”，数据与密钥都在 `<home>/hub/`，与本机 serve 互不影响。
+//! Hub 服务端：地址记录与密钥保存在 `<home>/hub/`。中继连接与票据只保留在内存中。
 
-use super::{DEFAULT_PORT, MAX_ADDRS};
+use super::{relay, DEFAULT_PORT, MAX_ADDRS};
 use crate::error::{AppError, Result};
 use crate::{http, netif, server::log, tls, util};
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
@@ -37,6 +37,7 @@ struct Hub {
     nodes: Mutex<BTreeMap<String, Node>>,
     path: PathBuf,
     active: AtomicUsize,
+    relay: relay::Registry,
 }
 
 /// hub 数据目录。
@@ -65,9 +66,34 @@ fn ensure_files(dir: &Path) -> Result<(String, String)> {
     Ok((key, tls::local_fingerprint(dir)?))
 }
 
+fn invite_host(host: &str) -> Result<String> {
+    let raw = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(ip) = raw.parse::<std::net::Ipv6Addr>() {
+        return Ok(format!("[{ip}]"));
+    }
+    if host.len() <= 253
+        && host.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+    {
+        return Ok(host.into());
+    }
+    Err(AppError::bad_request(
+        "use --host with a DNS name or IP and --port for the port",
+    ))
+}
+
 /// 其他机器加入 hub 的命令，以及其他候选地址。本机没有运行过 hub、但加入了别处的 hub 时，
 /// 给出那个 hub 的命令：接入密钥本来就保存在每台已加入的机器上。
-pub fn invite(home: &Path, port: u16) -> Result<(String, Vec<String>)> {
+pub fn invite(home: &Path, host: Option<&str>, port: u16) -> Result<(String, Vec<String>)> {
     if !dir(home).join("join-key").exists() {
         if let Some(c) = super::load(home)? {
             return Ok((
@@ -79,9 +105,14 @@ pub fn invite(home: &Path, port: u16) -> Result<(String, Vec<String>)> {
             ));
         }
     }
+    let (ip, others) = match host {
+        Some(host) => (invite_host(host)?, Vec::new()),
+        None => {
+            let (best, others) = netif::pair_ips();
+            (best.unwrap_or_else(|| "<hub-IP>".into()), others)
+        }
+    };
     let (key, fp) = ensure_files(&dir(home))?;
-    let (best, others) = netif::pair_ips();
-    let ip = best.unwrap_or_else(|| "<hub-IP>".into());
     let at = if port == DEFAULT_PORT {
         ip
     } else {
@@ -162,27 +193,47 @@ fn handle(hub: &Hub, tcp: TcpStream) {
         }
         let body: Value = serde_json::from_slice(&req.body)
             .map_err(|e| AppError::bad_request(format!("invalid JSON: {e}")))?;
+        // 身份只取自已验证握手签名的证书，不能由请求体指定。
+        let owner = || {
+            conn.get_ref()
+                .conn
+                .peer_certificates()
+                .and_then(|c| c.first())
+                .map(|cert| tls::fingerprint(cert.as_ref()))
+                .ok_or_else(|| AppError::bad_request("machine certificate required"))
+        };
         match req.path.as_str() {
-            "/v1/hub/report" => {
-                // 握手已验证对方持有该证书的私钥，指纹不可能是别人的
-                let cert = conn
-                    .get_ref()
-                    .conn
-                    .peer_certificates()
-                    .and_then(|c| c.first())
-                    .ok_or_else(|| {
-                        AppError::bad_request("report needs the machine's own certificate")
-                    })?;
-                let fp = tls::fingerprint(cert.as_ref());
-                hub.report(&fp, &body, ip.as_deref())
+            "/v1/hub/report" => hub.report(&owner()?, &body, ip.as_deref()).map(Some),
+            "/v1/hub/lookup" => Ok(Some(hub.lookup(&body))),
+            "/v1/hub/listen" => {
+                let fp = owner()?;
+                hub.relay.listen(fp, conn.get_mut())?;
+                Ok(None)
             }
-            "/v1/hub/lookup" => Ok(hub.lookup(&body)),
+            "/v1/hub/accept" => {
+                let fp = owner()?;
+                hub.relay.accept(
+                    &fp,
+                    body["ticket"].as_str().unwrap_or_default(),
+                    conn.get_mut(),
+                )?;
+                Ok(None)
+            }
+            "/v1/hub/dial" => {
+                let fp = body["fingerprint"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                hub.relay.dial(&fp, conn.get_mut())?;
+                Ok(None)
+            }
             other => Err(AppError::not_found(format!("unknown endpoint {other}"))),
         }
     })();
     let s = conn.get_mut();
     let _ = match result {
-        Ok(v) => http::write_json(s, 200, &v),
+        Ok(None) => return, // 已升级连接，不再向裸 TCP 写控制层 TLS 记录
+        Ok(Some(v)) => http::write_json(s, 200, &v),
         Err(e) => http::write_error(s, &e),
     };
     s.conn.send_close_notify();
@@ -232,6 +283,7 @@ impl Hub {
             nodes: Mutex::new(nodes),
             path,
             active: AtomicUsize::new(0),
+            relay: relay::Registry::default(),
         })
     }
 
@@ -285,13 +337,15 @@ impl Hub {
             .as_str()
             .unwrap_or_default()
             .to_ascii_lowercase();
+        let online = self.relay.online(&fp);
         match self.lock().get(&fp) {
             Some(n) => json!({
                 "found": true,
+                "relay_online": online,
                 "addrs": n.addrs,
                 "seen_secs": util::unix_now().saturating_sub(n.seen),
             }),
-            None => json!({"found": false}),
+            None => json!({"found": false, "relay_online": online}),
         }
     }
 }
@@ -319,6 +373,7 @@ mod tests {
             key,
             fingerprint: tls::local_fingerprint(dir).unwrap(),
             advertise: Vec::new(),
+            relay: false,
         }
     }
 
@@ -363,6 +418,63 @@ mod tests {
             lookup(&again, &fp_a).unwrap().unwrap().addrs,
             ["10.0.0.9:1"]
         );
+    }
+
+    #[test]
+    fn public_invite_host() {
+        assert_eq!(invite_host("hub.example.org").unwrap(), "hub.example.org");
+        assert_eq!(invite_host("::1").unwrap(), "[::1]");
+        for bad in [
+            "",
+            "--key",
+            "host:80",
+            "host;cmd",
+            "host\ncmd",
+            "host --key",
+        ] {
+            assert!(invite_host(bad).is_err());
+        }
+    }
+
+    #[test]
+    fn relay_checks_owner_ticket_and_inner_certificate() {
+        use super::super::{request, save};
+        use std::io::Read;
+        let tmp =
+            Tmp(std::env::temp_dir().join(format!("agent-cli-x-relay-{}", util::random_hex(6))));
+        let (a, b) = (tmp.0.join("a"), tmp.0.join("b"));
+        let fp = tls::generate(&a).unwrap();
+        tls::generate(&b).unwrap();
+        let mut cfg = start(&tmp.0.join("hub"));
+        cfg.relay = true;
+        save(&a, &cfg).unwrap();
+        save(&b, &cfg).unwrap();
+        assert!(request(&cfg, "/v1/hub/listen", &json!({}), None).is_err());
+        let mut control = request(
+            &cfg,
+            "/v1/hub/listen",
+            &json!({}),
+            Some(tls::identity(&a).unwrap()),
+        )
+        .unwrap();
+        let caller = cfg.clone();
+        let task = thread::spawn(move || relay::dial(&caller, &fp, super::super::REPLY_TIMEOUT));
+        let mut id = [0; 32];
+        control.read_exact(&mut id).unwrap();
+        let ticket = std::str::from_utf8(&id).unwrap();
+        assert_eq!(
+            relay::accept(&b, &cfg, ticket).unwrap_err().code,
+            "policy_denied"
+        );
+        let mut tcp = relay::accept(&a, &cfg, ticket).unwrap();
+        assert_eq!(
+            relay::accept(&a, &cfg, ticket).unwrap_err().code,
+            "policy_denied"
+        );
+        // 反向连接确由 A 建立，但若内层换成 B 的证书，调用方仍拒绝。
+        let mut wrong = ServerConnection::new(tls::server_config(&b).unwrap().0).unwrap();
+        let _ = wrong.complete_io(&mut tcp);
+        assert_eq!(task.join().unwrap().unwrap_err().code, "fingerprint");
     }
 
     #[test]

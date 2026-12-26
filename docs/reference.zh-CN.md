@@ -4,7 +4,7 @@
 
 这里是常用功能的中文说明。全部命令、配置字段和退出码以[英文完整参考](reference.md)为准。
 
-[配置与授权](#配置与授权) · [常用操作](#常用操作) · [远程开发](#远程开发) · [经对端下载（代理）](#经对端下载代理) · [输出上限](#输出上限) · [多台机器](#多台机器) · [安全与权限](#安全与权限)
+[配置与授权](#配置与授权) · [常用操作](#常用操作) · [远程开发](#远程开发) · [经对端下载（代理）](#经对端下载代理) · [输出上限](#输出上限) · [多台机器](#多台机器) · [自部署 Hub](#自部署-hub) · [安全与权限](#安全与权限)
 
 ## 配置与授权
 
@@ -35,6 +35,8 @@
 | 把本地文件作为远端命令的标准输入 | `agent-cli-x exec build-01 --stdin dump.sql "psql app"` |
 | 诊断本机服务与已登记的对端 | `agent-cli-x doctor` |
 
+用 `agent-cli-x -h` 快速查找命令，`agent-cli-x --help` 了解不同任务该用哪个命令，`agent-cli-x help exec` 查看具体参数。`job list B --max 10` 仍兼容 `--limit`。`ls` 和 `grep` 的 `--offset` 使用上一页的 `next_offset` 跳过条目，`job logs` 则使用上一轮返回的字节位置 `offset`。
+
 路径用 `工作区名:相对路径`。使用 `exec --detach` 可运行后台任务，再通过 `job list`、`job logs` 或 `job kill` 管理。可用 `rollback` 撤销支持回滚的写入、编辑、上传与删除操作。完整语法见[命令参考](reference.md#commands)。
 
 ## 远程开发
@@ -62,6 +64,18 @@ agent-cli-x proxy build-01 -- git clone https://github.com/owner/repo
 
 默认关闭：在对端 `config.toml` 的 `[policy]` 下设 `net_proxy = true`，执行 `agent-cli-x serve --check` 后重启服务，`info` 显示 `network proxy: enabled` 即可使用。仅对识别 `HTTP_PROXY` / `HTTPS_PROXY` 的程序有效（npm、pnpm、pip、uv、cargo、git over HTTPS、curl 等，SSH 与 Java 工具不识别）；结束时 stderr 汇总连接数与流量，显示 `no connections` 表示命令没有走代理。对端默认拒绝访问其回环、链路本地和本机地址，但能访问它可达的局域网地址；`--no-relay` 令牌不能使用。详见[代理参考](reference.md#network-proxy)。
 
+### 单文件下载
+
+```bash
+agent-cli-x fetch build-01 https://example.com/big.zip --out ./big.zip
+agent-cli-x fetch build-01 "$URL" --out ./tool.zip --sha256 "$SHA256" --json
+```
+
+- `--via auto` 先走代理隧道，在收到有效 HTTP 响应前连接失败时切换到对端下载。`--via proxy` 由本机完成 HTTPS 握手，适合带私密参数的链接。`--via peer` 会把含查询参数的完整 URL 发给对端，对端下载后将数据和 SHA-256 传回，自动清理临时文件。此模式要求对端支持 `fetch`，受 `max_transfer_mb` 限制。两种路径都需要开启 `net_proxy`，每次跳转都遵守 `net_proxy_local` 和 `--no-relay`，无需额外安装下载工具。
+- 默认比对接收内容与落盘文件的 SHA-256。提供发布方的 64 位十六进制 `--sha256` 可额外核对来源。校验通过后才通过同目录硬链接生成目标文件。目标已存在或摘要不符返回 105。
+- 临时故障默认重试两次，`--retries` 可设 0 到 8。源站提供强 ETag 或指定了预期哈希时，中断的文件保留在目标旁的 `.acx-fetch-*` 隐藏目录，重跑同一命令可续传。源站忽略范围请求时从头下载，返回错误范围时允许一次完整重试。每次传输正文最长 30 分钟，连续 30 秒收不到数据时超时。
+- 成功只输出一行。JSON 包含实际路径 `via`、尝试次数 `attempts`、已复用字节数 `resumed_bytes`、总字节数 `bytes`、`sha256` 和目标文件 `out`。
+
 ## 输出上限
 
 普通输出和 JSON 使用同样的数据预算。输出被截断时，命令会给出日志路径或继续读取的参数。
@@ -76,6 +90,11 @@ agent-cli-x proxy build-01 -- git clone https://github.com/owner/repo
 | `grep` | 200 条匹配或文件 / 60 KB 条目 JSON（含上下文），单行 300 字符。可分页或用 `--glob` 缩小范围 |
 | `sync` | 总数之后最多列出 30 条变更路径（`+` 写入，`-` 删除）和 30 条冲突；保持不动、跳过的文件各列 10 个并给总数。同步前用 `--dry-run --json` 查看同一份计划 |
 
+- 构建和测试日志可用 `agent-cli-x exec B --smart "cargo test"` 或 `agent-cli-x job logs B ID --smart --follow`。调用结束时按原有行数和字节总预算输出，同一输出流上连续完全相同的完整行会折叠。`[L12 ×8]` 表示从本次读取的第 12 行起共出现 8 次。即使退出码为 0，也优先展示错误、上下文、堆栈和警告。长行可保留开头、诊断片段和结尾。规则可能漏判，查询结果和补丁请保留普通模式。`--smart` 与 `--full`、`--out`、`--detach` 互斥。
+- 折叠掉的副本计入省略总数。JSON 的 `log` 字段给出本次接收的完整解码日志路径，正文省略标记不再重复该路径。保存失败时 `log` 为空并返回 `log_error`。对端任务日志写入不完整时返回 `remote_log_error`。检查磁盘后可以重新读日志。避免重复执行有副作用的命令。
+- `agent-cli-x job logs B ID --json` 返回 `status`、`exit_code`、下一次读取的 UTF-8 字节位置 `offset`。将返回值原样传给 `agent-cli-x job logs B ID --offset N --follow`，只取新增内容。游标包含已省略的文本，补看时沿用原来的起点。新版对端在偏移越界或切开 UTF-8 字符时返回 110。
+- 任务成功需同时满足 `status=exited` 和 `exit_code=0`。运行中和丢失时 JSON 的 `exit_code` 均为空，CLI 分别返回 0 和 1。被终止返回 137。超时返回 104，状态为 `timed_out`。已收到完整数据帧后连接中断会给出 `status=unknown`、续读位置和错误原因。
+
 Windows 桌面查看功能默认关闭。目标主机启用后，可只读列出窗口或捕获屏幕可见区域，常规截图预览最长边为 1600 像素、PNG 最多 1 MB。会话、权限和其他输出上限见[桌面查看](reference.md#native-windows-desktop-observation)与[输出参考](reference.md#output-limits)。
 
 ## 多台机器
@@ -84,27 +103,46 @@ Windows 桌面查看功能默认关闭。目标主机启用后，可只读列出
 
 后台任务由独立进程管理，通常可跨服务重启继续运行。systemd 需按自启示例配置 `KillMode=process`。对端升级、重启、迁移端口和单向权限见[多主机参考](reference.md#multiple-machines)。
 
-### hub：对端 IP 会变时
+### 自部署 Hub
 
-`peers.toml` 里记的是对端地址，对端换了 IP，每个调用方都要执行一次 `peer set <名称> --addr`。hub 把这件事自动化：它是放在一台机器上的地址簿，调用仍在两台机器之间直连。
+在两台机器都能访问的服务器上运行独立的 `hub serve`。地址上报、查询和中继共用一个 TCP 端口，默认 47822。服务器无需运行普通的 `serve`，也不需要保存对端令牌。
 
 ```bash
-# 在 hub 机器上（它自己的地址必须固定）
-agent-cli-x hub serve      # 前台运行，端口 47822；建议交给服务管理器
-agent-cli-x hub invite     # 打印加入命令，含接入密钥
-
-# 在其他每台机器上执行打印出的命令
-agent-cli-x hub join 10.0.0.2 --key <接入密钥> --fingerprint <hub 指纹>
-agent-cli-x hub status     # hub 是否可达、它记录的本机地址
+# 在 Hub 服务器的两个终端中分别运行。替换为外部可访问的域名或 IP。
+agent-cli-x hub serve
+agent-cli-x hub invite --host hub.example.org
 ```
 
-- **上报**：加入后，`serve` 在启动时、地址或端口变化后 10 秒内，以及每 10 分钟上报一次，`join` / `leave` 都不用重启 `serve`。自动跳过 VPN、代理和容器网卡；有端口映射或 NAT 时，用 `hub join ... --advertise <主机[:端口]>` 指定上报地址。
-- **找回**：只在已登记的对端连不上（100），或其地址上换成了另一台机器（106）时才查询。新地址上的证书指纹与登记的一致才会采用，然后更新 `peers.toml`，并在 stderr 提示一行。这一步发生在请求发出之前，命令不会重复执行。找不回时保留原错误和退出码，并附上对端最近一次上报的时间。
-- **安全**：hub 只知道指纹、机器名和地址，不接触对端令牌。上报用机器自己的 TLS 证书证明身份，只有接入密钥不能替别人登记地址。hub 被攻破会泄露地址列表或返回错误地址（调用失败），但无法冒充对端。
-- **hub 停机**：地址没变的对端照常使用；重启后记录仍在。
-- 调用方和换地址的机器都需要 0.0.26 或更新版本。只调用别人的机器不用 `init`，执行 `hub join` 即可。
+也可以从仓库源码使用 [Docker Compose](../deploy/hub/compose.yaml) 部署。
 
-systemd 单元与更换密钥的方法见[英文参考](reference.md#hub-peers-whose-ip-changes)。
+```bash
+cd deploy/hub
+docker compose up -d --build
+docker compose exec hub agent-cli-x hub invite --host hub.example.org
+```
+
+容器的证书、接入密钥和地址记录保存在命名卷 `hub-data`。保留该卷以便升级。自定义外部端口时，例如在启动前设置 `export HUB_PORT=16003`，生成邀请时也加上 `--port 16003`。反向代理需透传原始 TCP。systemd 单元和密钥更换见[英文参考](reference.md#self-hosted-hub)。
+
+**让 A 访问 B**
+
+1. 在 A、B 分别执行邀请中打印的 `agent-cli-x hub join …`。这条命令包含共享密钥，只发给可信机器。A 只发起访问时无需 `init`。
+2. 确保 B 运行支持中继的 `agent-cli-x serve`，执行 `agent-cli-x hub relay on`，或在加入时加 `--relay`。几秒后用 `agent-cli-x hub status` 确认出现 `inbound relay online`。Windows 桌面版在 Hub 页开启中继。
+3. 已配对的 A 直接执行 `agent-cli-x info B`，经中继时显示 `via hub`，JSON 中为 `via_hub: true`。首次配对且无法直连时，在 B 执行 `agent-cli-x token add A`，将生成的配对命令中的地址替换为 `hub://`，保留 B 的指纹和令牌，在 A 执行。桌面版可在添加机器时勾选“仅通过 Hub 连接”。
+
+```bash
+# 在 A 执行。--token - 从标准输入读取 B 发给 A 的令牌。
+agent-cli-x peer add B hub:// --fingerprint <B的指纹> --token -
+agent-cli-x exec B "echo ok"
+# 已登记的机器也可切换路径
+agent-cli-x peer set B --addr hub://
+agent-cli-x peer set B --addr 10.0.0.3:47821
+```
+
+- **路径选择**。普通地址先直连，失败后按已登记的指纹查询新地址。只有新地址的证书匹配才更新 `peers.toml`。对端中继在线时，短暂尝试新地址后仍连不上就走中继，保留原地址。只在业务请求发送前切换连接。`hub://` 始终走中继。`set-port` 需要直连验证新端口。
+- **上报**。默认只启用地址发现。`serve` 在启动、地址或端口变化后约 10 秒内及每 10 分钟上报一次，自动跳过 VPN、代理和容器网卡。`hub join … --advertise <主机[:端口]>` 可指定地址。仅监听回环时默认不上报地址，显式开启中继仍允许远程访问。
+- **授权**。接入密钥允许查询、申请中继。B 用本机证书建立反向连接。A 在中继上再次验证 B 的证书后才发送令牌。Hub 可见机器名、指纹、地址及流量大小和时间，无法读取业务明文。命令、文件、端口转发等仍执行 B 的令牌和策略检查。审计中的 `hub:IP` 是中继来源，不能代表 A 的真实 IP。
+- **停用与恢复**。`hub relay off` 停止新入站中继，`hub leave` 退出 Hub。已有会话可以继续。Hub 停机时中继断开，直连仍可用，重启后 B 自动重连。状态中的 `relay_enabled` 是本机开关，`relay_online` 是控制连接状态，`registered` 表示有地址记录。
+- **兼容与容量**。地址发现支持 0.0.26 及以上版本。中继要求 Hub、调用方和被访问端均使用支持中继的版本。旧配置默认关闭入站中继。每个 Hub 最多 32 条中继控制连接，共享 64 个连接处理名额。双向均空闲约 30 分钟后回收中继连接。
 
 ## 开机自启与桌面版（Windows）
 

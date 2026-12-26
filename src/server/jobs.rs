@@ -49,8 +49,8 @@ fn read_meta(p: &Path) -> Option<Value> {
         .and_then(|b| serde_json::from_slice(&b).ok())
 }
 
-fn write_meta(p: &Path, v: &Value) {
-    let _ = util::atomic_write(p, &serde_json::to_vec_pretty(v).unwrap_or_default());
+fn write_meta(p: &Path, v: &Value) -> std::io::Result<()> {
+    util::atomic_write(p, &serde_json::to_vec_pretty(v)?)
 }
 
 /// 执行进程是否仍在运行：它持有 runner.lock 的排他锁，能拿到锁说明它已经退出。
@@ -70,7 +70,12 @@ fn runner_alive(dir: &Path) -> bool {
 fn load_status(dir: &Path) -> Option<Value> {
     let mut m = read_meta(&dir.join(META))?;
     if m["status"] == "running" && !runner_alive(dir) {
-        m["status"] = json!("lost");
+        // The runner may have finished between the metadata read and
+        // the lock probe. Its final metadata precedes lock release.
+        m = read_meta(&dir.join(META))?;
+        if m["status"] == "running" {
+            m["status"] = json!("lost");
+        }
     }
     Some(m)
 }
@@ -165,7 +170,7 @@ pub fn start(ctx: &Ctx, body: Value) -> Result<Value> {
                 "started": util::now_iso(),
                 "timeout_secs": p.timeout.as_secs(),
             }),
-        );
+        )?;
         spawn_runner(&dir)?;
         wait_started(&dir)
     })();
@@ -273,7 +278,7 @@ pub fn run(dir: &Path) -> Result<i32> {
         m["status"] = json!("failed");
         m["error"] = json!(msg);
         m["ended"] = json!(util::now_iso());
-        write_meta(&meta_path, &m);
+        let _ = write_meta(&meta_path, &m);
         AppError::io(msg)
     };
     let spec: Spec = fs::read(dir.join(SPEC))
@@ -292,6 +297,10 @@ pub fn run(dir: &Path) -> Result<i32> {
     for (k, v) in &spec.env {
         command.env(k, v);
     }
+    let mut log = OpenOptions::new()
+        .append(true)
+        .open(dir.join(LOG))
+        .map_err(|e| fail(format!("cannot open job log: {e}")))?;
     let mut child = command
         .spawn()
         .map_err(|e| fail(format!("failed to start {}: {e}", shell.name())))?;
@@ -299,9 +308,11 @@ pub fn run(dir: &Path) -> Result<i32> {
     let mut m = read_meta(&meta_path).unwrap_or_else(|| json!({}));
     m["pid"] = json!(child.id());
     m["runner_pid"] = json!(std::process::id());
-    write_meta(&meta_path, &m);
-
-    let mut log = OpenOptions::new().append(true).open(dir.join(LOG))?;
+    if let Err(e) = write_meta(&meta_path, &m) {
+        killer.kill(&mut child);
+        let _ = child.wait();
+        return Err(fail(format!("cannot record job start: {e}")));
+    }
     let (tx, rx) = mpsc::channel();
     if let Some(o) = child.stdout.take() {
         exec::spawn_reader(o, 0, tx.clone());
@@ -319,6 +330,16 @@ pub fn run(dir: &Path) -> Result<i32> {
     let mut exited = None;
     let mut drain: Option<Instant> = None;
     let mut outcome = "exited";
+    // A missing range invalidates all later byte offsets. Stop appending on
+    // the first failure but continue draining the child and track its status.
+    let mut append = |text: &str| {
+        if m["log_error"].is_null() {
+            if let Err(e) = log.write_all(text.as_bytes()) {
+                m["log_error"] = json!(e.to_string());
+                let _ = write_meta(&meta_path, &m);
+            }
+        }
+    };
     loop {
         let text = if open == 0 {
             // 即使命令提前关闭输出，仍须响应 kill 标记与超时。
@@ -351,8 +372,7 @@ pub fn run(dir: &Path) -> Result<i32> {
             }
         };
         if !text.is_empty() {
-            let _ = log.write_all(text.as_bytes());
-            let _ = log.flush();
+            append(&text);
         }
         if exited.is_none() {
             if let Ok(Some(s)) = child.try_wait() {
@@ -377,7 +397,10 @@ pub fn run(dir: &Path) -> Result<i32> {
         }
     }
     let rest = format!("{}{}", dec[0].finish(), dec[1].finish());
-    let _ = log.write_all(rest.as_bytes());
+    append(&rest);
+    if let Err(e) = log.sync_all() {
+        m["log_error"] = json!(e.to_string());
+    }
     drop(log);
     let status = match exited {
         Some(s) => Some(s),
@@ -388,12 +411,11 @@ pub fn run(dir: &Path) -> Result<i32> {
         "killed" => 137,
         _ => status.map(exec::exit_code).unwrap_or(-1),
     };
-    let mut m = read_meta(&meta_path).unwrap_or_else(|| json!({}));
     m["status"] = json!(outcome);
     m["code"] = json!(code);
     m["ended"] = json!(util::now_iso());
     m["ms"] = json!(started.elapsed().as_millis() as u64);
-    write_meta(&meta_path, &m);
+    write_meta(&meta_path, &m)?;
     super::audit::Audit::new(spec.home.join("audit")).log(
         &spec.ip,
         &spec.caller,
@@ -494,23 +516,34 @@ fn send<W: Write>(w: &mut W, v: Value) -> std::io::Result<()> {
 
 /// 以 NDJSON 流返回日志；follow 时持续推送直到任务结束。
 pub fn log<W: Write>(ctx: &Ctx, body: Value, w: &mut W) {
-    let prep = (|| -> Result<(LogReq, PathBuf)> {
+    let prep = (|| -> Result<(LogReq, PathBuf, File, u64)> {
         let req: LogReq =
             serde_json::from_value(body).map_err(|e| AppError::bad_request(e.to_string()))?;
         let dir = ctx.st.jobs.job_dir(&req.id)?;
-        Ok((req, dir))
+        let mut file = File::open(dir.join(LOG))?;
+        let len = file.metadata()?.len();
+        if req.offset > len {
+            return Err(AppError::bad_request(format!(
+                "offset exceeds {len} bytes; restart with --offset 0"
+            )));
+        }
+        if req.offset > 0 && req.offset < len {
+            file.seek(SeekFrom::Start(req.offset))?;
+            let mut first = [0];
+            file.read_exact(&mut first)?;
+            if first[0] & 0xc0 == 0x80 {
+                return Err(AppError::bad_request(
+                    "offset splits a UTF-8 character; use the previous offset or --offset 0",
+                ));
+            }
+        }
+        file.seek(SeekFrom::Start(req.offset))?;
+        Ok((req, dir, file, len))
     })();
-    let (req, dir) = match prep {
+    let (req, dir, mut file, snapshot) = match prep {
         Ok(x) => x,
         Err(e) => {
             let _ = http::write_error(w, &e);
-            return;
-        }
-    };
-    let mut file = match File::open(dir.join(LOG)) {
-        Ok(f) => f,
-        Err(e) => {
-            let _ = http::write_error(w, &AppError::from(e));
             return;
         }
     };
@@ -521,36 +554,66 @@ pub fn log<W: Write>(ctx: &Ctx, body: Value, w: &mut W) {
         return;
     }
     let mut offset = req.offset;
-    let _ = file.seek(SeekFrom::Start(offset));
+    let mut buf = [0; 32 * 1024];
     let mut pending: Vec<u8> = Vec::new();
     let mut last_pass = false;
     let mut last_sent = Instant::now();
     loop {
-        let mut buf = Vec::new();
-        let _ = file.read_to_end(&mut buf);
-        if !buf.is_empty() {
-            pending.extend_from_slice(&buf);
+        // A poll must finish even if the producer outpaces the reader.
+        // Once the job has ended, drain the final writes past the snapshot.
+        let limit = if req.follow || last_pass {
+            buf.len()
+        } else {
+            (snapshot - offset - pending.len() as u64).min(buf.len() as u64) as usize
+        };
+        let n = match file.read(&mut buf[..limit]) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                let _ = send(w, json!({"t":"error", "message":e.to_string()}));
+                return;
+            }
+        };
+        if n > 0 {
+            pending.extend_from_slice(&buf[..n]);
             let valid = match std::str::from_utf8(&pending) {
                 Ok(_) => pending.len(),
                 Err(e) if e.error_len().is_none() => e.valid_up_to(),
-                Err(_) => pending.len(),
+                Err(_) => {
+                    let _ = send(
+                        w,
+                        json!({"t":"error", "message":"invalid UTF-8 in job log"}),
+                    );
+                    return;
+                }
             };
             if valid > 0 {
-                let text = String::from_utf8_lossy(&pending[..valid]).into_owned();
-                pending.drain(..valid);
+                let text = std::str::from_utf8(&pending[..valid]).expect("validated prefix");
                 offset += valid as u64;
                 if send(w, json!({"t": "out", "d": text})).is_err() {
                     return;
                 }
+                pending.drain(..valid);
                 last_sent = Instant::now();
             }
+            continue;
         }
-        let meta = load_status(&dir).unwrap_or_else(|| json!({}));
+        let Some(meta) = load_status(&dir) else {
+            let _ = send(w, json!({"t":"error", "message":"cannot read job status"}));
+            return;
+        };
         let running = meta["status"] == "running";
         if !running && !last_pass {
             // 再读一次，确保拿到任务结束前最后写入的输出
             last_pass = true;
             continue;
+        }
+        if !running && !pending.is_empty() {
+            let _ = send(
+                w,
+                json!({"t":"error", "message":"incomplete UTF-8 at end of job log"}),
+            );
+            return;
         }
         if !running || !req.follow {
             let _ = send(
@@ -561,6 +624,8 @@ pub fn log<W: Write>(ctx: &Ctx, body: Value, w: &mut W) {
                     "code": meta["code"],
                     "timed_out": meta["status"] == "timed_out",
                     "offset": offset,
+                    "ms": meta["ms"],
+                    "log_error": meta["log_error"],
                 }),
             );
             return;

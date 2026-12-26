@@ -25,6 +25,8 @@ def main() -> int:
         print(f"missing '## {version}' in: {', '.join(missing)}", file=sys.stderr)
         return 1
     linux = f"agent-cli-x-{tag}-x86_64-linux-musl.tar.gz"
+    linux_arm = f"agent-cli-x-{tag}-aarch64-linux-musl.tar.gz"
+    desktop = f"agent-cli-x-desktop-{tag}-x86_64-windows.exe"
     win = f"agent-cli-x-{tag}-x86_64-windows-msvc.zip"
     mac_arm = f"agent-cli-x-{tag}-aarch64-macos.tar.gz"
     mac_x64 = f"agent-cli-x-{tag}-x86_64-macos.tar.gz"
@@ -35,11 +37,13 @@ def main() -> int:
 **下载：**
 
 - `{linux}` — Linux x86_64，静态链接。
-- `{win}` — Windows x86_64。
+- `{linux_arm}` — Linux ARM64，静态链接。
+- `{win}` — Windows x86_64 命令行版。
+- `{desktop}` — Windows x86_64 桌面版，内嵌 CLI，直接运行。
 - `{mac_arm}` — macOS（Apple 芯片）。
 - `{mac_x64}` — macOS（Intel）。
 
-解压后把 `agent-cli-x`（Windows 上为 `agent-cli-x.exe`）放到 `PATH` 中。每个压缩包附带 `.sha256` 校验文件。已安装的机器可直接 `agent-cli-x self-update`。
+使用命令行版时，解压后把 `agent-cli-x`（Windows 上为 `agent-cli-x.exe`）放到 `PATH` 中。每个下载项均附带 `.sha256` 校验文件。已安装的机器可直接 `agent-cli-x self-update`。
 
 ## English
 
@@ -48,11 +52,13 @@ def main() -> int:
 **Downloads:**
 
 - `{linux}` — Linux x86_64, statically linked.
-- `{win}` — Windows x86_64.
+- `{linux_arm}` — Linux ARM64, statically linked.
+- `{win}` — Windows x86_64 CLI.
+- `{desktop}` — Portable Windows x86_64 desktop app with the CLI built in.
 - `{mac_arm}` — macOS, Apple silicon.
 - `{mac_x64}` — macOS, Intel.
 
-Unpack the archive and put `agent-cli-x` (`agent-cli-x.exe` on Windows) on your `PATH`. Each archive has a `.sha256` checksum file.
+For the CLI, unpack the archive and put `agent-cli-x` (`agent-cli-x.exe` on Windows) on your `PATH`. Each download has a `.sha256` checksum file.
 """
     if len(sys.argv) > 2:
         Path(sys.argv[2]).write_text(notes, encoding="utf-8", newline="\n")

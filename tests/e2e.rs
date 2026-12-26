@@ -1104,7 +1104,8 @@ fn identity_grep_transfer_jobs() {
     assert_eq!(o.status.code(), Some(0), "{}", text(&o));
     assert!(run(c, &["job", "kill", "b", &id2]).status.success());
     // kill 返回时任务已结束，紧接着查看即为 killed
-    let o = run(c, &["job", "logs", "b", &id2]);
+    let o = run(c, &["job", "logs", "b", &id2, "--json"]);
+    assert_eq!(json_of(&o)["status"], "killed");
     assert_eq!(o.status.code(), Some(137), "{}", text(&o));
     let started = Instant::now();
     let o = run(c, &["job", "logs", "b", &id2, "--follow"]);
@@ -1653,7 +1654,9 @@ fn upgrade_restarts_server() {
     let m: serde_json::Value = serde_json::from_slice(&fs::read(meta).unwrap()).unwrap();
     kill_pid(m["runner_pid"].as_u64().unwrap());
     kill_pid(m["pid"].as_u64().unwrap());
-    let o = wait_code(c, &["job", "logs", "b", &id], 1);
+    let o = wait_code(c, &["job", "logs", "b", &id, "--json"], 1);
+    assert_eq!(json_of(&o)["status"], "lost");
+    assert!(json_of(&o)["exit_code"].is_null());
     assert_eq!(o.status.code(), Some(1), "{}", text(&o));
     assert!(text(&o).contains("job process is gone"), "{}", text(&o));
     assert_eq!(
@@ -1968,6 +1971,135 @@ fn peer_list_offline_not_retried() {
 }
 
 #[test]
+fn incremental_job_logs() {
+    let env = setup();
+    let c = &env.client_home;
+    let cmd = if cfg!(windows) {
+        "'first'; while (!(Test-Path release.log)) {Start-Sleep -Milliseconds 100}; 'done'; 'done'; exit 7"
+    } else {
+        "echo first; while [ ! -f release.log ]; do sleep 0.1; done; echo done; echo done; exit 7"
+    };
+    let job = json_of(&run(
+        c,
+        &["exec", "b", "--detach", "--timeout", "30", "--json", cmd],
+    ));
+    let id = job["job_id"].as_str().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let first = loop {
+        let o = run(c, &["job", "logs", "b", id, "--json"]);
+        assert!(o.status.success(), "{}", text(&o));
+        let v = json_of(&o);
+        assert_eq!(v["status"], "running");
+        assert!(v["exit_code"].is_null());
+        if v["stdout"].as_str().unwrap().contains("first") {
+            break v;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let offset = first["offset"].to_string();
+    assert_eq!(offset, first["stdout"].as_str().unwrap().len().to_string());
+    let poll = json_of(&run(
+        c,
+        &["job", "logs", "b", id, "--json", "--offset", &offset],
+    ));
+    assert_eq!(poll["stdout"], "");
+    assert_eq!(poll["offset"], first["offset"]);
+    fs::write(env.ws.join("release.log"), "go").unwrap();
+    let o = run(
+        c,
+        &[
+            "job", "logs", "b", id, "--json", "--offset", &offset, "--follow", "--smart",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(7), "{}", text(&o));
+    let end = json_of(&o);
+    assert_eq!(end["status"], "exited");
+    assert_eq!(end["exit_code"], 7);
+    assert!(end["ms"].is_u64());
+    assert!(end["stdout"].as_str().unwrap().contains("×2"));
+    let raw = fs::read_to_string(end["log"].as_str().unwrap()).unwrap();
+    assert_eq!(raw.lines().collect::<Vec<_>>(), ["done", "done"]);
+    assert_eq!(
+        end["offset"],
+        first["offset"].as_u64().unwrap() + raw.len() as u64
+    );
+    let repeat = json_of(&run(
+        c,
+        &[
+            "job",
+            "logs",
+            "b",
+            id,
+            "--json",
+            "--offset",
+            &end["offset"].to_string(),
+        ],
+    ));
+    assert_eq!(repeat["stdout"], "");
+    let dir = env.server_home.join("jobs").join(id);
+    // Split a UTF-8 character across server frames in a completed job fixture.
+    let body = format!("{}汉字\nend\n", "x".repeat(32767));
+    fs::write(dir.join("output.log"), &body).unwrap();
+    let full = json_of(&run(c, &["job", "logs", "b", id, "--json", "--full"]));
+    assert_eq!(full["stdout"], body);
+    assert_eq!(full["offset"], body.len());
+    for invalid in ["32768", "1000000"] {
+        let o = run(c, &["job", "logs", "b", id, "--offset", invalid]);
+        assert_eq!(o.status.code(), Some(110), "{}", text(&o));
+    }
+    let meta = dir.join("meta.json");
+    let mut m: serde_json::Value = serde_json::from_slice(&fs::read(&meta).unwrap()).unwrap();
+    m["log_error"] = serde_json::json!("remote disk full");
+    fs::write(meta, m.to_string()).unwrap();
+    let v = json_of(&run(c, &["job", "logs", "b", id, "--json"]));
+    assert_eq!(v["remote_log_error"], "remote disk full");
+    // Only acknowledge whole frames on an interrupted read.
+    let mut broken = vec![b'a'; 32768];
+    broken.push(0xff);
+    fs::write(dir.join("output.log"), broken).unwrap();
+    let o = run(c, &["job", "logs", "b", id, "--json", "--smart"]);
+    assert_eq!(o.status.code(), Some(107), "{}", text(&o));
+    let partial = json_of(&o);
+    assert_eq!(partial["status"], "unknown");
+    assert!(partial["exit_code"].is_null());
+    assert_eq!(partial["offset"], 32768);
+    assert_eq!(
+        fs::metadata(partial["log"].as_str().unwrap())
+            .unwrap()
+            .len(),
+        32768
+    );
+    assert!(String::from_utf8_lossy(&o.stderr).contains("--offset 32768"));
+
+    let wait = if cfg!(windows) {
+        "Start-Sleep -Seconds 30"
+    } else {
+        "sleep 30"
+    };
+    let job = json_of(&run(
+        c,
+        &["exec", "b", "--detach", "--timeout", "1", "--json", wait],
+    ));
+    let o = run(
+        c,
+        &[
+            "job",
+            "logs",
+            "b",
+            job["job_id"].as_str().unwrap(),
+            "--follow",
+            "--json",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(104), "{}", text(&o));
+    let result = json_of(&o);
+    assert_eq!(result["status"], "timed_out");
+    assert_eq!(result["timed_out"], true);
+    assert_eq!(result["exit_code"], 124);
+}
+
+#[test]
 fn output_limits_save_context() {
     let env = setup();
     let c = &env.client_home;
@@ -2019,6 +2151,10 @@ fn output_limits_save_context() {
     assert!(stdout.contains("800 lines omitted"), "{stdout}");
     assert!(stdout.lines().count() < 210, "{stdout}");
     let log = v["log"].as_str().unwrap();
+    assert!(
+        !stdout.contains(log),
+        "JSON must only report the full log path once"
+    );
     let full = fs::read_to_string(log).unwrap();
     assert_eq!(full.lines().count(), 1000);
 
@@ -2027,6 +2163,81 @@ fn output_limits_save_context() {
         json_of(&o)["stdout"].as_str().unwrap().lines().count(),
         1000
     );
+
+    // Explicit JSON --full uses one bounded prefix and keeps the rest on disk.
+    let big_stdout = if cfg!(windows) {
+        "'x' * 1050000"
+    } else {
+        "printf '%01050000d' 0"
+    };
+    let o = run(c, &["exec", "b", "--full", "--json", big_stdout]);
+    assert!(o.status.success(), "{}", text(&o));
+    let v = json_of(&o);
+    let log = fs::read(v["log"].as_str().unwrap()).unwrap();
+    assert!(log.len() >= 1_050_000);
+    assert_eq!(v["omitted_bytes"], log.len() - 1024 * 1024);
+    assert!(v["stdout"]
+        .as_str()
+        .unwrap()
+        .as_bytes()
+        .starts_with(&log[..1024 * 1024]));
+
+    // Success can hide a diagnostic. Folding is opt-in and must not affect the saved log.
+    let repeat = if cfg!(windows) {
+        "1..499 | % { 'progress' }; 'ERROR unique'; 1..500 | % { 'progress' }"
+    } else {
+        "awk 'BEGIN {for(i=1;i<=1000;i++) print(i==500?\"ERROR unique\":\"progress\")}'"
+    };
+    let raw = run(c, &["exec", "b", repeat]);
+    assert_eq!(
+        String::from_utf8_lossy(&raw.stdout)
+            .matches("progress")
+            .count(),
+        200
+    );
+    let smart = run(c, &["exec", "b", "--smart", repeat]);
+    assert!(smart.status.success(), "{}", text(&smart));
+    let folded = String::from_utf8(smart.stdout).unwrap();
+    assert_eq!(folded.lines().count(), 3);
+    assert!(folded.contains("×499") && folded.contains("ERROR unique") && folded.contains("×500"));
+    for target in ["b", "@all"] {
+        let o = run(c, &["exec", target, "--smart", "--json", repeat]);
+        assert!(o.status.success(), "{}", text(&o));
+        let v = json_of(&o);
+        let r = if target == "b" { &v } else { &v["results"][0] };
+        assert_eq!(r["exit_code"], 0);
+        assert_eq!(r["stdout"], folded);
+        assert_eq!(r["omitted_lines"], 997);
+        let log = fs::read_to_string(r["log"].as_str().unwrap()).unwrap();
+        assert_eq!(log.lines().count(), 1000);
+        assert_eq!(log.lines().nth(499), Some("ERROR unique"));
+        assert_eq!(
+            r["omitted_bytes"],
+            997 * log.split_inclusive('\n').next().unwrap().len()
+        );
+    }
+    // A directory creation failure must never fabricate a recovery path.
+    let blocked = c.join("blocked");
+    fs::create_dir(&blocked).unwrap();
+    fs::copy(c.join("peers.toml"), blocked.join("peers.toml")).unwrap();
+    fs::write(blocked.join("logs"), "not a directory").unwrap();
+    for target in ["b", "@all"] {
+        let o = run(&blocked, &["exec", target, "--smart", "--json", repeat]);
+        let v = json_of(&o);
+        let r = if target == "b" { &v } else { &v["results"][0] };
+        assert_eq!(r["truncated"], true);
+        assert!(r["log"].is_null() && r["log_error"].as_str().unwrap().contains("unavailable"));
+    }
+    let o = run(&blocked, &["exec", "b", many]);
+    assert!(text(&o).contains("full log unavailable") && !text(&o).contains("full output:"));
+    for other in ["--out", "--full", "--detach"] {
+        let mut args = vec!["exec", "b", "--smart", other];
+        if other == "--out" {
+            args.push("unused");
+        }
+        args.push("echo nope");
+        assert!(!run(c, &args).status.success());
+    }
 
     // A cut within one line is truncation too; its complete log must survive.
     let long_line = if cfg!(windows) {
@@ -2042,6 +2253,15 @@ fn output_limits_save_context() {
     let log = fs::read_to_string(v["log"].as_str().unwrap()).unwrap();
     assert!(log.len() >= 5000);
     assert!(v["stdout"].as_str().unwrap().contains("line truncated"));
+
+    let long_error = if cfg!(windows) {
+        "('x' * 5000) + 'ERROR at end'"
+    } else {
+        "printf '%05000dERROR at end\\n' 0"
+    };
+    let smart = json_of(&run(c, &["exec", "b", "--smart", "--json", long_error]));
+    assert!(smart["stdout"].as_str().unwrap().contains("ERROR at end"));
+    assert!(fs::metadata(smart["log"].as_str().unwrap()).unwrap().len() > 5000);
 
     // read：不给结束行时只读一个窗口，并提示下一段的范围
     let big: String = (1..=2500).map(|i| format!("row{i}\n")).collect();
@@ -2695,6 +2915,235 @@ fn trash_operations_keep_distinct_identities() {
     assert!(o.status.success(), "{}", text(&o));
 }
 
+/// A scripted origin records the actual method, range and validator for each request.
+fn fetch_origin(replies: Vec<&'static str>) -> (String, std::sync::mpsc::Receiver<String>) {
+    use std::io::{BufRead, BufReader, Write};
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/asset?token=secret", server.local_addr().unwrap());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for reply in replies {
+            let (mut conn, _) = server.accept().unwrap();
+            conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut request = String::new();
+            let mut r = BufReader::new(&conn);
+            while !request.ends_with("\r\n\r\n") {
+                if r.read_line(&mut request).unwrap() == 0 {
+                    break;
+                }
+            }
+            tx.send(request).unwrap();
+            conn.write_all(reply.as_bytes()).unwrap();
+        }
+    });
+    (url, rx)
+}
+
+#[test]
+fn fetch_download_modes_and_integrity() {
+    const FULL: &str = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc";
+    const SHA: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    let disabled = setup();
+    for via in ["auto", "peer"] {
+        let o = run(
+            &disabled.client_home,
+            &[
+                "fetch",
+                "b",
+                "http://127.0.0.1:1/",
+                "--via",
+                via,
+                "--out",
+                disabled.ws.join("no").to_str().unwrap(),
+            ],
+        );
+        assert_eq!(o.status.code(), Some(102), "{}", text(&o));
+        assert!(text(&o).contains("net_proxy"));
+    }
+    drop(disabled);
+    let env = setup_options(
+        false,
+        &[(
+            "net_proxy = false",
+            "net_proxy = true\nnet_proxy_local = true",
+        )],
+    );
+    let c = &env.client_home;
+    let out = env.ws.join("asset.bin");
+    let dest = out.to_str().unwrap();
+    let redirect = "HTTP/1.1 302 Found\r\nLocation: /file\r\n\r\n";
+    let chunks =
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n2\r\nbc\r\n0\r\n\r\n";
+    for (via, expected, replies) in [
+        ("auto", "proxy", vec![redirect, FULL]),
+        ("auto", "peer", vec!["", FULL]),
+        ("peer", "peer", vec![chunks]),
+    ] {
+        let (url, requests) = fetch_origin(replies);
+        let o = run(
+            c,
+            &[
+                "fetch", "b", &url, "--out", dest, "--via", via, "--sha256", SHA, "--json",
+            ],
+        );
+        assert!(o.status.success(), "{}", text(&o));
+        assert_eq!(String::from_utf8_lossy(&o.stdout).lines().count(), 1);
+        let v = json_of(&o);
+        assert_eq!(v["via"], expected);
+        assert_eq!(v["bytes"], 3);
+        assert_eq!(v["sha256"], SHA);
+        assert_eq!(fs::read(&out).unwrap(), b"abc");
+        assert!(requests
+            .recv()
+            .unwrap()
+            .starts_with("GET /asset?token=secret HTTP/1.1"));
+        assert!(!text(&o).contains("secret"));
+        assert_eq!(
+            run(c, &["fetch", "b", &url, "--out", dest]).status.code(),
+            Some(105)
+        );
+        assert_eq!(fs::read(&out).unwrap(), b"abc");
+        fs::remove_file(&out).unwrap();
+    }
+    let (port, bytes) = origin_server();
+    let binary = format!("http://127.0.0.1:{port}/big");
+    for via in ["proxy", "peer"] {
+        let o = run(
+            c,
+            &["fetch", "b", &binary, "--out", dest, "--via", via, "--json"],
+        );
+        assert!(o.status.success(), "{}", text(&o));
+        assert_eq!(json_of(&o)["bytes"], bytes.len());
+        assert!(fs::read(&out).unwrap() == bytes);
+        fs::remove_file(&out).unwrap();
+        // Peer certificates are pinned only for agent-cli-x, never trusted
+        // as public HTTPS origin certificates.
+        let untrusted = format!("https://{}/sensitive?token=secret", env.listen);
+        let o = run(
+            c,
+            &[
+                "fetch",
+                "b",
+                &untrusted,
+                "--out",
+                dest,
+                "--via",
+                via,
+                "--retries",
+                "0",
+            ],
+        );
+        assert!(
+            !o.status.success() && !out.exists() && !text(&o).contains("secret"),
+            "{}",
+            text(&o)
+        );
+    }
+    let (url, _rx) = fetch_origin(vec![FULL]);
+    let o = run(
+        c,
+        &[
+            "fetch",
+            "b",
+            &url,
+            "--out",
+            dest,
+            "--via",
+            "peer",
+            "--sha256",
+            &"0".repeat(64),
+        ],
+    );
+    assert_eq!(o.status.code(), Some(105), "{}", text(&o));
+    assert!(text(&o).contains("SHA-256 mismatch") && !text(&o).contains("secret"));
+    assert!(!out.exists());
+    assert!(!fs::read_dir(&env.server_home)
+        .unwrap()
+        .flatten()
+        .any(|e| e.file_name().to_string_lossy().starts_with(".fetch-")));
+    assert!(!fs::read_dir(&env.ws)
+        .unwrap()
+        .flatten()
+        .any(|e| e.file_name().to_string_lossy().starts_with(".acx-fetch-")));
+}
+
+#[test]
+fn fetch_resume_and_retry() {
+    let env = setup_options(
+        false,
+        &[(
+            "net_proxy = false",
+            "net_proxy = true\nnet_proxy_local = true",
+        )],
+    );
+    let c = &env.client_home;
+    let out = env.ws.join("artifact");
+    let dest = out.to_str().unwrap();
+    const PART: &str = "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nETag: \"v1\"\r\n\r\nabc";
+    const REST:&str="HTTP/1.1 206 Partial Content\r\nContent-Length: 3\r\nContent-Range: bytes 3-5/6\r\nETag: \"v1\"\r\n\r\ndef";
+    let (url, req) = fetch_origin(vec![PART, REST]);
+    let o = run(
+        c,
+        &["fetch", "b", &url, "--out", dest, "--via", "peer", "--json"],
+    );
+    assert!(o.status.success(), "{}", text(&o));
+    assert_eq!(json_of(&o)["resumed_bytes"], 3);
+    assert_eq!(fs::read(&out).unwrap(), b"abcdef");
+    req.recv().unwrap();
+    assert!(req.recv().unwrap().contains("Range: bytes=3-"));
+    fs::remove_file(&out).unwrap();
+    const NEW: &str = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nETag: \"v2\"\r\n\r\nnew";
+    for (resume, second, want) in [
+        ("auto", REST, "abcdef"),
+        ("peer", REST, "abcdef"),
+        ("proxy", NEW, "new"),
+    ] {
+        let (url, requests) = fetch_origin(vec![PART, second]);
+        if resume != "auto" {
+            let o = run(
+                c,
+                &[
+                    "fetch",
+                    "b",
+                    &url,
+                    "--out",
+                    dest,
+                    "--via",
+                    "proxy",
+                    "--retries",
+                    "0",
+                ],
+            );
+            assert_eq!(o.status.code(), Some(100), "{}", text(&o));
+            assert!(text(&o).contains("resume") && !out.exists());
+        }
+        let o = run(
+            c,
+            &["fetch", "b", &url, "--out", dest, "--via", resume, "--json"],
+        );
+        assert!(o.status.success(), "{}", text(&o));
+        let v = json_of(&o);
+        assert_eq!(v["resumed_bytes"], if want == "new" { 0 } else { 3 });
+        assert_eq!(fs::read_to_string(&out).unwrap(), want);
+        assert!(!requests.recv().unwrap().contains("Range:"));
+        let r = requests.recv().unwrap();
+        assert!(
+            r.contains("Range: bytes=3-\r\n") && r.contains("If-Range: \"v1\"\r\n"),
+            "{r}"
+        );
+        fs::remove_file(&out).unwrap();
+    }
+    let (url, _rx) = fetch_origin(vec![
+        PART,
+        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 1-2/3\r\nContent-Length: 2\r\n\r\nxx",
+        NEW,
+    ]);
+    let o = run(c, &["fetch", "b", &url, "--out", dest, "--via", "proxy"]);
+    assert!(o.status.success(), "{}", text(&o));
+    assert_eq!(String::from_utf8_lossy(&o.stdout).lines().count(), 1);
+    assert_eq!(fs::read(&out).unwrap(), b"new");
+}
+
 /// 迷你 HTTP 源站：GET /big 返回固定内容，POST 原样返回请求体，其余返回 `small`。
 fn origin_server() -> (u16, Vec<u8>) {
     use std::io::{BufRead, BufReader, Read, Write};
@@ -2769,6 +3218,22 @@ fn proxy_through_peer() {
 
     // 开启后默认仍拒绝访问对端的回环地址
     let env = setup_options(false, &[("net_proxy = false", "net_proxy = true")]);
+    for via in ["auto", "peer"] {
+        let o = run(
+            &env.client_home,
+            &[
+                "fetch",
+                "b",
+                &url,
+                "--via",
+                via,
+                "--out",
+                env.ws.join("rejected").to_str().unwrap(),
+            ],
+        );
+        assert_eq!(o.status.code(), Some(102), "{}", text(&o));
+        assert!(!env.ws.join("rejected").exists());
+    }
     let o = proxy_curl(&env.client_home, &[&url]);
     assert_ne!(o.status.code(), Some(0), "{}", text(&o));
     assert!(text(&o).contains("refused"), "{}", text(&o));
@@ -3352,4 +3817,146 @@ fn hub_finds_moved_peer() {
     let (_hub, _) = start_hub(&hub_home, hub_port);
     let o = run(c, &["info", "b"]);
     assert!(o.status.success(), "{}", text(&o));
+}
+
+#[test]
+fn hub_relay_without_direct_route() {
+    let env = setup();
+    let (s, c) = (&env.server_home, &env.client_home);
+    let home = s.parent().unwrap().join("relay-home");
+    let port = free_port();
+    let (hub, join) = start_hub(&home, port);
+    let invite = run(
+        &home,
+        &[
+            "hub",
+            "invite",
+            "--host",
+            "hub.example.org",
+            "--port",
+            "443",
+            "--json",
+        ],
+    );
+    assert!(json_of(&invite)["join"]
+        .as_str()
+        .unwrap()
+        .starts_with("agent-cli-x hub join hub.example.org:443 "));
+    let mut join: Vec<&str> = join.iter().map(String::as_str).collect();
+    assert!(run(c, &join).status.success());
+    join.push("--relay");
+    assert!(run(s, &join).status.success());
+    let wait = |online: bool| {
+        let deadline = Instant::now() + Duration::from_secs(25);
+        loop {
+            let v = json_of(&run(s, &["hub", "status", "--json"]));
+            // serve 只监听回环，不报地址，控制连接独立有效。
+            assert_eq!(v["registered"], false, "{v}");
+            if v["relay_online"] == online && v["relay_enabled"] == online {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{v} {}", serve_log(s));
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    };
+    wait(true);
+    assert!(json_of(&run(c, &["info", "b", "--json"]))["via_hub"].is_null());
+    let dead = format!("127.0.0.1:{}", free_port());
+    set_registered_addr(c, &env.listen, &dead);
+    let o = run(c, &["exec", "b", "echo relay-ok"]);
+    assert!(o.status.success(), "{} {}", text(&o), serve_log(s));
+    assert_eq!(
+        String::from_utf8_lossy(&o.stdout)
+            .matches("relay-ok")
+            .count(),
+        1
+    );
+    assert!(fs::read_to_string(c.join("peers.toml"))
+        .unwrap()
+        .contains(&dead));
+
+    // 仅凭接入密钥无法配对，错误令牌不会覆盖登记。
+    let pair = [
+        "peer",
+        "add",
+        "via",
+        "hub://",
+        "--token",
+        "bad",
+        "--fingerprint",
+        &env.fp,
+    ];
+    assert_eq!(run(c, &pair[..6]).status.code(), Some(106));
+    let mut malformed = pair;
+    malformed[7] = "invalid";
+    assert_eq!(run(c, &malformed).status.code(), Some(106));
+    let o = run(c, &pair);
+    assert_eq!(o.status.code(), Some(101), "{}", text(&o));
+    let token = cfg_token(&s.join("config.toml"));
+    let mut pair = pair;
+    pair[5] = &token;
+    let o = run(c, &pair);
+    assert!(o.status.success(), "{}", text(&o));
+
+    let data: Vec<u8> = (0..512 * 1024).map(|n| (n % 251) as u8).collect();
+    let src = c.join("payload.bin");
+    let dst = c.join("copied.bin");
+    fs::write(&src, &data).unwrap();
+    let o = run(c, &["put", "via", src.to_str().unwrap(), "proj:relay.bin"]);
+    assert!(o.status.success(), "{}", text(&o));
+    let o = run(c, &["get", "via", "proj:relay.bin", dst.to_str().unwrap()]);
+    assert!(o.status.success(), "{}", text(&o));
+    assert!(fs::read(&dst).unwrap() == data);
+    assert_eq!(
+        run(c, &["read", "via", "proj:secrets/token.txt"])
+            .status
+            .code(),
+        Some(102)
+    );
+    let o = run(c, &["info", "@all", "--json"]);
+    assert!(o.status.success(), "{}", text(&o));
+    let many = json_of(&o);
+    let peers = many.as_array().unwrap();
+    assert_eq!(peers.len(), 2);
+    assert!(peers.iter().all(|p| p["info"]["via_hub"] == true));
+    let (origin, _) = origin_server();
+    let local = free_port();
+    let spec = format!("{local}:{origin}");
+    let url = format!("http://127.0.0.1:{local}/");
+    let o = run(
+        c,
+        &[
+            "forward",
+            "via",
+            &spec,
+            "--",
+            "curl",
+            "-sS",
+            "--max-time",
+            "10",
+            &url,
+        ],
+    );
+    assert!(o.status.success(), "{}", text(&o));
+    assert_eq!(o.stdout, b"small");
+
+    drop(hub);
+    let (_hub, _) = start_hub(&home, port);
+    wait(true);
+    assert!(run(c, &["info", "via"]).status.success());
+    assert!(run(c, &["peer", "set", "b", "--addr", "hub://"])
+        .status
+        .success());
+    assert!(json_of(&run(c, &["info", "b", "--json"]))["via_hub"] == true);
+    assert!(run(c, &["peer", "set", "b", "--addr", &env.listen])
+        .status
+        .success());
+    assert!(json_of(&run(c, &["info", "b", "--json"]))["via_hub"].is_null());
+    assert!(run(s, &["hub", "relay", "off"]).status.success());
+    wait(false);
+    assert_eq!(run(c, &["info", "via"]).status.code(), Some(100));
+    assert!(run(s, &["hub", "relay", "on"]).status.success());
+    wait(true);
+    assert!(run(c, &["hub", "leave"]).status.success());
+    assert_eq!(run(c, &["info", "via"]).status.code(), Some(109));
 }

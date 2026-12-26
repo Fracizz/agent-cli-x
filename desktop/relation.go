@@ -66,7 +66,9 @@ func visits(list []Activity) []visit {
 	index := make(map[[2]string]int)
 	for _, a := range list { // 新的在前
 		ip := net.ParseIP(a.IP)
-		if !a.OK || a.Caller == "" || ip == nil || ip.IsLoopback() {
+		// 中继的审计来源形如 hub:IP，可按令牌展示，不能用于推断直连关系。
+		viaHub := strings.HasPrefix(a.IP, "hub:") && net.ParseIP(strings.TrimPrefix(a.IP, "hub:")) != nil
+		if !a.OK || a.Caller == "" || (!viaHub && (ip == nil || ip.IsLoopback())) {
 			continue
 		}
 		key := [2]string{a.Caller, a.IP}

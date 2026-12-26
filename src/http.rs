@@ -144,6 +144,17 @@ pub fn write_error<W: Write>(w: &mut W, e: &AppError) -> std::io::Result<()> {
     write_json(w, e.http_status(), &error_json(e))
 }
 
+/// Origin GET shared by update and fetch. Callers supply only validated range headers.
+pub fn write_get(
+    w: &mut impl Write,
+    authority: &str,
+    path: &str,
+    range: &str,
+) -> std::io::Result<()> {
+    write!(w,"GET {path} HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: agent-cli-x/{VERSION}\r\nAccept: */*\r\nAccept-Encoding: identity\r\n{range}Connection: close\r\n\r\n")?;
+    w.flush()
+}
+
 pub fn write_request<W: Write>(
     w: &mut W,
     path: &str,

@@ -43,6 +43,11 @@ pub fn workspace(client: &Client, body: &Value) -> Result<Value> {
 /// 更换对端监听端口：对端先在新端口上监听，本机经由新端口确认后才切换；
 /// 新端口连不上就撤销，对端继续用旧端口。成功后更新本机登记的地址。
 pub fn set_port(client: &Client, port: u16) -> Result<Value> {
+    if client.addr() == crate::hub::relay::ADDR {
+        return Err(AppError::bad_request(
+            "set-port needs a direct address; use `peer set --addr` first",
+        ));
+    }
     let open = client.call("/v1/port", &json!({"action": "open", "port": port}), CALL)?;
     // 上面的调用可能刚经 hub 找回了新地址，所以之后再取
     let old_addr = client.addr();

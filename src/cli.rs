@@ -19,10 +19,42 @@ const DEFAULT_LISTEN: &str = "0.0.0.0:47821";
 #[command(
     name = "agent-cli-x",
     version,
-    about = "Cross-machine tool for AI agents: run commands and read/write files on other servers",
-    after_help = "Path format: workspace:relative/path, e.g. proj:src/main.rs (prefix optional with one workspace).\n\
-Exit codes: remote command's code is passed through; agent-cli-x errors: 100 connect / 101 auth / 102 policy denied / \
-103 not found / 104 timeout / 105 conflict / 106 fingerprint / 110 args / 111 busy.\nFull guide for AI: agent-cli-x skill"
+    after_long_help = "\
+Choose by task:
+  Discover    peer list [query] shows OS and shell. info B shows workspaces and rights.
+  Run         exec B [OPTIONS] COMMAND runs on B. Put flags before COMMAND.
+  Long jobs   exec B --detach COMMAND returns an ID. job logs B ID --follow waits.
+  Inspect     grep B PATTERN finds matches. read B PATH --lines N:M shows context.
+  Move files  put uploads, get downloads, cp copies between peers. sync pushes by default.
+  Network     fetch saves a URL locally. proxy runs a local command via B.
+              forward exposes a peer loopback port locally.
+  Recover     rollback B OP_ID undoes supported changes. purge removes recovery data.
+
+Use --smart for noisy logs and exec --out FILE for full text stdout (overwrites FILE).
+Use sync --dry-run before --delete or --force. Check doctor on connection failures.",
+    help_template = "\
+{usage-heading} {usage}
+
+Common commands:
+  Peers       peer  info  doctor
+  Run         exec  job
+  Files       ls  find  grep  read  edit  write  rm  rollback
+  Transfer    sync  put  get  cp
+  Network     fetch  proxy  forward
+
+Administration:
+  Setup       init  whoami  fingerprint  token  workspace  hub
+  Service     serve  stop  restart  autostart  firewall  set-port
+  Maintain    upgrade  self-update  purge
+  Other       desktop  skill  help
+
+Options:
+{options}
+
+agent-cli-x help <COMMAND>    Show usage and options
+agent-cli-x skill             Print the AI guide
+Paths use workspace:relative/path, e.g. proj:src/main.rs.
+Remote exit codes pass through. See docs/reference.md for CLI errors.{after-help}"
 )]
 pub struct Cli {
     /// Output as JSON
@@ -33,6 +65,26 @@ pub struct Cli {
     home: Option<PathBuf>,
     #[command(subcommand)]
     cmd: Cmd,
+}
+
+#[derive(clap::Args)]
+struct LogArgs {
+    /// Full output (single-peer JSON caps at 1MB, multi-peer at 8MB per peer)
+    #[arg(long)]
+    full: bool,
+    /// Fold exact repeats and show diagnostics with context on completion
+    #[arg(long, conflicts_with = "full")]
+    smart: bool,
+}
+
+#[derive(clap::Args)]
+struct PageArgs {
+    /// Skip N rows. Use next_offset from the previous JSON response
+    #[arg(long, default_value_t = 0, value_name = "N")]
+    offset: usize,
+    /// Remove byte and line clipping. The --max row limit still applies
+    #[arg(long)]
+    full: bool,
 }
 
 #[derive(Subcommand)]
@@ -141,7 +193,7 @@ enum Cmd {
     /// Manage peers
     #[command(subcommand)]
     Peer(PeerCmd),
-    /// Address book for machines whose IP changes: they report to the hub, callers find them by certificate
+    /// Self-hosted address discovery and optional encrypted reverse relay
     #[command(subcommand)]
     Hub(HubCmd),
     /// Show peer info (name/ID, OS, shell, workspaces, deny list); A,B or @all shows an overview
@@ -149,7 +201,7 @@ enum Cmd {
     /// Observe a Windows desktop (requires policy.desktop_capture = true on peer)
     #[command(subcommand)]
     Desktop(DesktopCmd),
-    /// Run a command on a peer (options before the command); A,B or @all runs in parallel with grouped output
+    /// Run on a peer, A,B or @all. Put options before the command
     Exec {
         peer: String,
         /// Working dir (workspace:relative/path), default: peer's default workspace root
@@ -164,20 +216,19 @@ enum Cmd {
         /// Extra env var, repeatable: --env KEY=VALUE
         #[arg(long = "env", value_name = "KEY=VALUE")]
         envs: Vec<String>,
-        /// Run as background job, return job ID immediately (manage with job logs / job kill)
-        #[arg(long)]
+        /// Return a job ID immediately. Follow with job logs PEER ID --follow
+        #[arg(long, conflicts_with = "smart")]
         detach: bool,
-        /// Don't truncate output
-        #[arg(long)]
-        full: bool,
-        /// Run contents of a local script file (`-` = stdin), avoids quote escaping; not allowed with a command
+        #[command(flatten)]
+        log: LogArgs,
+        /// Run a local script instead of COMMAND (- reads stdin)
         #[arg(long, value_name = "FILE", conflicts_with = "command")]
         script: Option<PathBuf>,
         /// Feed a local file (`-` = this stdin) to the remote command's stdin (max 8MB; not with --detach)
         #[arg(long, value_name = "FILE", conflicts_with = "detach")]
         stdin: Option<PathBuf>,
-        /// Write the command's stdout to this local file instead of the screen (full text, not truncated; overwrites); stderr stays bounded
-        #[arg(long, value_name = "FILE", conflicts_with = "detach")]
+        /// Overwrite a local file with full stdout. Stderr stays bounded
+        #[arg(long, value_name = "FILE", conflicts_with_all = ["detach", "smart"])]
         out: Option<PathBuf>,
         /// Command to run (multiple args are joined by spaces)
         #[arg(
@@ -190,6 +241,23 @@ enum Cmd {
     /// Manage background jobs
     #[command(subcommand)]
     Job(JobCmd),
+    /// Download an HTTP(S) file through a peer, resume interrupted downloads and verify SHA-256
+    Fetch {
+        peer: String,
+        url: String,
+        /// Local file to create. Existing files are preserved
+        #[arg(long, value_name = "FILE")]
+        out: PathBuf,
+        /// Expected SHA-256 from the publisher (64 hex digits)
+        #[arg(long)]
+        sha256: Option<String>,
+        /// Auto tries the proxy tunnel first, then lets the peer download and send the file
+        #[arg(long, value_enum, default_value = "auto")]
+        via: crate::fetch::Via,
+        /// Additional attempts after transient failures
+        #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(0..=8))]
+        retries: u8,
+    },
     /// Run a LOCAL command with its HTTP(S) traffic going out through a peer (peer needs policy.net_proxy = true)
     #[command(
         after_help = "Examples: agent-cli-x proxy B -- npm install   agent-cli-x proxy B -- curl -fLO https://host/file.zip
@@ -250,14 +318,10 @@ Only programs honoring HTTP_PROXY/HTTPS_PROXY use it (npm, pnpm, pip, uv, cargo,
         #[arg(long, default_value_t = 1)]
         depth: usize,
         /// Max entries to list
-        #[arg(long, default_value_t = 500)]
+        #[arg(long, default_value_t = 500, value_name = "N")]
         max: usize,
-        /// Skip entries from earlier pages
-        #[arg(long, default_value_t = 0)]
-        offset: usize,
-        /// Disable byte and single-line limits (entry count still uses --max)
-        #[arg(long)]
-        full: bool,
+        #[command(flatten)]
+        page: PageArgs,
     },
     /// Find files by name glob, newest first (honors .gitignore, hides denied paths)
     #[command(
@@ -270,7 +334,7 @@ Only programs honoring HTTP_PROXY/HTTPS_PROXY use it (npm, pnpm, pip, uv, cargo,
         /// Search dir (workspace:relative/path), default: default workspace root
         path: Option<String>,
         /// Max paths to return
-        #[arg(long, default_value_t = 200)]
+        #[arg(long, default_value_t = 200, value_name = "N")]
         max: usize,
     },
     /// Search file contents on a peer (regex, honors .gitignore, skips binaries and denied paths)
@@ -304,14 +368,10 @@ Only programs honoring HTTP_PROXY/HTTPS_PROXY use it (npm, pnpm, pip, uv, cargo,
         #[arg(short = 'c', long, conflicts_with_all = ["context", "after", "before"])]
         count: bool,
         /// Max matching lines to return (files with -l / -c)
-        #[arg(long, default_value_t = 200)]
+        #[arg(long, default_value_t = 200, value_name = "N")]
         max: usize,
-        /// Skip matches/files from earlier pages
-        #[arg(long, default_value_t = 0)]
-        offset: usize,
-        /// Disable byte and single-line limits (match count still uses --max)
-        #[arg(long)]
-        full: bool,
+        #[command(flatten)]
+        page: PageArgs,
     },
     /// Read text files (several share one 2000-line / 64KB window); images are downloaded to a local temp path
     Read {
@@ -425,7 +485,7 @@ enum DesktopCmd {
     /// List visible top-level windows with physical rectangles and DPI
     Windows {
         peer: String,
-        #[arg(long, default_value_t = 50)]
+        #[arg(long, default_value_t = 50, value_name = "N")]
         max: usize,
         #[arg(long, default_value_t = 0)]
         offset: usize,
@@ -465,7 +525,7 @@ enum PeerCmd {
     /// Register a peer. Without --fingerprint it only shows the fingerprint for verification
     Add {
         name: String,
-        /// IP:port (default port 47821)
+        /// IP:port (default port 47821), or hub:// for relay-only pairing with --fingerprint
         addr: String,
         /// `-` reads it from stdin, keeping it out of the process list
         #[arg(long)]
@@ -480,7 +540,7 @@ enum PeerCmd {
     /// Change address/token (verified before saving), or a local remark (works offline)
     Set {
         name: String,
-        /// New address IP:port
+        /// New address IP:port or hub://
         #[arg(long, required_unless_present_any = ["token", "remark"])]
         addr: Option<String>,
         #[arg(long)]
@@ -508,7 +568,10 @@ enum HubCmd {
     },
     /// Print the join command for other machines (contains the join key): for the hub on this machine, else for the hub it joined
     Invite {
-        /// Port the hub listens on
+        /// Public DNS name or IP to put in the join command (on the hub host)
+        #[arg(long)]
+        host: Option<String>,
+        /// Externally reachable hub port
         #[arg(long, default_value_t = hub::DEFAULT_PORT)]
         port: u16,
     },
@@ -525,8 +588,16 @@ enum HubCmd {
         /// Report this address instead of the detected ones (port mapping / NAT), repeatable
         #[arg(long, value_name = "HOST[:PORT]")]
         advertise: Vec<String>,
+        /// Allow inbound calls through the hub, even when serve listens on loopback
+        #[arg(long)]
+        relay: bool,
     },
-    /// Show whether the hub is reachable and which address it has for this machine
+    /// Allow or stop new inbound calls through the hub, including on a loopback-only serve
+    Relay {
+        #[arg(value_parser = ["on", "off"])]
+        mode: String,
+    },
+    /// Show hub reachability, reported addresses and inbound relay state
     Status,
     /// Stop using the hub
     Leave,
@@ -668,18 +739,27 @@ enum JobCmd {
     /// List recent background jobs
     List {
         peer: String,
-        #[arg(long, default_value_t = 20)]
+        /// Maximum number of jobs to show
+        #[arg(
+            long = "max",
+            visible_alias = "limit",
+            default_value_t = 20,
+            value_name = "N"
+        )]
         limit: usize,
     },
-    /// Show job output; --follow streams until the job ends and exits with its exit code
+    /// Read job output. Success requires JSON status=exited and exit_code=0
     Logs {
         peer: String,
         id: String,
+        /// Wait for completion and return the job exit code
         #[arg(short = 'f', long)]
         follow: bool,
-        /// Don't truncate output
-        #[arg(long)]
-        full: bool,
+        #[command(flatten)]
+        log: LogArgs,
+        /// Resume at the byte offset returned by a previous job logs call
+        #[arg(long, default_value_t = 0, value_name = "BYTES")]
+        offset: u64,
     },
     /// Kill a job (whole process tree)
     Kill { peer: String, id: String },
@@ -829,9 +909,7 @@ fn check_no_relay(cmd: &Cmd) -> Result<bool> {
             Ok(true)
         }
         _ => Err(AppError::denied(format!(
-            "This command runs inside an exec started by caller `{who}`, which is not allowed to relay: it can't use agent-cli-x \
-             to reach other nodes or manage local credentials. Work on your own machine; if other nodes are needed, tell the user, \
-             and do not try to bypass (reading credential files, clearing {} env vars, direct connections)",
+            "Caller `{who}` is not allowed to relay. Stop here and ask the user for access from the original machine. Do not read credentials, clear {} or connect directly.",
             config::NO_RELAY_ENV
         ))),
     }
@@ -972,6 +1050,14 @@ pub fn run() -> Result<i32> {
             Ok(0)
         }
         Cmd::Desktop(cmd) => desktop_command(cmd, json),
+        Cmd::Fetch {
+            peer,
+            url,
+            out,
+            sha256,
+            via,
+            retries,
+        } => crate::fetch::run(&Client::load(&peer)?, url, &out, sha256, via, retries, json),
         Cmd::Proxy { peer, command } => client::proxy::run(Client::load(&peer)?, &command, json),
         Cmd::Forward {
             peer,
@@ -1008,7 +1094,7 @@ pub fn run() -> Result<i32> {
             timeout,
             envs,
             detach,
-            full,
+            log: LogArgs { full, smart },
             script,
             stdin,
             out,
@@ -1035,12 +1121,12 @@ pub fn run() -> Result<i32> {
                     ));
                 }
                 let peers = multi::resolve(&peer)?;
-                return Ok(multi::exec_many(&peers, &body, timeout, full, json));
+                return Ok(multi::exec_many(&peers, &body, timeout, full, smart, json));
             }
             if detach {
                 start_job(&peer, &body, json)
             } else {
-                exec(&peer, &body, timeout, full, json, out.as_deref())
+                exec(&peer, &body, timeout, full, smart, json, out.as_deref())
             }
         }
         Cmd::Job(j) => job(j, json),
@@ -1049,8 +1135,7 @@ pub fn run() -> Result<i32> {
             path,
             depth,
             max,
-            offset,
-            full,
+            page: PageArgs { offset, full },
         } => {
             let v = Client::load(&peer)?.call(
                 "/v1/fs/ls",
@@ -1073,7 +1158,7 @@ pub fn run() -> Result<i32> {
                         ),
                     }
                 }
-                print_page_hint(&v, max, "entries");
+                print_page_hint(&v, max, "entries", &peer);
             }
             Ok(0)
         }
@@ -1124,8 +1209,7 @@ pub fn run() -> Result<i32> {
             files,
             count,
             max,
-            offset,
-            full,
+            page: PageArgs { offset, full },
         } => {
             let mode = if files {
                 "files"
@@ -1155,12 +1239,10 @@ pub fn run() -> Result<i32> {
             )?;
             // 旧版对端会忽略新参数，返回结果里没有 mode：不能把它当成正确结果
             if v["mode"].is_null() && (mode != "lines" || before + after > 0) {
-                return Err(AppError::bad_request(format!(
-                    "peer does not support -l/-c/-C/-A/-B (older version); run `agent-cli-x upgrade {peer}`"
-                )));
+                return Err(unsupported_options(&peer, "-l/-c/-C/-A/-B"));
             }
             check_pagination_support(&v, offset, full, &peer)?;
-            print_grep(&v, mode, before + after > 0, max, json);
+            print_grep(&v, mode, before + after > 0, max, json, &peer);
             // 与 grep 一致：无匹配返回 1
             let n = v["count"]
                 .as_u64()
@@ -2270,8 +2352,8 @@ fn hub_command(cmd: HubCmd, json: bool) -> Result<i32> {
     let home = config::home_dir();
     match cmd {
         HubCmd::Serve { listen } => hub::server::serve(&home, &listen).map(|_| 0),
-        HubCmd::Invite { port } => {
-            let (cmd, others) = hub::server::invite(&home, port)?;
+        HubCmd::Invite { host, port } => {
+            let (cmd, others) = hub::server::invite(&home, host.as_deref(), port)?;
             if json {
                 println!("{}", json!({"join": cmd, "other_ips": others}));
             } else {
@@ -2285,6 +2367,7 @@ fn hub_command(cmd: HubCmd, json: bool) -> Result<i32> {
             key,
             fingerprint,
             advertise,
+            relay,
         } => {
             let addr = hub::with_default_port(&addr, hub::DEFAULT_PORT);
             let key = secret_arg(key, "--key")?;
@@ -2299,17 +2382,34 @@ fn hub_command(cmd: HubCmd, json: bool) -> Result<i32> {
                 key,
                 fingerprint: fingerprint.trim().to_string(),
                 advertise,
+                relay,
             };
             // 连得上、证书与密钥都对才保存
-            hub::lookup(&cfg, &cfg.fingerprint)?;
+            hub::verify(&cfg)?;
             hub::save(&home, &cfg)?;
             if json {
-                println!("{}", json!({"joined": cfg.addr}));
+                println!("{}", json!({"joined": cfg.addr, "relay_enabled": relay}));
             } else {
                 println!(
-                    "Joined hub {}; a running serve (0.0.26+) reports within 10 s, no restart needed",
-                    cfg.addr
+                    "Joined hub {}; inbound relay {}; check `agent-cli-x hub status` in 10 s",
+                    cfg.addr,
+                    if relay { "on" } else { "off" }
                 );
+            }
+            Ok(0)
+        }
+        HubCmd::Relay { mode } => {
+            let mut cfg = hub::load(&home)?
+                .ok_or_else(|| AppError::config("run `agent-cli-x hub join` first"))?;
+            cfg.relay = mode == "on";
+            if cfg.relay {
+                hub::verify(&cfg)?;
+            }
+            hub::save(&home, &cfg)?;
+            if json {
+                println!("{}", json!({"relay_enabled": cfg.relay}));
+            } else {
+                println!("Inbound relay {mode}; check `agent-cli-x hub status` in 10 s");
             }
             Ok(0)
         }
@@ -2326,13 +2426,19 @@ fn hub_command(cmd: HubCmd, json: bool) -> Result<i32> {
                     "{}",
                     json!({
                         "hub": cfg.addr,
-                        "registered": found.is_some(),
+                        "registered": found.as_ref().is_some_and(|f| !f.addrs.is_empty()),
+                        "relay_enabled": cfg.relay,
+                        "relay_online": found.as_ref().is_some_and(|f| f.relay_online),
                         "addrs": found.as_ref().map(|f| &f.addrs),
-                        "seen_secs": found.as_ref().map(|f| f.seen_secs),
+                        "seen_secs": found.as_ref().filter(|f| !f.addrs.is_empty()).map(|f| f.seen_secs),
                     })
                 );
             } else {
-                println!("hub {} reachable; {}", cfg.addr, hub_record(&found));
+                println!(
+                    "hub {} reachable; {}",
+                    cfg.addr,
+                    hub_record(&found, cfg.relay)
+                );
             }
             Ok(0)
         }
@@ -2348,15 +2454,21 @@ fn hub_command(cmd: HubCmd, json: bool) -> Result<i32> {
 }
 
 /// 本机在 hub 上的登记情况（`hub status` 与 doctor 共用）。
-pub fn hub_record(found: &Option<hub::Found>) -> String {
-    match found {
-        Some(f) => format!(
-            "this machine: {} ({})",
-            f.addrs.join(", "),
-            hub::ago(f.seen_secs)
-        ),
-        None => "no report from this machine (needs a running serve 0.0.26+; not needed on a caller-only machine)".into(),
-    }
+pub fn hub_record(found: &Option<hub::Found>, enabled: bool) -> String {
+    let relay = if !enabled {
+        "off"
+    } else if found.as_ref().is_some_and(|f| f.relay_online) {
+        "online"
+    } else {
+        "offline (check serve)"
+    };
+    let record = match found {
+        Some(f) if !f.addrs.is_empty() => {
+            format!("{} ({})", f.addrs.join(", "), hub::ago(f.seen_secs))
+        }
+        _ => "no address reported".into(),
+    };
+    format!("this machine: {record}, inbound relay {relay}")
 }
 
 /// `peer list` 的模糊匹配：每个（已小写的）词都要命中名称、节点名、地址、OS 或备注之一。
@@ -2389,6 +2501,35 @@ fn secret_arg(value: String, flag: &str) -> Result<String> {
     Ok(t)
 }
 
+fn pairing_fingerprint(addr: &str, fingerprint: Option<&str>) -> Result<String> {
+    let want = fingerprint.map(str::trim);
+    // 中继配对时指纹同时是路由键。没有可信指纹就无法发现对端。
+    if addr == hub::relay::ADDR {
+        let fp = want.unwrap_or_default().to_ascii_lowercase();
+        if !fp
+            .strip_prefix("sha256:")
+            .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err(AppError::fingerprint(
+                "hub:// requires --fingerprint from the peer's pairing command",
+            ));
+        }
+        return Ok(fp);
+    }
+    let seen = client::discover_fingerprint(addr)?;
+    let Some(want) = want else {
+        return Err(AppError::fingerprint(format!(
+            "{addr} cert fingerprint is {seen}\nVerify it matches `agent-cli-x fingerprint` on the peer, then register again with:\n  --fingerprint {seen}"
+        )));
+    };
+    if !want.eq_ignore_ascii_case(&seen) {
+        return Err(AppError::fingerprint(format!(
+            "Fingerprint mismatch: expected {want}, got {seen}. Do not register; verify the peer's identity and retry"
+        )));
+    }
+    Ok(seen)
+}
+
 fn peer(cmd: PeerCmd, json: bool) -> Result<i32> {
     let home = config::home_dir();
     match cmd {
@@ -2405,17 +2546,7 @@ fn peer(cmd: PeerCmd, json: bool) -> Result<i32> {
                 config::validate_remark(r)?;
             }
             let addr = config::normalize_addr(&addr);
-            let seen = client::discover_fingerprint(&addr)?;
-            let Some(want) = fingerprint else {
-                return Err(AppError::fingerprint(format!(
-                    "{addr} cert fingerprint is {seen}\nVerify it matches `agent-cli-x fingerprint` on the peer, then register again with:\n  --fingerprint {seen}"
-                )));
-            };
-            if !want.trim().eq_ignore_ascii_case(&seen) {
-                return Err(AppError::fingerprint(format!(
-                    "Fingerprint mismatch: expected {want}, got {seen}. Do not register; verify the peer's identity and retry"
-                )));
-            }
+            let seen = pairing_fingerprint(&addr, fingerprint.as_deref())?;
             let mut peers = config::load_peers(&home)?;
             let remark = remark
                 .or_else(|| peers.peers.get(&name).and_then(|p| p.remark.clone()))
@@ -2690,13 +2821,14 @@ fn exec(
     body: &Value,
     timeout: Option<u64>,
     full: bool,
+    smart: bool,
     json: bool,
     out_file: Option<&std::path::Path>,
 ) -> Result<i32> {
     let client = Client::load(peer)?;
     // 读超时要覆盖远端命令的最长运行时间
     let read_timeout = Duration::from_secs(timeout.unwrap_or(3600) + 60);
-    let mut out = ExecOutput::new(json, full, peer);
+    let mut out = ExecOutput::new(json, full, smart, peer);
     let mut exit: Option<Value> = None;
     let mut file = match out_file {
         Some(p) => Some(std::io::BufWriter::new(std::fs::File::create(p).map_err(
@@ -2746,6 +2878,9 @@ fn exec(
         ));
     }
     let code = out.finish(&exit);
+    if smart && !json {
+        eprintln!("[agent-cli-x: exit {}, {} ms]", exit["code"], exit["ms"]);
+    }
     if let (Some(s), false) = (summary, json) {
         eprintln!("{s}");
     }
@@ -2825,49 +2960,112 @@ fn job(cmd: JobCmd, json: bool) -> Result<i32> {
             peer,
             id,
             follow,
-            full,
+            log: LogArgs { full, smart },
+            offset,
         } => {
             let client = Client::load(&peer)?;
             // follow 时服务端每 15 秒发心跳，读超时只需覆盖心跳间隔
             let read_timeout = Duration::from_secs(if follow { 120 } else { 60 });
-            let mut out = ExecOutput::new(json, full, &peer);
-            let mut end: Option<Value> = None;
-            client.stream(
+            let mut out = ExecOutput::new(json, full, smart, &peer);
+            let mut end = None;
+            let mut next = offset;
+            let result = client.stream(
                 "/v1/jobs/log",
-                &json!({"id": id, "follow": follow}),
+                &json!({"id": id, "follow": follow, "offset": offset}),
                 read_timeout,
                 |v| {
                     match v["t"].as_str() {
-                        Some("out") => out.feed(false, v["d"].as_str().unwrap_or_default()),
+                        Some("out") => {
+                            let text = v["d"].as_str().unwrap_or_default();
+                            out.feed(false, text);
+                            next = next
+                                .checked_add(text.len() as u64)
+                                .ok_or_else(|| AppError::io("job offset overflow"))?;
+                        }
                         Some("end") => end = Some(v),
+                        Some("error") => {
+                            return Err(AppError::io(
+                                v["message"].as_str().unwrap_or("job log read failed"),
+                            ))
+                        }
                         _ => {}
                     }
                     Ok(())
                 },
-            )?;
-            let end =
-                end.ok_or_else(|| AppError::connect("Connection lost before job status arrived"))?;
-            let status = end["status"].as_str().unwrap_or_default().to_string();
+            );
+            let mut end = match result.and_then(|_| {
+                end.ok_or_else(|| AppError::connect("Connection lost before job status arrived"))
+            }) {
+                Ok(v) => v,
+                Err(e) if next == offset => return Err(e),
+                Err(e) => {
+                    // Only fully decoded frames are acknowledged. Flush the partial
+                    // view and its recovery log before reporting a resume point.
+                    out.set_extra("status", json!("unknown"));
+                    out.set_extra("exit_code", Value::Null);
+                    out.set_extra("offset", json!(next));
+                    out.set_extra("error", json!(e.message));
+                    out.finish(&json!({}));
+                    return Err(AppError::new(
+                        &e.code,
+                        format!(
+                            "{}; resume: agent-cli-x job logs {peer} {id} --offset {next}",
+                            e.message
+                        ),
+                    ));
+                }
+            };
+            if end["offset"].as_u64() != Some(next) {
+                return Err(AppError::new(
+                    "unsupported",
+                    format!(
+                        "inconsistent job offset; check peer version with agent-cli-x info {peer}"
+                    ),
+                ));
+            }
+            let status = end["status"].as_str().unwrap_or("unknown").to_owned();
+            out.set_extra("status", json!(status));
+            out.set_extra("offset", json!(next));
+            if let Some(err) = end["log_error"].as_str() {
+                out.set_extra("remote_log_error", json!(err));
+                eprintln!("[agent-cli-x: incomplete remote log: {err}; check disk on {peer}]");
+            }
             match status.as_str() {
                 "running" => {
-                    out.finish(&json!({"code": 0}));
-                    eprintln!("[agent-cli-x: job still running; use --follow to wait]");
-                    Ok(0)
+                    end["code"] = json!(0);
+                    out.set_extra("exit_code", Value::Null);
+                    if !json {
+                        eprintln!("[agent-cli-x: job still running; agent-cli-x job logs {peer} {id} --offset {next} --follow]");
+                    }
                 }
                 "lost" => {
-                    out.finish(&json!({"code": 1}));
-                    eprintln!(
-                        "[agent-cli-x: job process is gone (machine restarted or process killed); result unknown]"
-                    );
-                    Ok(1)
+                    end["code"] = json!(1);
+                    out.set_extra("exit_code", Value::Null);
+                    eprintln!("[agent-cli-x: job process is gone (machine restarted or process killed); result unknown]");
                 }
                 "killed" => {
-                    out.finish(&json!({"code": 137}));
+                    end["code"] = json!(137);
                     eprintln!("[agent-cli-x: job was killed]");
-                    Ok(137)
                 }
-                _ => Ok(out.finish(&end)),
+                "exited" | "timed_out" if end["code"].is_i64() => {}
+                _ => {
+                    out.set_extra("exit_code", Value::Null);
+                    end["code"] = json!(1);
+                    eprintln!("[agent-cli-x: result unknown; check agent-cli-x job list {peer}]");
+                }
             }
+            let code = out.finish(&end);
+            if !json && !full && matches!(status.as_str(), "exited" | "timed_out") {
+                let elapsed = end["ms"]
+                    .as_u64()
+                    .map(|n| format!(", {n} ms"))
+                    .unwrap_or_default();
+                eprintln!(
+                    "[agent-cli-x: job {status}, exit {}{elapsed}, offset {next}]",
+                    end["code"]
+                );
+            }
+            Ok(code)
         }
     }
 }
@@ -2951,9 +3149,15 @@ fn cp(
 const READ_WINDOW_LINES: usize = 2000;
 const READ_WINDOW_KB: u64 = 64;
 
+fn unsupported_options(peer: &str, flags: &str) -> AppError {
+    AppError::bad_request(format!(
+        "peer does not support {flags}. Run agent-cli-x upgrade {peer}"
+    ))
+}
+
 fn check_pagination_support(v: &Value, offset: usize, full: bool, peer: &str) -> Result<()> {
     if (offset > 0 || full) && v.get("next_offset").is_none() {
-        return Err(AppError::bad_request(format!("peer does not support --offset/--full for this command; run `agent-cli-x upgrade {peer}` first")));
+        return Err(unsupported_options(peer, "--offset/--full"));
     }
     Ok(())
 }
@@ -2970,17 +3174,17 @@ fn next_read_start(v: &Value) -> Option<u64> {
     .then(|| last.saturating_add(1))
 }
 
-fn print_page_hint(v: &Value, max: usize, kind: &str) {
+fn print_page_hint(v: &Value, max: usize, kind: &str, peer: &str) {
     if let Some(next) = v["next_offset"].as_u64() {
         eprintln!(
-            "[agent-cli-x: at least 1 more {kind}; continue with --offset {next} --max {max}]"
+            "[agent-cli-x: more {kind} (at least 1), continue with --offset {next} --max {max}]"
         );
     }
     if let Some(cut) = v["omitted_chars"].as_u64().filter(|n| *n > 0) {
-        eprintln!("[agent-cli-x: {cut} characters omitted; add --full to retrieve complete rows]");
+        eprintln!("[agent-cli-x: {cut} characters omitted, add --full for complete rows]");
     }
     if v.get("next_offset").is_none() && v["truncated"].as_bool() == Some(true) {
-        eprintln!("[agent-cli-x: --max {max} limit reached; old peer has no pagination, narrow the scope or run agent-cli-x upgrade <peer>]");
+        eprintln!("[agent-cli-x: more {kind}, old peer has no pagination. Narrow scope or run agent-cli-x upgrade {peer}]");
     }
 }
 
@@ -3203,9 +3407,10 @@ fn print_read(v: &Value, peer: &str, path: &str, number: bool, json: bool, multi
 
 fn print_info(name: &str, v: &Value) {
     println!(
-        "{name} → node {} ({})",
+        "{name} → node {} ({}){}",
         v["node_name"].as_str().unwrap_or("?"),
-        v["node_id"].as_str().unwrap_or("-")
+        v["node_id"].as_str().unwrap_or("-"),
+        if v["via_hub"] == true { " via hub" } else { "" }
     );
     if let Some(remark) = v["remark"].as_str() {
         println!("  remark: {remark}");
@@ -3450,7 +3655,7 @@ fn print_sync(peer: &str, v: &Value, json: bool) {
 
 /// grep 普通输出：匹配行 `ws:path:line:text`，上下文行 `ws:path-line-text`，
 /// 不连续的块之间用 `--` 分隔（与 rg / grep 相同）；-l 只输出路径，-c 输出 `ws:path:count`。
-fn print_grep(v: &Value, mode: &str, context: bool, max: usize, json: bool) {
+fn print_grep(v: &Value, mode: &str, context: bool, max: usize, json: bool, peer: &str) {
     if json {
         println!("{v}");
     } else {
@@ -3480,7 +3685,12 @@ fn print_grep(v: &Value, mode: &str, context: bool, max: usize, json: bool) {
             }
         }
     }
-    print_page_hint(v, max, if mode == "lines" { "matches" } else { "files" });
+    print_page_hint(
+        v,
+        max,
+        if mode == "lines" { "matches" } else { "files" },
+        peer,
+    );
 }
 
 /// 读取 --edits 的 JSON 数组（文件或 `-` 表示 stdin），本地先校验形状，错误提示更直接。
@@ -3578,6 +3788,56 @@ fn text_arg(inline: Option<String>, file: Option<PathBuf>, name: &str) -> Result
 #[cfg(test)]
 mod output_compat_tests {
     use super::*;
+
+    #[test]
+    fn grouped_help_lists_every_public_command_once() {
+        use clap::CommandFactory;
+        let mut cmd = Cli::command();
+        cmd.build();
+        let help = cmd.render_long_help().to_string();
+        let groups = help
+            .split_once("Common commands:")
+            .unwrap()
+            .1
+            .split_once("Options:")
+            .unwrap()
+            .0;
+        let mut listed = groups
+            .lines()
+            .filter(|line| line.starts_with("  "))
+            .flat_map(|line| line.split_whitespace().skip(1))
+            .collect::<Vec<_>>();
+        let mut expected = cmd
+            .get_subcommands()
+            .filter(|c| !c.is_hide_set())
+            .map(|c| c.get_name())
+            .collect::<Vec<_>>();
+        listed.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(listed, expected);
+        assert!(help.find("exec").unwrap() < help.find("init").unwrap());
+    }
+
+    #[test]
+    fn short_help_is_an_index_and_long_help_explains_choices() {
+        use clap::CommandFactory;
+        let mut cmd = Cli::command();
+        let short = cmd.render_help().to_string();
+        let long = cmd.render_long_help().to_string();
+        assert!(short.contains("Common commands:"));
+        assert!(!short.contains("Choose by task:"));
+        assert!(long.contains("Choose by task:"));
+        assert!(long.contains("job logs B ID --follow"));
+        assert!(long.contains("sync --dry-run"));
+    }
+
+    #[test]
+    fn job_list_keeps_limit_and_accepts_max() {
+        for flag in ["--limit", "--max"] {
+            let cli = Cli::try_parse_from(["agent-cli-x", "job", "list", "b", flag, "7"]).unwrap();
+            assert!(matches!(cli.cmd, Cmd::Job(JobCmd::List { limit: 7, .. })));
+        }
+    }
 
     #[test]
     fn skill_version_matches_package() {

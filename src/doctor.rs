@@ -320,17 +320,22 @@ pub fn run(json: bool, check_peers: bool) -> Result<i32> {
     match hub::load(&home) {
         Ok(None) => {}
         Err(e) => r.add("hub", Level::Fail, e.message),
-        // hub 只在对端换地址时才用到，不可用不影响日常使用，因此只是警告
         Ok(Some(cfg)) => match hub::lookup(&cfg, &hub::own_fingerprint().unwrap_or_default()) {
             Ok(found) => r.add(
                 "hub",
                 // 没有 init 过的机器只作为调用方，不需要上报
-                if found.is_some() || hub::own_fingerprint().is_none() {
+                if (cfg.relay && found.as_ref().is_some_and(|f| f.relay_online))
+                    || (!cfg.relay && (found.is_some() || hub::own_fingerprint().is_none()))
+                {
                     Level::Ok
                 } else {
                     Level::Warn
                 },
-                format!("{} reachable; {}", cfg.addr, crate::cli::hub_record(&found)),
+                format!(
+                    "{} reachable; {}",
+                    cfg.addr,
+                    crate::cli::hub_record(&found, cfg.relay)
+                ),
             ),
             Err(e) => r.add("hub", Level::Warn, e.to_string()),
         },

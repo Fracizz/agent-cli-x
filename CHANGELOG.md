@@ -2,6 +2,13 @@
 
 Chinese version: [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md). Every release needs an entry in both files; the release workflow combines them into bilingual release notes.
 
+## 0.0.30
+
+- Add resumable downloads with `fetch` via a proxy or a peer, with retries and SHA-256 verification.
+- Add `--smart` log summaries, incremental job logs and clearer job outcomes. Report local log write failures and preserve repeat counts.
+- Group CLI help by task and update the bundled skill with guidance on retrieving full output.
+- Add Hub relay support, deployment examples and desktop connection diagnostics. Bundle the matching CLI in the Windows desktop app.
+
 ## 0.0.29
 
 - The Windows desktop app now shows update progress in a separate native window until the new version is ready. Failed updates keep the result visible.

@@ -1,9 +1,6 @@
-//! 地址簿 hub：机器 IP 变化后，调用方按证书指纹找回新地址。
-//!
-//! hub 只保存“证书指纹 → 当前地址”，不转发数据，也不接触对端 token。上报时用本机证书做
-//! TLS 客户端认证，所以一台机器只能登记自己的指纹；调用方拿到地址后仍按登记的指纹校验对端，
-//! hub 给错地址只会连不上，不会连到冒充者。hub 不可用时，地址没变的对端照常直连。
+//! 自托管 hub：按证书指纹查找地址，可选反向中继。两条路径都由对端验证 token。
 
+pub mod relay;
 pub mod server;
 
 use crate::error::{AppError, Result};
@@ -17,7 +14,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_PORT: u16 = 47822;
-/// hub 通常在局域网内：连不上时尽快放弃，不明显拖长原本就要失败的命令。
+/// 地址发现与中继使用短连接超时，避免阻塞命令。
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 pub const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -39,6 +36,9 @@ pub struct HubConfig {
     /// 固定上报这些地址，代替自动探测（端口映射、NAT 时使用）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub advertise: Vec<String>,
+    /// 仅显式开启时接受经 Hub 转入的连接。旧配置保持原行为。
+    #[serde(default)]
+    pub relay: bool,
 }
 
 /// hub 上的一条记录。
@@ -48,6 +48,7 @@ pub struct Found {
     pub addrs: Vec<String>,
     /// 距最近一次上报的秒数
     pub seen_secs: u64,
+    pub relay_online: bool,
 }
 
 pub fn config_path(home: &Path) -> PathBuf {
@@ -91,13 +92,13 @@ pub fn with_default_port(addr: &str, port: u16) -> String {
     }
 }
 
-/// 向 hub 发一个请求。`identity` 为本机证书，只有上报需要。
-fn call(
+/// Hub 请求统一固定证书和验证接入密钥；登记机器身份时附本机证书。
+fn request(
     cfg: &HubConfig,
     path: &str,
     body: &Value,
     identity: Option<tls::Identity>,
-) -> Result<Value> {
+) -> Result<BufReader<client::Stream>> {
     let fail = |e: AppError| {
         // connect 的提示是针对对端 serve 的，这里只保留错误原因
         let why = e.message.split(" (check that").next().unwrap_or_default();
@@ -119,26 +120,64 @@ fn call(
     })?;
     let bytes = serde_json::to_vec(body).unwrap_or_default();
     http::write_request(&mut s, path, &cfg.key, &bytes).map_err(|e| fail(client::map_io(e)))?;
+    if path == "/v1/hub/dial" {
+        s.sock
+            .set_read_timeout(Some(relay::CLAIM + REPLY_TIMEOUT))?;
+    }
     let mut br = BufReader::new(s);
     let head = http::read_response_head(&mut br).map_err(fail)?;
+    if head.status == 200 {
+        return Ok(br);
+    }
+    let v = reply(cfg, br).map_err(fail)?;
+    Err(fail(http::remote_error(&v, head.status)))
+}
+
+fn reply(cfg: &HubConfig, br: BufReader<client::Stream>) -> Result<Value> {
+    use std::io::Read;
     let mut data = Vec::new();
-    client::read_all(&mut br, &mut data).map_err(fail)?;
+    client::read_all(&mut br.take(32 * 1024), &mut data)?;
     let v: Value = serde_json::from_slice(&data)
         .map_err(|e| AppError::internal(format!("hub {}: invalid reply: {e}", cfg.addr)))?;
-    if head.status != 200 {
-        return Err(fail(http::remote_error(&v, head.status)));
-    }
     Ok(v)
+}
+
+fn call(
+    cfg: &HubConfig,
+    path: &str,
+    body: &Value,
+    identity: Option<tls::Identity>,
+) -> Result<Value> {
+    reply(cfg, request(cfg, path, body, identity)?)
+}
+
+/// 保存前探测能力。旧 Hub 仍支持普通 join。
+pub fn verify(cfg: &HubConfig) -> Result<()> {
+    let v = call(
+        cfg,
+        "/v1/hub/lookup",
+        &json!({"fingerprint": cfg.fingerprint}),
+        None,
+    )?;
+    if cfg.relay && !v["relay_online"].is_boolean() {
+        return Err(AppError::new(
+            "unsupported",
+            "upgrade the hub before enabling relay",
+        ));
+    }
+    Ok(())
 }
 
 /// 按证书指纹查询地址；hub 没有记录时返回 None。
 pub fn lookup(cfg: &HubConfig, fingerprint: &str) -> Result<Option<Found>> {
     let body = json!({"fingerprint": fingerprint});
     let v = call(cfg, "/v1/hub/lookup", &body, None)?;
-    if v["found"] != true {
+    let relay_online = v["relay_online"] == true;
+    if v["found"] != true && !relay_online {
         return Ok(None);
     }
     Ok(Some(Found {
+        relay_online,
         addrs: v["addrs"]
             .as_array()
             .into_iter()
@@ -297,6 +336,7 @@ mod tests {
             addr: "h:1".into(),
             key: "k".into(),
             fingerprint: "f".into(),
+            relay: false,
             advertise: advertise.iter().map(|s| s.to_string()).collect(),
         }
     }

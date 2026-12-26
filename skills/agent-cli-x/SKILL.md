@@ -1,46 +1,75 @@
 ---
 name: agent-cli-x
-description: Run commands, search, read/edit, sync/transfer files, forward ports and capture Windows desktops on another registered machine (peer) through agent-cli-x. Use when a task needs to build, test, inspect logs, or change code on a remote Windows/Linux server instead of the local one.
+description: Run commands, inspect logs, search or edit files, sync code, fetch downloads, forward ports and view Windows desktops on registered peers. Use for remote builds, tests and troubleshooting.
 metadata:
-  version: "0.0.29"
+  version: "0.0.30"
 ---
 
 # agent-cli-x
 
-Skill version 0.0.29; if a command or flag here is rejected, compare `agent-cli-x --version` and refresh this file from `agent-cli-x skill`.
-`peer list [query]` (cached OS/shell), `info B` (workspaces, rights `path=rcud`, installed tools, `@all` = overview).
-Paths: `ws:rel/path` (`proj:src/a.rs`, root `proj:`; no prefix = default ws). Absolute, `..`, denied or missing rights → 102: never bypass with `exec`. More dirs: `workspace add B <name> <dir> [--default] [--allow rcud]`; never hand-edit a peer's config.
+Skill version 0.0.30; if a flag is rejected, compare `agent-cli-x --version` and refresh via `agent-cli-x skill`.
+
+## Choose the peer
+
+`agent-cli-x peer list [query]` shows cached OS and shell. Check `agent-cli-x info B` for workspaces, permissions (`rcud` = read/create/update/delete), tools and policies. `info @all` gives an overview.
+
+Use `proj:src/a.rs` under workspace `proj:` or omit the prefix for the default workspace. Remote file paths cannot be absolute or contain `..`. For authorized registration, `workspace add B NAME DIR` restarts the peer service. Never hand-edit peer config.
+
+## Execute and follow jobs
 
 ```bash
-agent-cli-x exec B --cwd proj:web --timeout 1200 "pnpm build"  # options BEFORE the command; exit code passes through
-agent-cli-x exec B --script ./s.sh            # multi-line / tricky quoting: local script file
-agent-cli-x exec B --out d.patch "git diff"   # full stdout into a local file, not truncated; --stdin in.sql feeds stdin
-agent-cli-x exec B --detach "cargo test"   # then job logs B <id> --follow | job list B | job kill B <id>
-agent-cli-x exec B,C "git pull"            # or @all, parallel
-agent-cli-x find B "*.rs" proj:src ; agent-cli-x grep B "fn main" proj:src --glob "*.rs" -C 2   # -l -c -i -F; exit 1 = none
-agent-cli-x read B proj:a.rs#100:200 proj:b.rs -n ; agent-cli-x ls B proj:src --depth 2
-agent-cli-x edit B proj:a.rs --old "a" --new "b"   # --all; --edits f.json|- for [{"old","new","all"?}], all or nothing
-agent-cli-x write B proj:notes.md --from ./notes.md ; agent-cli-x rm B proj:tmp -r   # rollback B <op_id> undoes write/edit/put/rm/sync
-agent-cli-x sync B ./web proj:web [--delete]   # push changed files only (.gitignore honored); --pull brings B's changes back
-agent-cli-x put B ./dist proj:web/dist ; agent-cli-x get B proj:logs ./logs ; agent-cli-x cp A dl:pkg B home:
-agent-cli-x forward B 5173 -- curl -s localhost:5173   # B's loopback port here while the command runs
-agent-cli-x proxy B -- pnpm install        # runs HERE, downloads via B (needs `network proxy: enabled`)
-agent-cli-x desktop windows B ; agent-cli-x desktop screenshot B --out ./s.png   # Windows, policy.desktop_capture
-agent-cli-x upgrade B --latest             # on a version-mismatch / 113 hint; self-update = this machine
+agent-cli-x exec B --cwd proj:web --timeout 1200 --smart "pnpm build"
+agent-cli-x exec B --script ./task.sh
+agent-cli-x exec B --out changes.patch "git diff"
+agent-cli-x exec B --detach "cargo test"
+agent-cli-x job logs B ID --follow --json
 ```
 
-## Output is bounded (also `--json`)
+- Put flags **before** the command. Each `exec` starts a fresh noninteractive shell (`CI=1`). Use `--env KEY=VALUE`, `--stdin FILE` or a local `--script` for complex quoting. Use `B,C` or `@all` for parallel runs. A command timeout kills the process tree.
+- Windows `pwsh+tools` adds grep/sed but keeps PowerShell aliases like ls, rm and sort. `pwsh+posix` uses POSIX tools for those too. `--shell bash` selects Git Bash.
+- Text and JSON keep the first and last 100 lines/16KB each, half per peer in parallel. `--smart` folds exact repeats and selects diagnostics at completion. It can miss clues. Check `log`, `log_error` and `remote_log_error` on cuts. For complete text stdout, `--out` overwrites a local file.
+- `job list B` checks status. `job kill B ID` stops a job. A poll can return CLI 0 while running. Job success needs `status=exited` and `exit_code=0`. Pass JSON `offset` to `--offset N` for new bytes. It advances past omitted text, so keep the earlier offset for replay.
 
-`exec`/`job logs`: head + tail 100 lines / 16KB each, full log kept locally. `read` w/o end: 2000 lines / 64KB, continue with `--lines N:`. `ls` 500, `find`/`grep` 200, `sync` 30 paths, all with totals; page with `--offset`, widen with `--max`/`--full`. Locate with `find`/`grep -l`, then `read --lines` around the hit.
+## Locate, change and recover files
 
-## Rules
+```bash
+agent-cli-x find B "*.rs" proj:src
+agent-cli-x grep B "fn main" proj:src --glob "*.rs" -C 2
+agent-cli-x read B proj:a.rs#100:200 proj:b.rs -n
+agent-cli-x edit B proj:a.rs --old "a" --new "b"
+agent-cli-x write B proj:notes.md --from ./notes.md
+```
 
-- Non-interactive (empty stdin, `CI=1`): pass `-y`/`--yes`, or it hangs to timeout (104 kills the tree; use `--detach` for long work).
-- Fresh shell per `exec`: use `--cwd`/`--env`. Windows default `pwsh`: `pwsh+tools` has grep/sed/head/tail/wc/xargs but PowerShell ls/cat/rm/cp/mv/sort; `pwsh+posix` makes those POSIX too; `--shell bash` = Git Bash.
-- `sync` remembers the last sync: files changed only on the other side are left alone (reported), changed on both = 105 and nothing changes. Pull before pushing again; `--force` makes the receiving side match.
-- Delegating to an agent on B (`info` lists codex/claude): `sync`, `exec --detach --script task.sh` writing its answer to a file, `read` that file, `sync --pull`.
-- `read` before `edit`; `--old` must match once. `--expect-sha` (from `read --json`) for concurrent safety. `rm --permanent` only when asked.
-- `exec` has the `serve` user's full rights: don't touch read-only/denied paths with it unless asked, and say so.
-- Don't run `agent-cli-x` inside a peer's `exec` or read its `~/.agent-cli-x`; on `not allowed to relay` stop. Unreachable (100): `doctor`.
+- `ls` (500) and `grep` (200) page via `--offset` from `next_offset`. `find` (200) uses `--max`. No hits returns 1. Locate with `grep -l`, then `read --lines N:M`. Without an end, files share 2000 lines/64KB. Continue with `--lines N:`.
+- Read before editing. Use `--expect-sha` from `read --json` to guard concurrent changes. `--old` must match once unless `--all`. Check `fuzzy` matches. `--edits FILE` applies a JSON array of changes atomically.
+- Keep `op_id` for `agent-cli-x rollback B OP_ID` after write/edit/put/rm or sync push. `rm --permanent` and `purge` only on explicit request.
 
-Exit codes: other = remote command · 100 connect · 101 token (ask a human) · 102 denied · 103 not found · 104 timeout · 105 conflict · 106 fingerprint (ask a human, never re-register) · 107 I/O · 108 internal · 109 config/unknown peer · 110 bad args · 111 busy · 112 desktop locked · 113 unsupported / peer too old · 137 killed
+## Transfer and sync
+
+```bash
+agent-cli-x put B ./dist proj:web/dist
+agent-cli-x get B proj:logs ./logs
+agent-cli-x cp A dl:pkg B home:
+agent-cli-x sync B ./web proj:web --dry-run
+```
+
+`sync` pushes changes, `--pull` retrieves them. It honors `.gitignore` and lists up to 30 paths. Changes only on the receiving side are preserved. Changes on both sides stop sync (105). Review before `--delete` or `--force` (overwrites). For delegated work, sync first, run `exec --detach --script` on B, read its result file, then `sync --pull`.
+
+## Network and desktop
+
+```bash
+agent-cli-x fetch B "$URL" --out file.zip
+agent-cli-x proxy B -- pnpm install
+agent-cli-x forward B 5173 -- curl -s localhost:5173
+agent-cli-x desktop screenshot B --out ./screen.png
+```
+
+`fetch` and `proxy` need `net_proxy`. Supply `--sha256 HEX` from the publisher. Rerun to resume with a strong ETag or expected hash. Auto fallback sends the full URL to B. Use `--via proxy` for private HTTPS links. `proxy` runs a local command that must honor proxy variables. `forward` reaches B's loopback. Windows `desktop windows B` and screenshots require `desktop_capture`.
+
+## Permissions and failures
+
+`exec` has the service user's rights. Never bypass denied paths, nest agent-cli-x inside remote exec, or read the peer's `.agent-cli-x` directory. Stop on relay denial. Ask a human about token or fingerprint errors. Never re-register to bypass a mismatch.
+
+Remote codes pass through. CLI errors include 100 connect (run `doctor`), 101 token, 102 denied, 103 missing, 104 timeout, 105 conflict, 106 fingerprint, 107 I/O, 108 internal, 109 config, 110 arguments, 111 busy, 112 desktop unavailable, 113 unsupported or old peer, 137 killed.
+
+See `agent-cli-x help COMMAND` and `docs/reference.md` for setup, upgrades and policy details.

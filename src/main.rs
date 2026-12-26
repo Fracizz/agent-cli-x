@@ -6,6 +6,7 @@ mod decode;
 mod desktop;
 mod doctor;
 mod error;
+mod fetch;
 mod firewall;
 mod frame;
 mod http;

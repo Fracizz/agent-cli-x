@@ -56,6 +56,17 @@ pub fn connect_with(
             "cannot connect to {addr}: {e} (check that `agent-cli-x serve` is running on the peer and its firewall allows it: `agent-cli-x firewall open` there)"
         ))
     })?;
+    handshake(tcp, addr, pin, identity, read_timeout)
+}
+
+/// 直连与中继共用同一套对端证书验证。
+pub(crate) fn handshake(
+    tcp: TcpStream,
+    addr: &str,
+    pin: Option<&str>,
+    identity: Option<tls::Identity>,
+    read_timeout: Duration,
+) -> Result<(Stream, String)> {
     let _ = tcp.set_read_timeout(Some(read_timeout));
     let _ = tcp.set_write_timeout(Some(Duration::from_secs(60)));
     let _ = tcp.set_nodelay(true);
@@ -151,6 +162,8 @@ pub struct Client {
     use_hub: bool,
     /// 上次查询 hub 未果的时间：等待重启等反复重连的场景不必每次都查。
     hub_tried: Mutex<Option<Instant>>,
+    /// 同一命令的后续连接复用已成功的中继路径，不改 peers.toml。
+    via_relay: AtomicBool,
 }
 
 /// 同一个 Client 查询 hub 未果后，间隔这么久才再查。
@@ -186,6 +199,7 @@ impl Client {
             remote_version: Mutex::new(None),
             use_hub: false,
             hub_tried: Mutex::new(None),
+            via_relay: AtomicBool::new(false),
         }
     }
 
@@ -203,19 +217,52 @@ impl Client {
     /// 失败都发生在握手阶段，请求尚未发出，因此换地址重连不会重复执行。
     fn open(&self, timeout: Duration) -> Result<Stream> {
         let addr = self.addr();
-        let mut err = match connect(&addr, Some(&self.peer.fingerprint), timeout) {
-            Ok((s, _)) => return Ok(s),
+        if addr == hub::relay::ADDR {
+            let cfg = hub::load(&config::home_dir())?
+                .ok_or_else(|| AppError::config("run `agent-cli-x hub join` first"))?;
+            return hub::relay::dial(&cfg, &self.peer.fingerprint, timeout);
+        }
+        if self.via_relay.load(Ordering::Relaxed) {
+            if let Ok(Some(cfg)) = hub::load(&config::home_dir()) {
+                if let Ok(s) = hub::relay::dial(&cfg, &self.peer.fingerprint, timeout) {
+                    return Ok(s);
+                }
+            }
+            self.via_relay.store(false, Ordering::Relaxed);
+        }
+        // 对端口无响应的网络，不能把 exec 的长超时用在握手上。
+        let joined = self.use_hub && hub::config_path(&config::home_dir()).exists();
+        let mut err = match connect_with(
+            &addr,
+            Some(&self.peer.fingerprint),
+            None,
+            if joined {
+                hub::CONNECT_TIMEOUT
+            } else {
+                CONNECT_TIMEOUT
+            },
+            if joined {
+                timeout.min(hub::REPLY_TIMEOUT)
+            } else {
+                timeout
+            },
+        ) {
+            Ok((s, _)) => {
+                if joined {
+                    s.sock.set_read_timeout(Some(timeout))?;
+                }
+                return Ok(s);
+            }
             Err(e) => e,
         };
         if !self.use_hub || !matches!(err.code.as_str(), "connect" | "fingerprint") {
             return Err(err);
         }
         {
-            let mut tried = self.hub_tried.lock().unwrap_or_else(|e| e.into_inner());
+            let tried = self.hub_tried.lock().unwrap_or_else(|e| e.into_inner());
             if tried.is_some_and(|t| t.elapsed() < HUB_RETRY) {
                 return Err(err);
             }
-            *tried = Some(Instant::now());
         }
         match self.locate(&addr, timeout) {
             Ok(s) => {
@@ -223,6 +270,7 @@ impl Client {
                 Ok(s)
             }
             Err(note) => {
+                *self.hub_tried.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
                 if !note.is_empty() {
                     err.message.push_str(&format!(" [{note}]"));
                 }
@@ -251,7 +299,12 @@ impl Client {
             .map(String::as_str)
             .filter(|a| *a != old)
             .collect();
+        let start = Instant::now();
         for addr in &others {
+            // 可中继时限制搜索内网地址的总耗时，避免每块网卡都等满超时。
+            if found.relay_online && start.elapsed() >= hub::CONNECT_TIMEOUT {
+                break;
+            }
             let Ok((s, _)) = connect_with(
                 addr,
                 Some(&self.peer.fingerprint),
@@ -271,6 +324,12 @@ impl Client {
                 "[agent-cli-x: {} moved {old} -> {addr}; {saved}]",
                 self.name
             );
+            return Ok(s);
+        }
+        if found.relay_online {
+            let s = hub::relay::dial(&cfg, &self.peer.fingerprint, timeout)
+                .map_err(|e| format!("hub relay failed: {}", e.message))?;
+            self.via_relay.store(true, Ordering::Relaxed);
             return Ok(s);
         }
         Err(if others.is_empty() {

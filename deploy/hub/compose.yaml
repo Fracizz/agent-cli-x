@@ -1,0 +1,12 @@
+services:
+  hub:
+    build:
+      context: ../..
+      dockerfile: deploy/hub/Dockerfile
+    restart: unless-stopped
+    ports:
+      - "${HUB_PORT:-47822}:47822"
+    volumes:
+      - hub-data:/data
+volumes:
+  hub-data:
