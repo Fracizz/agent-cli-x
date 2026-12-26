@@ -1,6 +1,6 @@
 name: Recover desktop release assets
 
-# Rebuild just the two artifacts blocked when the hosted Apple Silicon
+# Rebuild release assets blocked when the hosted Apple Silicon
 # runner pool is unavailable. Publishing stays a separate operation.
 on:
   workflow_dispatch:
@@ -13,6 +13,10 @@ on:
         description: Release run containing the successful Windows CLI build
         required: true
         type: string
+      intel_only:
+        description: Build only the Intel Mac archive if its macos-latest job is also blocked
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -43,7 +47,36 @@ jobs:
           python3 .github/scripts/release_notes.py "$TAG" > /dev/null
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
+  intel-mac:
+    if: inputs.intel_only
+    needs: source
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.source.outputs.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build and verify the Intel executable
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          cargo build --locked --release --target x86_64-apple-darwin
+          cd target/x86_64-apple-darwin/release
+          lipo agent-cli-x -verify_arch x86_64
+          test "$(./agent-cli-x --version)" = "agent-cli-x ${TAG#v}"
+          archive="agent-cli-x-$TAG-x86_64-macos.tar.gz"
+          tar czf "$archive" agent-cli-x
+          shasum -a 256 "$archive" > "$archive.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: intel-mac
+          path: target/x86_64-apple-darwin/release/agent-cli-x-*.tar.gz*
+          if-no-files-found: error
+
   apple-silicon:
+    if: ${{ !inputs.intel_only }}
     needs: source
     runs-on: macos-15-intel
     steps:
@@ -73,6 +106,7 @@ jobs:
           if-no-files-found: error
 
   desktop:
+    if: ${{ !inputs.intel_only }}
     needs: source
     runs-on: windows-latest
     steps:
