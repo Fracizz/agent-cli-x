@@ -8,6 +8,41 @@ import (
 	"testing"
 )
 
+func TestNativeAbout(t *testing.T) {
+	old := useEnglish.Load()
+	defer useEnglish.Store(old)
+	for _, en := range []bool{false, true} {
+		useEnglish.Store(en)
+		s := &nativeApp{ctx: t.Context(), ready: true, page: "settings", d: &Desk{}, boot: "unsupported"}
+		s.overview = Overview{Initialized: true, AppVersion: appVersion(), CLIVersion: "0.0.29", CLIPath: `C:\Users\local\agent-cli-x.exe`}
+		docs := "/blob/master/docs/reference.zh-CN.md"
+		if en {
+			docs = "/blob/master/docs/reference.md"
+			s.overview.Settings.Theme = "dark"
+		}
+		v := ui.NewTester(s.view, 860, 560)
+		v.Scroll(600, 350, 0, 1500)
+		if !v.HasText(T("关于 Agent CLI X")) || !v.HasText(T("检查更新")) {
+			t.Fatal(v.Texts())
+		}
+		for i, link := range []struct{ label, path string }{
+			{T("项目主页"), ""}, {T("使用文档"), docs},
+			{T("版本发布"), "/releases"}, {T("反馈问题"), "/issues"},
+		} {
+			if err := v.Click(link.label); err != nil {
+				t.Fatal(err)
+			}
+			if urls := v.OpenedURLs(); len(urls) != i+1 || urls[i] != repoURL+link.path {
+				t.Fatalf("%s opened %v", link.label, urls)
+			}
+		}
+		want := "Agent CLI X\n" + T("桌面版 %s", appVersion()) + "\n" + T("命令行 %s", "0.0.29")
+		if err := v.Click(T("复制版本信息")); err != nil || v.Clipboard() != want {
+			t.Fatalf("copy: %v, got %q", err, v.Clipboard())
+		}
+	}
+}
+
 func TestNativeDesktop(t *testing.T) {
 	t.Setenv("AGENT_CLI_X_HOME", t.TempDir())
 	old := useEnglish.Swap(false)
@@ -71,6 +106,10 @@ func TestNativeDesktop(t *testing.T) {
 			t.Errorf("page %s missing", p.id)
 		}
 	}
+	s.page = "settings"
+	v.Frame()
+	v.Scroll(600, 350, 0, 1500)
+	shot("about")
 	s.page = "machines"
 	s.overview.Settings.Theme = "dark"
 	s.overview.Settings.DeviceMap = false
@@ -80,4 +119,8 @@ func TestNativeDesktop(t *testing.T) {
 	if !v.HasText("Machines") {
 		t.Fatal("language switch failed")
 	}
+	s.page = "settings"
+	v.Frame()
+	v.Scroll(600, 350, 0, 1500)
+	shot("about-en")
 }

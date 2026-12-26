@@ -53,34 +53,54 @@ func (s *nativeApp) settingsPage(c *ui.Context) {
 			s.skillSettings(c, skill)
 		}
 	})
+	s.aboutCard(c)
+}
+
+func (s *nativeApp) aboutCard(c *ui.Context) {
+	o := s.overview
+	version := o.CLIVersion
+	if version == "" {
+		version = T("未安装")
+	}
+	desktop, cli := T("桌面版 %s", o.AppVersion), T("命令行 %s", version)
 	card(c, func() {
-		title(c, T("关于"))
+		row(c, func() {
+			title(c, T("关于 Agent CLI X"))
+			spacer(c)
+			s.copy(c, "copy-version", T("复制版本信息"), "Agent CLI X\n"+desktop+"\n"+cli)
+		})
+		muted(c, T("让 AI 助手在已配对的机器上执行命令、同步文件和查看任务进度。"))
+		line(c)
 		row(c, func() {
 			label, description := T("检查更新"), T("免安装版，更新会直接替换当前程序")
 			if s.update != "" {
 				label, description = T("更新"), T("可以更新到 %s", s.update)
 			}
-			group(c, func() { body(c, T("桌面版 %s", o.AppVersion)); muted(c, description) })
+			group(c, func() { body(c, desktop); muted(c, description) })
 			s.btn(c, "check-update", label, "", s.updateDialog)
 		})
 		line(c)
-		version := o.CLIVersion
-		if version == "" {
-			version = T("未安装")
-		}
-		body(c, T("命令行 %s", version))
+		body(c, cli)
 		if o.CLIPath != "" {
 			ui.Text(c, o.CLIPath).FontSize(13).TextColor(c.Theme().TextMuted).Selectable()
 		}
 		line(c)
 		row(c, func() {
-			group(c, func() { body(c, T("使用文档")); muted(c, T("命令、权限和多台机器的说明")) })
-			s.btn(c, "open-docs", T("打开"), "quiet", func() {
-				if err := s.d.OpenPlace("docs"); err != nil {
-					s.fail(err)
-				}
-			})
+			docs := "/blob/master/docs/reference.zh-CN.md"
+			if useEnglish.Load() {
+				docs = "/blob/master/docs/reference.md"
+			}
+			s.projectLink(c, "project", T("项目主页"), "")
+			s.projectLink(c, "open-docs", T("使用文档"), docs)
+			s.projectLink(c, "releases", T("版本发布"), "/releases")
+			s.projectLink(c, "issues", T("反馈问题"), "/issues")
 		})
+	})
+}
+
+func (s *nativeApp) projectLink(c *ui.Context, key, label, path string) {
+	s.btn(c, key, label, "quiet", func() {
+		c.OpenURLThen(repoURL+path, s.fail)
 	})
 }
 
@@ -204,11 +224,7 @@ func (s *nativeApp) updateDialog() {
 			ui.Progress(c, fraction).FillWidth()
 		}
 		row(c, func() {
-			s.btn(c, "release-notes", T("更新内容"), "quiet", func() {
-				if err := s.d.OpenPlace("releases"); err != nil {
-					s.fail(err)
-				}
-			})
+			s.projectLink(c, "release-notes", T("更新内容"), "/releases")
 			spacer(c)
 			s.btn(c, "apply-update", T("更新并重新打开"), "primary", func() {
 				s.progress = Progress{}

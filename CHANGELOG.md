@@ -2,6 +2,11 @@
 
 Chinese version: [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md). Every release needs an entry in both files; the release workflow combines them into bilingual release notes.
 
+## 0.0.32
+
+- Open Settings → About Agent CLI X to see the desktop and CLI versions, copy both versions in one click, and check for updates. Copied text excludes the local CLI path.
+- Open the project home page, documentation, releases and issue tracker directly from the desktop app. Documentation follows the selected interface language.
+
 ## 0.0.31
 
 - The Windows desktop app now draws its interface directly with MyGo. The portable EXE includes the matching CLI and no longer requires WebView2.

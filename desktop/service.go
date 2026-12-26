@@ -662,10 +662,6 @@ func (d *Desk) OpenPlace(place string) error {
 		return nil
 	case "logs":
 		return mygo.Shell.OpenPath(filepath.Join(homeDir(), "serve-logs"))
-	case "docs":
-		return mygo.Shell.OpenExternal(repoURL + "/blob/master/docs/reference.zh-CN.md")
-	case "releases":
-		return mygo.Shell.OpenExternal(repoURL + "/releases")
 	}
 	return errf("未知位置")
 }
