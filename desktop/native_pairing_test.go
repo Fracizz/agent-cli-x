@@ -1,0 +1,124 @@
+package main
+
+import (
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/egoist/mygo/ui"
+)
+
+func TestNativePairTarget(t *testing.T) {
+	list := []Machine{{Name: "a", Fingerprint: "sha256:abc"}, {Name: "b", Fingerprint: "sha256:abc"}}
+	p := Pairing{Name: "other", Fingerprint: "SHA256:ABC"}
+	if pairTarget(list, p) != nil || pairTarget(list[:1], p) != &list[0] {
+		t.Fatal("ambiguous peer must not be selected")
+	}
+	p.Name = "b"
+	if pairTarget(list, p) != &list[1] {
+		t.Fatal("exact alias missing")
+	}
+	p.Fingerprint = "sha256:def"
+	if pairTarget(list, p) != nil {
+		t.Fatal("a name alone does not identify a peer")
+	}
+	for addr, alias := range map[string]string{"hub://": "b", "[fe80::2%5]:47821": "ip6-fe80--2-5", "192.0.2.16:47821": "192.0.2.16"} {
+		p.Addr = addr
+		if got := pairDefaultName(p); got != alias {
+			t.Fatalf("alias %q for %q", got, addr)
+		}
+	}
+	now := time.Unix(1000000, 0)
+	token := tokenInfo{Expires: now.Add(time.Hour + time.Second).Format(time.RFC3339)}
+	if pairRemaining(token, now) != T("剩余 %d 小时 %d 分钟", 1, 1) || pairRemaining(token, now.Add(2*time.Hour)) != T("已过期") {
+		t.Fatal("incorrect remaining time")
+	}
+}
+
+func TestNativePairingAndAccess(t *testing.T) {
+	oldFP := "sha256:" + strings.Repeat("1", 64)
+	newFP := "sha256:" + strings.Repeat("2", 64)
+	s := &nativeApp{ctx: t.Context(), d: &Desk{}, ready: true, page: "access", overview: Overview{Initialized: true, Self: map[string]any{"workspaces": map[string]any{"work": "/example"}}}, machines: []Machine{{Name: "demo", Fingerprint: oldFP}}}
+	s.pair.tokens = []tokenInfo{{Name: defaultToken}, {Name: "guest", NoRelay: true, Expires: "2025-01-01T00:00:00Z", Expired: true}}
+	tt := ui.NewTester(s.view, 1024, 800)
+	for _, want := range []string{"guest", T("已过期"), T("不可借道"), "/example"} {
+		if !tt.HasText(want) {
+			t.Fatalf("access view missing %q", want)
+		}
+	}
+	if err := tt.Click(T("停止开放")); err != nil {
+		t.Fatal(err)
+	}
+	if !tt.HasText(T("\n\n这是最后一个目录，移除后会改为开放你的整个用户目录。")) {
+		t.Fatal("last workspace warning missing")
+	}
+	s.closeDialog()
+	tt.Frame()
+	if err := tt.Click(T("重新邀请")); err != nil {
+		t.Fatal(err)
+	}
+	if _, found := tt.Find(T("长期")); found || !tt.HasText(T("生成新邀请")) {
+		t.Fatal("temporary renewal must not become permanent")
+	}
+	s.addDialog(&Pairing{Name: "peer", Addr: "192.0.2.1:47821", Token: "dummy-secret", Fingerprint: newFP}, "demo")
+	tt.Frame()
+	if !tt.HasText(oldFP) || !tt.HasText(newFP) || tt.HasText("dummy-secret") || !tt.HasText(T("我已和对方核对，指纹一致")) {
+		t.Fatal("replacement confirmation or token masking missing")
+	}
+	s.addDialog(&Pairing{Name: "peer", Addr: "192.0.2.1:47821", Token: "dummy-secret"}, "")
+	tt.Frame()
+	if tt.HasText(T("连接并添加")) || !tt.HasText(T("读取对方的指纹")) {
+		t.Fatal("missing fingerprint cannot submit")
+	}
+	s.joinHubDialog(&HubJoin{Addr: "192.0.2.1", Key: "hub-secret", Fingerprint: newFP})
+	tt.Frame()
+	if !tt.HasText(newFP) || tt.HasText("hub-secret") {
+		t.Fatal("Hub identity preview must hide key")
+	}
+}
+
+func TestNativeHealthAndHub(t *testing.T) {
+	s := &nativeApp{ctx: t.Context(), d: &Desk{}, ready: true, page: "health", overview: Overview{Initialized: true}}
+	s.health = []map[string]any{
+		{"check": "local serve", "status": "fail", "detail": "something listens on 127.0.0.1"},
+		{"check": "firewall", "status": "warn", "detail": "needs rule"},
+		{"check": "workspace", "status": "ok", "detail": "work = /tmp"},
+		{"check": "workspace", "status": "ok", "detail": "other = /demo"},
+	}
+	tt := ui.NewTester(s.view, 920, 720)
+	if s.healthSummary() != T("其他机器无法访问") || !tt.HasText(T("有 %d 项需要处理", 2)) || healthAction("local serve", "fail", "something listens") != "" || healthAction("firewall", "skip", "") != "" {
+		t.Fatal("incorrect health state or unsupported repair")
+	}
+	if err := tt.Click(T("一键修复")); err != nil {
+		t.Fatal(err)
+	}
+	if !tt.HasText(T("会为本机服务添加防火墙放行规则。")) || s.busy {
+		t.Fatal("repair must wait for confirmation")
+	}
+	s.closeDialog()
+	s.page = "hub"
+	s.hub = HubState{Joined: true, Registered: true, SeenSecs: 1600}
+	tt.Frame()
+	if !tt.HasText(T("本机的地址没有及时上报")) {
+		t.Fatal("stale registration")
+	}
+	if err := tt.Click(T("开启中继")); err != nil {
+		t.Fatal(err)
+	}
+	if s.modal == nil || s.busy {
+		t.Fatal("relay must wait for confirmation")
+	}
+}
+
+func TestNativeVerifySwitch(t *testing.T) {
+	var checked bool
+	s := &nativeApp{}
+	tt := ui.NewTester(func(c *ui.Context) {
+		s.toggle(c, "verified", "test", checked, false, func(on bool) { checked = on })
+	}, 300, 100)
+	label, _ := tt.Find("test")
+	tt.ClickAt(280, label.Y+label.H/2)
+	if !checked {
+		t.Fatal("switch did not update")
+	}
+}

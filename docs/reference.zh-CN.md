@@ -148,7 +148,7 @@ agent-cli-x peer set B --addr 10.0.0.3:47821
 
 - `agent-cli-x autostart enable --firewall`：为当前用户注册开机自启任务，并允许程序通过防火墙，只弹一次 UAC；`autostart status` 查看，`autostart disable` 删除。没有交互终端时只打印命令，确认屏幕前有人可加 `--uac`。
 - 在 Windows 上运行 hub：`agent-cli-x autostart enable --hub --firewall`，立即启动并随开机运行；`autostart disable --hub` 停止并删除。
-- 桌面版是内嵌 CLI 的单个 exe，放在哪里都能直接运行。本机没有 CLI 时，它会放一份到 `~/.local/bin` 并加入用户 PATH；已有 CLI 时不会自动替换，由界面提示更新。需要 WebView2 Runtime（Windows 11 自带）。
+- 桌面版是内嵌 CLI 的单个 exe，放在哪里都能直接运行。本机没有 CLI 时，它会放一份到 `~/.local/bin` 并加入用户 PATH；已有 CLI 时不会自动替换，由界面提示更新。使用 MyGo 原生绘制，无需 WebView2。
 - 桌面版的操作全部通过 CLI 完成，两者共用 `~/.agent-cli-x`。它自己的偏好保存在其中的 `desktop.json`。
 - 不再使用时：在设置里关闭“登录后自动打开”，从托盘退出，删除 exe 即可。CLI、自启任务和配置会保留，可用 `agent-cli-x autostart disable`、`agent-cli-x stop` 停掉服务。
 

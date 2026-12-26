@@ -15,8 +15,6 @@ import (
 	"strconv"
 	"strings"
 	"testing"
-
-	"github.com/egoist/mygo"
 )
 
 func TestVersionMatchesCLI(t *testing.T) {
@@ -157,7 +155,6 @@ func TestInviteArgs(t *testing.T) {
 // 页面和 Go 里每条需要翻译的文字都有英文，占位符一致，词典里也没有多余的条目。
 func TestTranslationsComplete(t *testing.T) {
 	han := regexp.MustCompile(`\p{Han}`)
-	quoted := `((?:[^'\\]|\\.)*)`
 	check := func(name string, used, dict map[string]string, holes *regexp.Regexp) {
 		if len(used) < 50 {
 			t.Fatalf("%s 只找到 %d 条，提取规则可能失效", name, len(used))
@@ -191,21 +188,7 @@ func TestTranslationsComplete(t *testing.T) {
 		return string(b)
 	}
 
-	used, dict := map[string]string{}, map[string]string{}
-	for _, p := range []string{"frontend/app.js", "frontend/ui.js"} {
-		for _, m := range regexp.MustCompile(`\btr\('`+quoted+`'`).FindAllStringSubmatch(read(p), -1) {
-			used[m[1]] = p
-		}
-	}
-	for _, m := range regexp.MustCompile(`(?m)^  '`+quoted+`': '`+quoted+`',$`).FindAllStringSubmatch(read("frontend/en.js"), -1) {
-		if _, dup := dict[m[1]]; dup {
-			t.Errorf("en.js 重复：%s", m[1])
-		}
-		dict[m[1]] = m[2]
-	}
-	check("页面", used, dict, regexp.MustCompile(`\{\d\}|\$\d`))
-
-	used = map[string]string{}
+	used := map[string]string{}
 	files, _ := filepath.Glob("*.go")
 	for _, p := range files {
 		if strings.HasSuffix(p, "_test.go") || p == "i18n.go" {
@@ -223,37 +206,6 @@ func TestTranslationsComplete(t *testing.T) {
 		used[s] = "cli.go"
 	}
 	check("Go", used, english, regexp.MustCompile(`%[a-z]`))
-}
-
-func TestEditMenu(t *testing.T) {
-	item := func(id string) *mygo.MenuItem { return &mygo.MenuItem{ID: id, Label: id} }
-	open := func(editable bool, selection string, ids ...string) []string {
-		menu := mygo.NewMenu(nil)
-		for _, id := range ids {
-			menu.Append(item(id))
-		}
-		e := &mygo.ContextMenuEvent{Editable: editable, SelectionText: selection, Menu: menu}
-		editMenu(e)
-		if e.DefaultPrevented() {
-			return nil
-		}
-		var got []string
-		for _, i := range e.Menu.Items() {
-			got = append(got, i.Label)
-		}
-		return got
-	}
-	browser := []string{mygo.ContextMenuBack, mygo.ContextMenuReload, mygo.ContextMenuPrint, "saveAs"}
-	if got := open(false, "", browser...); got != nil {
-		t.Errorf("空白处不应出现浏览器菜单：%v", got)
-	}
-	if got := open(false, "abc", append(browser, mygo.ContextMenuCopy)...); !slices.Equal(got, []string{"复制"}) {
-		t.Errorf("%v", got)
-	}
-	got := open(true, "", append(browser, mygo.ContextMenuUndo, mygo.ContextMenuCut, mygo.ContextMenuCopy, mygo.ContextMenuPaste, mygo.ContextMenuSelectAll)...)
-	if !slices.Equal(got, []string{"撤销", "", "剪切", "复制", "粘贴", "", "全选"}) {
-		t.Errorf("%v", got)
-	}
 }
 
 func TestResolveLanguage(t *testing.T) {

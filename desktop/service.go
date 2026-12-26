@@ -19,18 +19,21 @@ import (
 	"github.com/egoist/mygo"
 )
 
-var (
-	machineChanged = mygo.NewEvent[Machine]("machine:changed")
-	updateProgress = mygo.NewEvent[Progress]("update:progress")
-	navigate       = mygo.NewEvent[string]("navigate")
-)
+type windowContextKey struct{}
+
+func nativeWindow(ctx context.Context) *mygo.Window {
+	w, _ := ctx.Value(windowContextKey{}).(*mygo.Window)
+	return w
+}
+
+type progressContextKey struct{}
 
 type Progress struct {
 	Done  int64 `json:"done"`
 	Total int64 `json:"total"`
 }
 
-// Desk 是绑定给页面的服务，页面以 mygo.call("Desk.方法名", …) 调用。
+// Desk 供原生窗口使用，业务操作统一交由 CLI 执行。
 type Desk struct {
 	cli     *CLI
 	monitor *Monitor
@@ -201,7 +204,7 @@ func suggestName(path string) string {
 
 // PickFolder 选择一个目录；取消时返回 nil。
 func (d *Desk) PickFolder(ctx context.Context) (*Folder, error) {
-	paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Parent: mygo.CallerWindow(ctx), Title: T("选择要开放的项目目录"), Directory: true})
+	paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Parent: nativeWindow(ctx), Title: T("选择要开放的项目目录"), Directory: true})
 	if err != nil || len(paths) == 0 {
 		return nil, err
 	}
@@ -214,7 +217,7 @@ func (d *Desk) CheckSync(ctx context.Context, peer, dest string) (any, error) {
 	if err := errors.Join(checkPeer(peer), checkArg("对端目录", dest)); err != nil {
 		return nil, err
 	}
-	paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Parent: mygo.CallerWindow(ctx), Title: T("选择上次同步的本机目录"), Directory: true})
+	paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Parent: nativeWindow(ctx), Title: T("选择上次同步的本机目录"), Directory: true})
 	if err != nil || len(paths) == 0 {
 		return nil, err
 	}
@@ -482,9 +485,8 @@ func (d *Desk) Jobs(ctx context.Context) JobList {
 
 var jobID = regexp.MustCompile(`^[0-9A-Za-z-]{1,64}$`)
 
-// JobLog 跟随任务输出，逐行发给页面；页面关闭通道即结束。CLI 默认只保留头尾，这里取全文，
-// 由页面限制显示行数。
-func (d *Desk) JobLog(ctx context.Context, peer, id string, lines *mygo.Channel[string]) error {
+// JobLog 逐行跟随 CLI 输出。取消 ctx 只停止本地跟随，不终止远端任务。
+func (d *Desk) JobLog(ctx context.Context, peer, id string, emit func(string, int)) error {
 	if err := checkPeer(peer); err != nil {
 		return err
 	}
@@ -499,27 +501,26 @@ func (d *Desk) JobLog(ctx context.Context, peer, id string, lines *mygo.Channel[
 	if err != nil {
 		return err
 	}
-	var errOut strings.Builder
+	var errOut historyStderr
 	cmd.Stderr = &errOut
 	cmd.WaitDelay = 2 * time.Second
 	if err := cmd.Start(); err != nil {
 		return err
 	}
-	r := bufio.NewReaderSize(out, 64<<10)
-	for {
-		// 超长的一行分段发送，不无限缓存
-		b, _, err := r.ReadLine()
-		if err != nil {
-			break
-		}
-		if lines.Send(strings.ToValidUTF8(string(b), "\uFFFD")) != nil {
-			_ = cmd.Process.Kill()
-			break
-		}
+	defer out.Close()
+	readErr := streamJobLines(ctx, bufio.NewReaderSize(out, 16<<10), emit)
+	if readErr != nil {
+		_ = cmd.Process.Kill()
 	}
 	err = cmd.Wait()
-	// 任务自身的失败会作为退出码返回，不是查看日志失败
-	if e := new(CLIError); ctx.Err() == nil && err != nil && errors.As(parseError(errOut.String(), err), &e) && e.Code != "" {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if readErr != nil {
+		return readErr
+	}
+	// 任务自身的失败会作为退出码返回，不是查看日志失败。
+	if e := new(CLIError); err != nil && errors.As(parseError(errOut.String(), err), &e) && e.Code != "" {
 		return e
 	}
 	return nil
@@ -685,7 +686,7 @@ func (d *Desk) ApplyUpdate(ctx context.Context, version string) error {
 	d.mu.Unlock()
 	d.change.Lock()
 	defer d.change.Unlock()
-	win := mygo.CallerWindow(ctx)
+	report, _ := ctx.Value(progressContextKey{}).(func(Progress))
 	last := time.Time{}
 	var session updateSession
 	updater := *d.updater
@@ -695,9 +696,9 @@ func (d *Desk) ApplyUpdate(ctx context.Context, version string) error {
 		return err
 	}
 	err := updater.Apply(ctx, version, func(done, total int64) {
-		if win != nil && (done == total || time.Since(last) > 100*time.Millisecond) {
+		if report != nil && (done == total || time.Since(last) > 100*time.Millisecond) {
 			last = time.Now()
-			_ = updateProgress.Emit(win, Progress{Done: done, Total: total})
+			report(Progress{Done: done, Total: total})
 		}
 	})
 	if err != nil {

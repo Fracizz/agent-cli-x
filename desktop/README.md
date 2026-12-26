@@ -10,7 +10,7 @@
 
 ## 桌面版更新
 
-在设置中检查更新并确认。下载进度在原弹窗展示，SHA256 校验通过后，同一 EXE 启动独立的 MyGo 原生窗口，显示文件替换和重启进度。进度窗口首帧就绪后才替换程序，新版主页面加载完成后自动关闭。两分钟内未收到就绪通知会提示检查主窗口。仍然只需分发单个 EXE。
+在设置中检查更新并确认。下载进度在原弹窗展示，SHA256 校验通过后，同一 EXE 启动独立的 MyGo 原生窗口，显示文件替换和重启进度。进度窗口首帧就绪后才替换程序，新版主窗口首帧就绪后自动关闭。两分钟内未收到就绪通知会提示检查主窗口。仍然只需分发单个 EXE。
 
 ## 连接与恢复
 
@@ -23,7 +23,7 @@
 
 ## 开发
 
-需要 Go 1.27.3 以上和 WebView2 Runtime（Windows 11 自带）。
+需要 Go 1.27.3 以上。主窗口和升级窗口均由 MyGo 的 `ui.View` 原生绘制，无需 WebView2 或前端构建环境。
 
 ```powershell
 cd desktop
@@ -33,7 +33,7 @@ go run .
 go test ./...
 ```
 
-`go build -tags e2e` 带上 MyGo 自动化插件，设置 `MYGO_AUTOMATION=<socket 路径>` 后可用 `mygo-automation` 截图和执行脚本；路径不能超过约 100 个字符。
+`go build -tags e2e` 带上 MyGo 自动化插件，设置 `MYGO_AUTOMATION=<socket 路径>` 后可用 `mygo-automation` 检查原生界面；路径不能超过约 100 个字符。
 
 ## 打包
 
@@ -48,13 +48,13 @@ powershell -ExecutionPolicy Bypass -File desktop\scripts\build.ps1
 | 文件 | 职责 |
 |---|---|
 | `main.go` | 入口：单实例、窗口、托盘 |
-| `service.go` | 页面可调用的全部方法（`Desk`）及参数检查 |
+| `service.go` | 原生窗口使用的服务（`Desk`）及参数检查 |
 | `cli.go` | 以子进程调用 CLI、解析错误 |
 | `monitor.go` | 定期查询机器，发现掉线、恢复和任务结束 |
 | `relation.go` `hub.go` | 单向 / 双向访问关系，Hub 的加入与运行 |
 | `install.go` `sys_windows.go` | 放置和更新 CLI、用户 PATH |
 | `update.go` `update_window.go` | 免安装更新与跨进程原生进度窗口 |
 | `audit.go` `pair.go` `skills.go` `settings.go` | 审计日志、配对命令、AI 助手技能、偏好 |
-| `i18n.go` `frontend/en.js` | Go 与页面的英文词典、语言选择 |
-| `frontend/` | 静态页面，无需构建 |
+| `i18n.go` | 原生界面的英文词典、语言选择 |
+| `native_*.go` | 原生页面、交互与窗口状态，测试使用 MyGo 的无窗口渲染器 |
 | `tools/genicon` | 生成图标 |

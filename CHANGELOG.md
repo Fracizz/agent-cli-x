@@ -2,6 +2,12 @@
 
 Chinese version: [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md). Every release needs an entry in both files; the release workflow combines them into bilingual release notes.
 
+## 0.0.31
+
+- The Windows desktop app now draws its interface directly with MyGo. The portable EXE includes the matching CLI and no longer requires WebView2.
+- Manage machines, pairing, access, Hub connections and tasks with native controls. Use Ctrl+K to jump between views, including the device graph and diagnostics.
+- Startup and firewall setup and AI skill installation are now opt-in during onboarding. Existing pairings remain available. Layout and onboarding preferences saved in the old web interface may need to be set again.
+
 ## 0.0.30
 
 - Add resumable downloads with `fetch` via a proxy or a peer, with retries and SHA-256 verification.

@@ -53,9 +53,9 @@ agent-cli-x 的主要使用者是 AI agent，它的每一行输出都会进入�
 
 ## 桌面版（`desktop/`）
 
-- MyGo + 静态页面，产物是免安装的单个 exe，不做安装器。业务一律调用 CLI 的 `--json`，不在 Go 里重写协议；缺能力先补 CLI。
-- 远端返回的内容只能作为文本节点插入页面（`ui.js` 的 `h` / `put`），不拼 HTML：页面能调用本机操作。
-- 界面文字用中文写在源码里并支持英文：页面用 `tr('…{0}', x)`，英文加到 `frontend/en.js`；Go 用 `T` / `errf`，英文加到 `i18n.go`。漏译、占位符不一致或词典有多余条目时 `TestTranslationsComplete` 会失败。
+- MyGo `ui.View` 原生绘制，产物是免安装的单个 exe，不做安装器。业务一律调用 CLI 的 `--json`，不在 Go 里重写协议；缺能力先补 CLI。
+- 远端返回的内容仅通过原生文本控件显示，不得作为本机操作或可执行代码。
+- 界面文字用中文写在 Go 源码里并支持英文，使用 `T` / `errf`，英文加到 `i18n.go`。漏译、占位符不一致或词典有多余条目时 `TestTranslationsComplete` 会失败。
 - 改动后在 `desktop/` 执行 `go vet ./... && go test ./...`；打包用 `desktop/scripts/build.ps1`。
 
 ## 发版

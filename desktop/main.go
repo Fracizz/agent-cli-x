@@ -4,14 +4,15 @@ package main
 
 import (
 	"context"
-	"embed"
+	_ "embed"
 	"encoding/json"
-	"io/fs"
+	"github.com/egoist/mygo/ui"
 	"log"
 	"os"
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/egoist/mygo"
 	_ "github.com/egoist/mygo/locales/zh-Hans" // MyGo 自带文字（对话框按钮等）的中文
@@ -19,11 +20,6 @@ import (
 
 //go:embed resources/tray.png
 var trayIcon []byte
-
-// 前端是无需构建的静态页面。
-//
-//go:embed all:frontend
-var frontend embed.FS
 
 // 版本号以 mygo.json 为准，go run 和 mygo build 得到的一致。
 //
@@ -47,6 +43,7 @@ type shell struct {
 	desk *Desk
 	mu   sync.Mutex
 	win  *mygo.Window
+	view *nativeApp
 }
 
 // open 打开或唤起主窗口，page 非空时切到对应页面。
@@ -58,21 +55,41 @@ func (s *shell) open(page string) {
 		s.win.Show()
 		s.win.Focus()
 		if page != "" {
-			_ = navigate.Emit(s.win, page)
+			v := s.view
+			s.win.Update(func() { v.navigate(page) })
 		}
 		return
 	}
+	ctx, cancel := context.WithCancel(context.Background())
+	v := &nativeApp{ctx: ctx, d: s.desk, page: "machines"}
+	s.view = v
 	w := mygo.NewWindow(mygo.WindowOptions{
-		Title: "agent-cli-x", URL: "/#" + page,
+		Title: "agent-cli-x", Content: ui.View(v.view),
 		Width: 1120, Height: 740, MinWidth: 860, MinHeight: 560,
-		StateKey: "main", TitleBarStyle: mygo.TitleBarHidden, TitleBarHeight: 34,
+		StateKey:        "main",
 		BackgroundColor: "light-dark(#f4f5f4, #131514)",
 	})
 	s.win = w
+	v.post = func(fn func()) {
+		if ctx.Err() == nil {
+			w.Update(func() {
+				if ctx.Err() == nil {
+					fn()
+				}
+			})
+		}
+	}
+	v.ctx = context.WithValue(ctx, windowContextKey{}, w)
+	_ = w.SetIcon(updateIcon)
+	w.OnFocus(func() {
+		if v.ready {
+			v.offerClipboard()
+		}
+	})
 	if len(os.Args) == 3 && os.Args[1] == restartFlag {
 		session := readSession(os.Args[2])
 		var once sync.Once
-		w.Page().OnDidFinishLoad(func() {
+		w.OnReadyToShow(func() {
 			once.Do(func() {
 				s.desk.mu.Lock()
 				startupFailed := s.desk.startupErr != ""
@@ -84,13 +101,46 @@ func (s *shell) open(page string) {
 				session.mark("done")
 			})
 		})
-		w.Page().OnDidFailLoad(func(*mygo.LoadError) { once.Do(func() { session.mark("failed") }) })
+		w.OnClosed(func() { once.Do(func() { session.mark("failed") }) })
 	}
-	w.Page().OnContextMenu(editMenu)
+	v.start(page)
+	go func() {
+		poll := time.NewTicker(15 * time.Second)
+		defer poll.Stop()
+		daily := time.NewTicker(24 * time.Hour)
+		defer daily.Stop()
+		for tick := 1; ; tick++ {
+			select {
+			case <-ctx.Done():
+				return
+			case <-poll.C:
+				full := tick%20 == 0
+				v.post(func() {
+					if v.busy || !v.ready {
+						return
+					}
+					if full || v.page == "hub" {
+						v.reload()
+					} else if v.page == "machines" {
+						v.readMachines()
+					}
+					if v.page == "access" {
+						v.loadAccess()
+					}
+				})
+			case <-daily.C:
+				v.autoUpdate()
+			}
+		}
+	}()
 	w.OnClosed(func() {
+		cancel()
+		v.leaveHistory()
+		v.closeDialog()
 		s.mu.Lock()
 		if s.win == w {
 			s.win = nil
+			s.view = nil
 		}
 		s.mu.Unlock()
 		s.trayHint()
@@ -119,42 +169,6 @@ func (s *shell) trayHint() {
 		log.Printf("保存设置失败：%s", err)
 	}
 	go d.notify("tray-hint", T("agent-cli-x 仍在后台运行"), T("继续关注机器状态。点托盘图标可重新打开，右键可退出。"))
-}
-
-// editMenu 把 WebView 的右键菜单精简为编辑项。页面只在输入框和选中文字上放行系统菜单，
-// 其余位置显示自己的菜单（见 app.js）。
-func editMenu(e *mygo.ContextMenuEvent) {
-	if !e.Editable && e.SelectionText == "" {
-		e.PreventDefault()
-		return
-	}
-	labels := []struct{ id, text string }{
-		{mygo.ContextMenuUndo, T("撤销")}, {mygo.ContextMenuRedo, T("重做")}, {},
-		{mygo.ContextMenuCut, T("剪切")}, {mygo.ContextMenuCopy, T("复制")}, {mygo.ContextMenuPaste, T("粘贴")}, {},
-		{mygo.ContextMenuSelectAll, T("全选")},
-	}
-	var items []*mygo.MenuItem
-	split := false
-	for _, l := range labels {
-		if l.id == "" {
-			split = len(items) > 0
-			continue
-		}
-		item := e.Menu.ItemByID(l.id)
-		if item == nil || item.Hidden {
-			continue
-		}
-		if split {
-			items, split = append(items, mygo.Separator()), false
-		}
-		item.Label = l.text
-		items = append(items, item)
-	}
-	if len(items) == 0 {
-		e.PreventDefault()
-		return
-	}
-	e.Menu = mygo.NewMenu(items)
 }
 
 func (s *shell) trayMenu() *mygo.Menu {
@@ -196,20 +210,24 @@ func main() {
 	desk.monitor.notify = desk.notify
 	desk.monitor.visible = func() bool { return s.window() != nil }
 	desk.monitor.changed = func(m Machine) {
-		if w := s.window(); w != nil {
-			_ = machineChanged.Emit(w, m)
+		s.mu.Lock()
+		v := s.view
+		s.mu.Unlock()
+		if v != nil {
+			v.post(func() {
+				for i := range v.machines {
+					if v.machines[i].Name == m.Name {
+						v.machines[i] = m
+						return
+					}
+				}
+			})
 		}
 	}
-
-	web, err := fs.Sub(frontend, "frontend")
-	if err != nil {
-		log.Fatal(err)
-	}
-	mygo.SetFrontend(web)
 	mygo.App.SetMenu(nil)
 	mygo.App.OnWindowAllClosed(func() {}) // 关闭窗口后留在托盘
 	applyTheme(desk.settings.Theme)
-	mygo.Bind(desk)
+
 	mygo.App.OnSecondInstance(func(args []string, _ string) {
 		if !slices.Contains(args, loginArg) {
 			mygo.App.WhenReady(func() { s.open("") })

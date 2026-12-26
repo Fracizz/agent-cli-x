@@ -63,7 +63,7 @@ func render(size int) image.Image {
 }
 
 func main() {
-	for path, size := range map[string]int{"resources/icon.png": 1024, "resources/tray.png": 64, "frontend/logo.png": 128} {
+	for path, size := range map[string]int{"resources/icon.png": 1024, "resources/tray.png": 64} {
 		f, err := os.Create(path)
 		if err != nil {
 			log.Fatal(err)
