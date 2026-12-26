@@ -4,6 +4,7 @@ mod origin;
 
 use crate::client::Client;
 use crate::error::{AppError, Result};
+use crate::update::human;
 use crate::{frame, platform, util};
 use ring::digest::{Context, SHA256};
 use serde::{Deserialize, Serialize};
@@ -11,10 +12,14 @@ use serde_json::json;
 use std::fs::{self, File};
 use std::io::{BufRead, Read, Seek, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 pub const STALL: Duration = Duration::from_secs(30);
 const DEADLINE: Duration = Duration::from_secs(30 * 60);
+/// One short stderr line per interval, so at most 60 per 30-minute body.
+const PROGRESS_EVERY: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, clap::ValueEnum, PartialEq)]
 pub enum Via {
@@ -231,6 +236,75 @@ fn hash_prefix(file: &mut File) -> Result<Context> {
     Ok(util::sha256_reader(file)?)
 }
 
+/// Bytes on disk and the expected size (0 = unknown) for progress lines.
+#[derive(Default)]
+struct Meter {
+    got: AtomicU64,
+    total: AtomicU64,
+}
+
+impl Meter {
+    fn line(&self, last: u64, every: Duration, waited: u64, source: &str) -> String {
+        let got = self.got.load(Ordering::Relaxed);
+        // The peer sends nothing until its own download has finished.
+        if got == last {
+            return format!(
+                "[agent-cli-x: fetch waiting for data from {source}, {waited}s elapsed]"
+            );
+        }
+        let of = match self.total.load(Ordering::Relaxed) {
+            0 => String::new(),
+            n => format!(" of {}", human(n)),
+        };
+        let rate = got.saturating_sub(last) as f64 / every.as_secs_f64();
+        format!(
+            "[agent-cli-x: fetched {}{of}, {}/s]",
+            human(got),
+            human(rate as u64)
+        )
+    }
+
+    /// Report until the returned sender is dropped.
+    fn watch(self: &Arc<Self>, source: String) -> mpsc::Sender<()> {
+        let (stop, stopped) = mpsc::channel();
+        let meter = Arc::clone(self);
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            let mut last = meter.got.load(Ordering::Relaxed);
+            while stopped.recv_timeout(PROGRESS_EVERY) == Err(mpsc::RecvTimeoutError::Timeout) {
+                let waited = started.elapsed().as_secs();
+                eprintln!("{}", meter.line(last, PROGRESS_EVERY, waited, &source));
+                last = meter.got.load(Ordering::Relaxed);
+            }
+        });
+        stop
+    }
+}
+
+struct Metered {
+    body: Box<dyn BufRead>,
+    meter: Arc<Meter>,
+}
+
+impl Read for Metered {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.body.read(buf)?;
+        self.meter.got.fetch_add(n as u64, Ordering::Relaxed);
+        Ok(n)
+    }
+}
+
+impl BufRead for Metered {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        self.body.fill_buf()
+    }
+
+    fn consume(&mut self, n: usize) {
+        self.body.consume(n);
+        self.meter.got.fetch_add(n as u64, Ordering::Relaxed);
+    }
+}
+
 // Sibling staging keeps publication on the same filesystem. The URL (often
 // signed) is never stored in the marker or included in a failure message.
 struct Partial {
@@ -309,6 +383,46 @@ impl Partial {
         let _ = fs::remove_file(self.dir.join("data"));
         let _ = fs::remove_file(self.dir.join("state"));
         let _ = fs::remove_dir(self.dir);
+    }
+
+    /// Create `out` from the verified data without replacing an existing file.
+    /// If that fails, keep the data and say where it is.
+    fn publish(
+        self,
+        out: &Path,
+        link: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+    ) -> Result<()> {
+        let data = self.dir.join("data");
+        // Hold the lock while linking: both names share the same content.
+        let mut result = link(&data, out);
+        if result
+            .as_ref()
+            .is_err_and(|e| e.kind() != std::io::ErrorKind::AlreadyExists)
+        {
+            // exFAT, FAT32 and some network shares have no hard links.
+            // Reserve the name first, then move the data over our own empty file.
+            result = File::create_new(out).map(drop);
+            if result.is_ok() {
+                drop(self.file);
+                result = fs::rename(&data, out);
+                if result.is_err() {
+                    let _ = fs::remove_file(out);
+                }
+            }
+        }
+        if let Err(e) = result {
+            let kept = format!("verified download kept at {}", data.display());
+            return Err(if e.kind() == std::io::ErrorKind::AlreadyExists {
+                AppError::conflict(format!("output appeared during fetch; {kept}"))
+            } else {
+                AppError::io(format!("cannot publish download: {e}; {kept}"))
+            });
+        }
+        // The data file is gone after a move and a spare name after a link.
+        let _ = fs::remove_file(data);
+        let _ = fs::remove_file(self.dir.join("state"));
+        let _ = fs::remove_dir(self.dir);
+        Ok(())
     }
 
     fn receive(
@@ -392,7 +506,23 @@ pub fn run(
             offset,
             etag: partial.etag.clone(),
         };
-        let response = open(client, &req, remote);
+        let meter = Arc::new(Meter::default());
+        let source = if remote {
+            client.name.as_str()
+        } else {
+            "origin"
+        };
+        let _watch = meter.watch(source.to_owned());
+        let response = open(client, &req, remote).map(|mut r| {
+            meter.got.store(r.start, Ordering::Relaxed);
+            let total = r.len.map_or(0, |n| r.start + n);
+            meter.total.store(total, Ordering::Relaxed);
+            r.body = Box::new(Metered {
+                body: r.body,
+                meter: Arc::clone(&meter),
+            });
+            r
+        });
         let no_connection = response.as_ref().is_err_and(|e| {
             matches!(e.code.as_str(), "connect" | "timeout")
                 && !e.message.starts_with("origin HTTP")
@@ -449,15 +579,7 @@ pub fn run(
             ));
         }
     };
-    let publish = fs::hard_link(partial.dir.join("data"), out);
-    partial.cleanup();
-    publish.map_err(|e| {
-        if e.kind() == std::io::ErrorKind::AlreadyExists {
-            AppError::conflict("output appeared during fetch; choose another --out")
-        } else {
-            AppError::io(format!("cannot publish download: {e}"))
-        }
-    })?;
+    partial.publish(out, |data, out| fs::hard_link(data, out))?;
     let route = if remote { "peer" } else { "proxy" };
     let path =
         crate::client::output::clip_line(&out.to_string_lossy().replace(['\n', '\r'], " "), 1200).0;
@@ -470,4 +592,84 @@ pub fn run(
         println!("{route} {bytes} bytes sha256={digest} {path}");
     }
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn staged(name: &str) -> (PathBuf, PathBuf, Partial) {
+        let root = std::env::temp_dir().join(format!("acx-{name}-{}", util::random_hex(8)));
+        let out = root.join("asset.bin");
+        let mut partial = Partial::new(&out, "http://host/asset").unwrap();
+        partial.file.write_all(b"verified").unwrap();
+        (root, out, partial)
+    }
+
+    fn no_links(_: &Path, _: &Path) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+
+    #[test]
+    fn publish_works_with_and_without_hard_links() {
+        for links in [true, false] {
+            let (root, out, partial) = staged("publish");
+            let link = |a: &Path, b: &Path| {
+                if links {
+                    fs::hard_link(a, b)
+                } else {
+                    no_links(a, b)
+                }
+            };
+            partial.publish(&out, link).unwrap();
+            assert_eq!(fs::read(&out).unwrap(), b"verified");
+            assert_eq!(fs::read_dir(&root).unwrap().count(), 1, "staging removed");
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn failed_publish_keeps_both_the_existing_file_and_the_download() {
+        for links in [true, false] {
+            let (root, out, partial) = staged("conflict");
+            let data = partial.dir.join("data");
+            fs::write(&out, "theirs").unwrap();
+            let link = |a: &Path, b: &Path| {
+                if links {
+                    fs::hard_link(a, b)
+                } else {
+                    no_links(a, b)
+                }
+            };
+            let e = partial.publish(&out, link).unwrap_err();
+            assert_eq!(e.code, "conflict");
+            assert!(
+                e.message.contains(&*data.to_string_lossy()),
+                "{}",
+                e.message
+            );
+            assert_eq!(fs::read(&out).unwrap(), b"theirs");
+            assert_eq!(fs::read(&data).unwrap(), b"verified");
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn progress_counts_received_bytes_and_reports_waiting() {
+        let meter = Arc::new(Meter::default());
+        meter.total.store(4 << 20, Ordering::Relaxed);
+        let every = Duration::from_secs(2);
+        assert!(meter
+            .line(0, every, 30, "B")
+            .contains("waiting for data from B, 30s"));
+        let mut body = Metered {
+            body: Box::new(std::io::Cursor::new(vec![b'x'; 2 << 20])),
+            meter: Arc::clone(&meter),
+        };
+        body.read_exact(&mut vec![0; 1 << 20]).unwrap();
+        body.read_until(b'\n', &mut Vec::new()).unwrap();
+        assert_eq!(meter.got.load(Ordering::Relaxed), 2 << 20);
+        let line = meter.line(0, every, 30, "B");
+        assert!(line.contains("2.0MB of 4.0MB, 1.0MB/s"), "{line}");
+    }
 }

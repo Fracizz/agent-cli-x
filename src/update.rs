@@ -240,7 +240,7 @@ impl<R> Body<R> {
     }
 }
 
-fn human(n: u64) -> String {
+pub(crate) fn human(n: u64) -> String {
     match n {
         n if n >= 1 << 20 => format!("{:.1}MB", n as f64 / (1u64 << 20) as f64),
         n if n >= 1 << 10 => format!("{}KB", n >> 10),
