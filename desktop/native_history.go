@@ -264,7 +264,7 @@ func (s *nativeApp) followTask(j Job) {
 }
 
 func (s *nativeApp) historyActions(c *ui.Context) {
-	if s.history.loading {
+	if s.history.loading && s.history.loaded {
 		muted(c, T("正在读取…"))
 	}
 	s.btn(c, "refresh-history", T("刷新"), "", s.loadHistory)
@@ -295,6 +295,7 @@ func (s *nativeApp) historyPage(c *ui.Context) {
 		} else if h.loaded {
 			muted(c, T("没有正在运行的任务"))
 		}
+		s.historyActions(c)
 	})
 	if len(h.jobs.Failed) > 0 {
 		note(c, T("%s 查询失败", strings.Join(h.jobs.Failed, ", ")))
@@ -569,10 +570,13 @@ func activityMatches(a Activity, filter int) bool {
 
 func (s *nativeApp) activityPage(c *ui.Context) {
 	h := &s.history
-	seg := ui.Segmented(c.Key("activity-filter"), &h.actFilter, T("全部"), T("命令"), T("文件"), T("失败")).AlignSelf(ui.Start).Label(T("按类型筛选"))
-	if seg.Changed() {
-		h.activityList = ui.ListState{}
-	}
+	row(c, func() {
+		if ui.Segmented(c.Key("activity-filter"), &h.actFilter, T("全部"), T("命令"), T("文件"), T("失败")).Label(T("按类型筛选")).Changed() {
+			h.activityList = ui.ListState{}
+		}
+		spacer(c)
+		s.historyActions(c)
+	})
 	if h.loading && !h.loaded {
 		muted(c, T("正在读取…"))
 		return

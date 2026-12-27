@@ -536,9 +536,6 @@ func (s *nativeApp) loadAccess() {
 }
 
 func (s *nativeApp) accessActions(c *ui.Context) {
-	if !s.overview.Initialized {
-		return
-	}
 	s.btn(c, "access-refresh", T("刷新"), "quiet", s.loadAccess)
 	s.btn(c, "access-invite", T("邀请访问本机"), "primary", func() { s.inviteDialog("", nil) })
 }

@@ -124,15 +124,6 @@ var english = map[string]string{
 	"添加机器":    "Add machine",
 	"邀请访问本机":  "Invite to this PC",
 
-	// native_nav.go
-	"AI 助手可以操作的电脑和服务器":        "Computers and servers your AI assistant can use",
-	"AI 助手放到后台执行的命令":          "Commands your AI assistant runs in the background",
-	"谁可以访问本机，以及开放了哪些目录":       "Who can access this PC, and which folders are shared",
-	"其他机器在本机上做过什么":            "What other machines have done on this PC",
-	"机器换了 IP 或不在同一网络时，用它互相找到": "Helps machines find each other after an IP change or across networks",
-	"其他机器能否正常访问本机":            "Whether other machines can reach this PC",
-	"语言、外观、通知和 AI 助手技能":       "Language, appearance, notifications and AI assistant skills",
-
 	// native_devices.go
 	"互相可访问":      "Two-way",
 	"仅本机可访问它":    "Outgoing only",

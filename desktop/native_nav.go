@@ -40,24 +40,6 @@ func navPages() []navItem {
 	}
 }
 
-func pageHint(page string) string {
-	switch page {
-	case "machines":
-		return T("AI 助手可以操作的电脑和服务器")
-	case "jobs":
-		return T("AI 助手放到后台执行的命令")
-	case "access":
-		return T("谁可以访问本机，以及开放了哪些目录")
-	case "activity":
-		return T("其他机器在本机上做过什么")
-	case "hub":
-		return T("机器换了 IP 或不在同一网络时，用它互相找到")
-	case "health":
-		return T("其他机器能否正常访问本机")
-	}
-	return T("语言、外观、通知和 AI 助手技能")
-}
-
 var dayColors, nightColors = desktopTheme(false), desktopTheme(true)
 var desktopLogo, _ = ui.DecodeBitmap(updateIcon)
 
@@ -84,48 +66,36 @@ func (s *nativeApp) view(c *ui.Context) {
 	if s.compact {
 		pad = 16
 	}
-	heading := ""
-	pages := navPages()
 	ui.Column(c).Fill().Background(t.Background).Children(func() {
-		s.topBar(c, pages, pad)
-		for _, p := range pages {
-			if s.page == p.id {
-				heading = p.label
-			}
-		}
+		s.topBar(c, navPages(), pad)
+		banner := s.page == "machines" && s.ready && len(s.machines)+len(s.relations.Incoming) > 0
 		var actions, content func(*ui.Context)
 		switch s.page {
 		case "machines":
-			actions, content = s.refreshDevices, s.devicesPage
+			content = s.devicesPage
+			if !banner {
+				actions = s.refreshDevices
+			}
 		case "jobs", "activity":
-			actions, content = s.historyActions, s.historyPage
+			content = s.historyPage
 		case "access":
-			actions, content = s.accessActions, s.accessPage
+			content = s.accessPage
+			if s.overview.Initialized {
+				actions = s.accessActions
+			}
 		case "hub":
 			actions, content = s.hubActions, s.hubPage
 		case "health":
-			actions, content = s.healthActions, s.healthPage
+			content = s.healthPage
+			if s.overview.Initialized {
+				actions = s.healthActions
+			}
 		case "settings":
 			content = s.settingsPage
 		}
-		// 机器页用横幅代替标题。
-		banner := s.page == "machines" && s.ready && len(s.machines)+len(s.relations.Incoming) > 0
-		ui.Column(c).Grow(1).MinHeight(0).FillWidth().Children(func() {
-			if banner {
-				ui.Box(c).Height(20).Shrink(0)
-			} else {
-				ui.Row(c).FillWidth().Height(84).Shrink(0).Padding(0, pad).Gap(8).AlignItems(ui.Center).Children(func() {
-					ui.Column(c).Grow(1).MinWidth(0).Gap(3).Children(func() {
-						ui.Text(c, heading).FontSize(24).FontWeight(700).SingleLine()
-						if !s.compact {
-							hint := pageHint(s.page)
-							ui.Text(c, hint).FillWidth().FontSize(13).TextColor(t.TextMuted).SingleLine().Tooltip(hint)
-						}
-					})
-					if s.ready && actions != nil {
-						actions(c)
-					}
-				})
+		ui.Column(c).Grow(1).MinHeight(0).FillWidth().Padding(20, 0, 0, 0).Children(func() {
+			if s.ready && actions != nil {
+				ui.Row(c).FillWidth().Shrink(0).Padding(0, pad).Margin(0, 0, 12, 0).Gap(8).AlignItems(ui.Center).Justify(ui.End).Children(func() { actions(c) })
 			}
 			ui.Scroll(c.Key("page-"+s.page)).Fill().Gap(16).Padding(0, pad, 24, pad).Children(func() {
 				if !s.ready {

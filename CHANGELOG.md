@@ -2,6 +2,10 @@
 
 Chinese version: [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md). Every release needs an entry in both files; the release workflow combines them into bilingual release notes.
 
+## 0.0.34
+
+- Removed repeated page titles and descriptions from the desktop app to give content more room. The Activity and Jobs pages now put filters and Refresh on the same row.
+
 ## 0.0.33
 
 - The desktop machines page has a new look, with a summary banner and a choice of cards, list or diagram. Your choice is saved.

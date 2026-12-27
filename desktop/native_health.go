@@ -464,9 +464,7 @@ func healthAction(check, status, detail string) string {
 }
 
 func (s *nativeApp) healthActions(c *ui.Context) {
-	if s.overview.Initialized {
-		s.btn(c, "health-refresh", T("重新检查"), "", s.reload)
-	}
+	s.btn(c, "health-refresh", T("重新检查"), "", s.reload)
 }
 
 func (s *nativeApp) healthPage(c *ui.Context) {
