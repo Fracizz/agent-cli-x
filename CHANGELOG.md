@@ -2,6 +2,11 @@
 
 Chinese version: [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md). Every release needs an entry in both files; the release workflow combines them into bilingual release notes.
 
+## 0.0.35
+
+- Moved desktop navigation back to a left sidebar, grouped into Remote machines and This PC. Settings, updates and this PC's status stay at the bottom.
+- Removed the banner from the desktop Machines page so machines appear higher up. Add machine, Invite to this PC and Refresh are now in the top-right corner.
+
 ## 0.0.34
 
 - Removed repeated page titles and descriptions from the desktop app to give content more room. The Activity and Jobs pages now put filters and Refresh on the same row.

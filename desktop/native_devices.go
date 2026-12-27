@@ -171,7 +171,7 @@ func deviceVisitor(v Visitor) (name, details string) {
 	return name, strings.Join(parts, " · ")
 }
 
-func (s *nativeApp) refreshDevices(c *ui.Context) {
+func (s *nativeApp) devicesActions(c *ui.Context) {
 	s.btn(c, "refresh-machines", T("刷新"), "quiet", func() {
 		var machines []Machine
 		var relations RelationMap
@@ -185,6 +185,11 @@ func (s *nativeApp) refreshDevices(c *ui.Context) {
 			return err
 		}, func() { s.machines, s.relations = machines, relations })
 	})
+	if len(s.machines)+len(s.relations.Incoming) == 0 {
+		return // 空页面中间已有这两个按钮
+	}
+	s.btn(c, "invite-machine", T("邀请访问本机"), "", func() { s.inviteDialog("", nil) })
+	s.btn(c, "add-machine", T("添加机器"), "primary", func() { s.addDialog(nil, "") })
 }
 
 func (s *nativeApp) devicesPage(c *ui.Context) {
@@ -218,7 +223,6 @@ func (s *nativeApp) devicesPage(c *ui.Context) {
 		if len(upgrades) > 1 {
 			s.btn(c, "upgrade-all", T("全部升级（%d 台）", len(upgrades)), "", func() { s.upgradeDevices(upgrades) })
 		}
-		s.refreshDevices(c)
 		layout := 0
 		if settings.DeviceList {
 			layout = 1
@@ -315,12 +319,7 @@ func systemTile(c *ui.Context, m Machine, size float32) {
 func (s *nativeApp) deviceCards(c *ui.Context, list []Machine) {
 	t := c.Theme()
 	w, _ := c.Size()
-	columns := 3
-	if s.compact {
-		columns = 2
-	} else if w >= 1500 {
-		columns = 4
-	}
+	columns := min(max(int((w-s.sidebarWidth()-40)/286), 2), 4)
 	ui.Grid(c).FillWidth().Columns(columns).Gap(16).Children(func() {
 		for _, m := range list {
 			s.deviceCard(c, m)

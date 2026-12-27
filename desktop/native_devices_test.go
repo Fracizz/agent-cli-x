@@ -122,30 +122,6 @@ func TestNativeMachineAlias(t *testing.T) {
 	}
 }
 
-func TestNativeOverviewText(t *testing.T) {
-	old := useEnglish.Swap(false)
-	defer useEnglish.Store(old)
-	s := &nativeApp{overview: Overview{Hostname: "home"}}
-	for _, test := range []struct {
-		states  []string
-		heading string
-		detail  string
-	}{
-		{nil, "还没有机器", "本机 home：仅连接其他机器"},
-		{[]string{""}, "正在检查机器…", "本机 home：仅连接其他机器"},
-		{[]string{"offline", "error"}, "没有在线的机器", "2 台离线 · 本机 home：仅连接其他机器"},
-		{[]string{"online", "offline", ""}, "1 台机器可以使用", "1 台离线 · 本机 home：仅连接其他机器"},
-	} {
-		s.machines = nil
-		for _, state := range test.states {
-			s.machines = append(s.machines, Machine{State: state})
-		}
-		if heading, detail := s.overviewText(); heading != test.heading || detail != test.detail {
-			t.Errorf("%v: %q, %q", test.states, heading, detail)
-		}
-	}
-}
-
 func TestNativeDeviceEnglishPlurals(t *testing.T) {
 	old := useEnglish.Swap(true)
 	defer useEnglish.Store(old)

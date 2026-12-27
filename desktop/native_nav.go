@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"github.com/egoist/mygo/ui"
 	"time"
 )
@@ -66,16 +67,12 @@ func (s *nativeApp) view(c *ui.Context) {
 	if s.compact {
 		pad = 16
 	}
-	ui.Column(c).Fill().Background(t.Background).Children(func() {
-		s.topBar(c, navPages(), pad)
-		banner := s.page == "machines" && s.ready && len(s.machines)+len(s.relations.Incoming) > 0
+	ui.Row(c).Fill().Background(t.Background).Children(func() {
+		s.sidebar(c, navPages())
 		var actions, content func(*ui.Context)
 		switch s.page {
 		case "machines":
-			content = s.devicesPage
-			if !banner {
-				actions = s.refreshDevices
-			}
+			actions, content = s.devicesActions, s.devicesPage
 		case "jobs", "activity":
 			content = s.historyPage
 		case "access":
@@ -93,7 +90,7 @@ func (s *nativeApp) view(c *ui.Context) {
 		case "settings":
 			content = s.settingsPage
 		}
-		ui.Column(c).Grow(1).MinHeight(0).FillWidth().Padding(20, 0, 0, 0).Children(func() {
+		ui.Column(c).Grow(1).MinWidth(0).FillHeight().Padding(20, 0, 0, 0).Children(func() {
 			if s.ready && actions != nil {
 				ui.Row(c).FillWidth().Shrink(0).Padding(0, pad).Margin(0, 0, 12, 0).Gap(8).AlignItems(ui.Center).Justify(ui.End).Children(func() { actions(c) })
 			}
@@ -101,9 +98,6 @@ func (s *nativeApp) view(c *ui.Context) {
 				if !s.ready {
 					muted(c, T("正在加载…"))
 					return
-				}
-				if banner {
-					s.deviceBanner(c)
 				}
 				s.pairNotice(c)
 				o := s.overview
@@ -130,24 +124,42 @@ func (s *nativeApp) view(c *ui.Context) {
 	})
 	s.drawDialog(c)
 	if left := time.Until(s.until); left > 0 && s.notice != "" {
-		ui.Column(c).Absolute().Right(22).Bottom(20).MaxWidth(min(w-44, 640)).Background(t.Text).Padding(12, 16).Radius(10).Children(func() { ui.Text(c, s.notice).MaxLines(5).TextColor(t.Surface).Selectable() })
+		ui.Column(c).Absolute().Right(22).Bottom(20).MaxWidth(min(w-s.sidebarWidth()-44, 640)).Background(t.Text).Padding(12, 16).Radius(10).Children(func() { ui.Text(c, s.notice).MaxLines(5).TextColor(t.Surface).Selectable() })
 		c.After(left)
 	}
 }
 
-func (s *nativeApp) topBar(c *ui.Context, pages []navItem, pad float32) {
+func (s *nativeApp) sidebarWidth() float32 {
+	if s.compact {
+		return 184
+	}
+	return 204
+}
+
+func (s *nativeApp) sidebar(c *ui.Context, pages []navItem) {
 	t := c.Theme()
-	ui.Row(c).FillWidth().Height(60).Shrink(0).Padding(0, pad).Gap(4).AlignItems(ui.Center).Background(t.Surface).Children(func() {
-		ui.Image(c, desktopLogo).Size(30, 30).Shrink(0).Margin(0, 10, 0, 0)
-		if !s.compact {
-			ui.Text(c, "Agent CLI X").Shrink(0).SingleLine().FontSize(15).FontWeight(700).Margin(0, 14, 0, 0)
-		}
+	ui.Column(c).Width(s.sidebarWidth()).FillHeight().Shrink(0).Padding(16, 12, 12, 12).Gap(4).Background(t.Surface).Border(1, t.Border).BorderWidth(0, 1, 0, 0).Children(func() {
+		ui.Row(c).Shrink(0).Gap(10).Padding(2, 6, 4, 6).AlignItems(ui.Center).Children(func() {
+			ui.Image(c, desktopLogo).Size(30, 30).Shrink(0)
+			ui.Text(c, "Agent CLI X").SingleLine().FontSize(15).FontWeight(700)
+		})
 		for _, p := range pages {
+			section := ""
+			switch p.id {
+			case "machines":
+				section = T("远程机器")
+			case "access":
+				section = T("本机")
+			case "settings":
+				spacer(c)
+				if s.busy {
+					ui.Text(c, T("处理中…")).Shrink(0).SingleLine().FontSize(13).TextColor(t.TextMuted).Padding(0, 12, 4, 12)
+				}
+			}
+			if section != "" {
+				ui.Text(c, section).Shrink(0).SingleLine().FontSize(12).TextColor(t.TextMuted).Padding(12, 12, 4, 12)
+			}
 			s.navButton(c, p)
-		}
-		spacer(c)
-		if s.busy {
-			ui.Text(c, T("处理中…")).Shrink(0).SingleLine().FontSize(13).TextColor(t.TextMuted)
 		}
 		if s.update != "" {
 			s.btn(c, "update", T("更新到 %s", s.update), "primary", s.updateDialog)
@@ -158,10 +170,7 @@ func (s *nativeApp) topBar(c *ui.Context, pages []navItem, pad float32) {
 
 func (s *nativeApp) navButton(c *ui.Context, p navItem) {
 	t := c.Theme()
-	b := ui.ButtonBase(c.Key("nav-"+p.id)).Height(36).Shrink(0).Padding(0, 13).Gap(7).Radius(18).Center().Label(p.label).Disabled(s.busy)
-	if s.compact {
-		b.Padding(0, 10)
-	}
+	b := ui.ButtonBase(c.Key("nav-"+p.id)).FillWidth().Height(38).Shrink(0).Padding(0, 12).Gap(10).Radius(10).AlignItems(ui.Center).Justify(ui.Start).Label(p.label).Disabled(s.busy)
 	if b.Clicked() {
 		s.goPage(p.id)
 	}
@@ -175,9 +184,7 @@ func (s *nativeApp) navButton(c *ui.Context, p navItem) {
 		b.Background(t.SurfaceHover)
 	}
 	b.Children(func() {
-		if !s.compact {
-			ui.Icon(c, pageIcons[p.id]).Size(16, 16).TextColor(color)
-		}
+		ui.Icon(c, pageIcons[p.id]).Size(17, 17).Shrink(0).TextColor(color)
 		ui.Text(c, p.label).FontWeight(600).TextColor(color).SingleLine()
 		if p.id != "jobs" {
 			return
@@ -187,6 +194,7 @@ func (s *nativeApp) navButton(c *ui.Context, p navItem) {
 			running += m.Jobs
 		}
 		if running > 0 {
+			spacer(c)
 			ui.Row(c).Height(18).MinWidth(18).Padding(0, 5).Radius(9).Center().Background(t.Accent).Tooltip(T("%d 个正在运行", running)).Children(func() {
 				ui.Textf(c, "%d", running).FontSize(11).FontWeight(700).TextColor(t.AccentText).SingleLine()
 			})
@@ -194,17 +202,24 @@ func (s *nativeApp) navButton(c *ui.Context, p navItem) {
 	})
 }
 
+func (s *nativeApp) localName() string {
+	return cmp.Or(str(asMap(s.overview.Self)["node_name"]), s.overview.Hostname, T("本机"))
+}
+
 // localStatus 始终显示本机能否被访问，点击进入健康页。
 func (s *nativeApp) localStatus(c *ui.Context) {
 	t := c.Theme()
 	name := s.localName()
-	b := ui.ButtonBase(c.Key("local")).Height(34).MinWidth(0).MaxWidth(170).Margin(0, 0, 0, 6).Padding(0, 12).Gap(8).Radius(17).AlignItems(ui.Center).Border(1, t.Border).Label(T("查看本机健康状况")).Tooltip(name + " · " + s.healthSummary())
+	b := ui.ButtonBase(c.Key("local")).FillWidth().Shrink(0).Margin(6, 0, 0, 0).Padding(9, 12).Gap(10).Radius(12).AlignItems(ui.Center).Border(1, t.Border).Label(T("查看本机健康状况"))
 	if b.Hovered() {
 		b.Background(t.SurfaceHover)
 	}
 	b.Children(func() {
 		ui.Box(c).Size(8, 8).Radius(4).Shrink(0).Background(s.healthColor(t))
-		ui.Text(c, name).MinWidth(0).SingleLine().FontSize(13).FontWeight(600)
+		group(c, func() {
+			ui.Text(c, name).FillWidth().SingleLine().FontSize(13).FontWeight(600).Tooltip(name)
+			ui.Text(c, s.healthSummary()).FontSize(12).TextColor(t.TextMuted).MaxLines(2)
+		})
 	})
 	if b.Clicked() {
 		s.goPage("health")

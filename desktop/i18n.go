@@ -157,11 +157,6 @@ var english = map[string]string{
 	"列表":          "List",
 	"卡片":          "Cards",
 	"粘贴对方发来的邀请命令": "Paste the invite command you received",
-	"%d 台机器可以使用":  "%d machine ready to use | %d machines ready to use",
-	"正在检查机器…":     "Checking machines…",
-	"没有在线的机器":     "No machines online",
-	"%d 台离线":      "%d offline",
-	"本机 %s：%s":    "This PC (%s): %s",
 	"关系图":         "Diagram",
 	"显示方式":        "View",
 	"搜索机器":        "Search machines",
@@ -416,6 +411,7 @@ var english = map[string]string{
 
 	// native_nav.go
 	"机器":       "Machines",
+	"远程机器":     "Remote machines",
 	"任务":       "Jobs",
 	"活动":       "Activity",
 	"访问权限":     "Access",
