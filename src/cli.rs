@@ -530,6 +530,9 @@ enum PeerCmd {
         /// `-` reads it from stdin, keeping it out of the process list
         #[arg(long)]
         token: String,
+        /// Up to three comma-separated backup IPv4 addresses on the same port (requires fingerprint)
+        #[arg(long, value_name = "IP,...")]
+        fallback: Option<String>,
         /// Peer fingerprint (get via `agent-cli-x fingerprint` on the peer)
         #[arg(long)]
         fingerprint: Option<String>,
@@ -1585,21 +1588,28 @@ fn init(
 }
 
 /// 其他机器登记本机所需的 `peer add` 命令。监听全部网卡时挑选最可能被访问到的网卡地址
-/// （避开 VPN/代理 TUN 等虚拟网卡），其余候选地址在第二项返回，供调用方访问不通时替换。
+/// 备用 IPv4 附在命令末尾，沿用同一个端口和指纹，旧客户端可移除末尾参数。
 fn pair_command(node_name: &str, listen: &str, token: &str, fp: &str) -> (String, Vec<String>) {
     let port = listen.rsplit(':').next().unwrap_or_default();
     let host = listen[..listen.len() - port.len()].trim_end_matches(':');
     let (ip, others) = match host {
         "" | "0.0.0.0" | "[::]" => {
-            let (best, others) = crate::netif::pair_ips();
+            let (best, others) = crate::netif::peer_ips();
             (best.unwrap_or_else(|| "<local-IP>".into()), others)
         }
         h => (h.to_string(), Vec::new()),
     };
-    (
-        format!("agent-cli-x peer add {node_name} {ip}:{port} --token {token} --fingerprint {fp}"),
-        others,
-    )
+    let cmd = format_pair_command(node_name, &format!("{ip}:{port}"), token, fp, &others);
+    (cmd, others)
+}
+
+fn format_pair_command(name: &str, addr: &str, token: &str, fp: &str, others: &[String]) -> String {
+    let mut cmd = format!("agent-cli-x peer add {name} {addr} --token {token} --fingerprint {fp}");
+    if !others.is_empty() {
+        cmd.push_str(" --fallback ");
+        cmd.push_str(&others.join(","));
+    }
+    cmd
 }
 
 /// 普通输出：其他候选地址走 stderr，一行。
@@ -2501,18 +2511,48 @@ fn secret_arg(value: String, flag: &str) -> Result<String> {
     Ok(t)
 }
 
-fn pairing_fingerprint(addr: &str, fingerprint: Option<&str>) -> Result<String> {
+fn pairing_fallbacks(addr: &str, fallback: Option<&str>) -> Result<Vec<String>> {
+    let Some(value) = fallback else {
+        return Ok(Vec::new());
+    };
+    let primary = addr
+        .parse::<std::net::SocketAddrV4>()
+        .map_err(|_| AppError::bad_request("--fallback requires a direct IPv4 address"))?;
+    let mut others = Vec::new();
+    for (n, item) in value.split(',').enumerate() {
+        if n >= crate::netif::MAX_FALLBACKS {
+            return Err(AppError::bad_request("at most 3 fallback addresses"));
+        }
+        let ip = item.parse::<std::net::Ipv4Addr>().map_err(|_| {
+            AppError::bad_request("--fallback expects comma-separated IPv4 addresses")
+        })?;
+        if ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast() {
+            return Err(AppError::bad_request(
+                "--fallback requires unicast IPv4 addresses",
+            ));
+        }
+        let candidate = std::net::SocketAddrV4::new(ip, primary.port()).to_string();
+        if candidate != addr && !others.contains(&candidate) {
+            others.push(candidate);
+        }
+    }
+    Ok(others)
+}
+
+fn pairing_fingerprint(addr: &str, fingerprint: Option<&str>, multi: bool) -> Result<String> {
     let want = fingerprint.map(str::trim);
-    // 中继配对时指纹同时是路由键。没有可信指纹就无法发现对端。
-    if addr == hub::relay::ADDR {
+    // 中继用指纹路由，多地址邀请用同一指纹验证每条连接。两种场景都不能从陌生地址学习身份。
+    if multi || addr == hub::relay::ADDR {
         let fp = want.unwrap_or_default().to_ascii_lowercase();
         if !fp
             .strip_prefix("sha256:")
             .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
         {
-            return Err(AppError::fingerprint(
-                "hub:// requires --fingerprint from the peer's pairing command",
-            ));
+            return Err(AppError::fingerprint(if multi {
+                "--fallback requires --fingerprint from the peer's pairing command"
+            } else {
+                "hub:// requires --fingerprint from the peer's pairing command"
+            }));
         }
         return Ok(fp);
     }
@@ -2538,6 +2578,7 @@ fn peer(cmd: PeerCmd, json: bool) -> Result<i32> {
             addr,
             token,
             fingerprint,
+            fallback,
             remark,
         } => {
             config::validate_name(&name, "peer")?;
@@ -2546,7 +2587,8 @@ fn peer(cmd: PeerCmd, json: bool) -> Result<i32> {
                 config::validate_remark(r)?;
             }
             let addr = config::normalize_addr(&addr);
-            let seen = pairing_fingerprint(&addr, fingerprint.as_deref())?;
+            let others = pairing_fallbacks(&addr, fallback.as_deref())?;
+            let seen = pairing_fingerprint(&addr, fingerprint.as_deref(), fallback.is_some())?;
             let mut peers = config::load_peers(&home)?;
             let remark = remark
                 .or_else(|| peers.peers.get(&name).and_then(|p| p.remark.clone()))
@@ -2558,7 +2600,9 @@ fn peer(cmd: PeerCmd, json: bool) -> Result<i32> {
                 remark,
                 ..Default::default()
             };
-            let info = Client::from_peer(&name, p.clone()).pairing_info(CALL_TIMEOUT)?;
+            let (addr, info) =
+                Client::from_peer(&name, p.clone()).pairing_info(CALL_TIMEOUT, &others)?;
+            p.addr.clone_from(&addr);
             p.absorb_info(&info);
             if let Some(id) = &p.node_id {
                 if let Some((other, _)) = peers
@@ -2574,7 +2618,7 @@ fn peer(cmd: PeerCmd, json: bool) -> Result<i32> {
             peers.peers.insert(name.clone(), p);
             config::save_peers(&home, &peers)?;
             if json {
-                println!("{}", json!({"added": name, "info": info}));
+                println!("{}", json!({"added": name, "addr": addr, "info": info}));
             } else {
                 println!("Registered peer {name} ({addr})");
                 print_info(&name, &info);
@@ -3788,6 +3832,36 @@ fn text_arg(inline: Option<String>, file: Option<PathBuf>, name: &str) -> Result
 #[cfg(test)]
 mod output_compat_tests {
     use super::*;
+
+    #[test]
+    fn pairing_invitation_preserves_port_and_fixed_listeners() {
+        let fixed = "192.168.50.20:49000";
+        let (legacy, others) = pair_command("demo", fixed, "-", "fp");
+        assert!(others.is_empty() && !legacy.contains("--fallback"));
+        let cmd = format_pair_command(
+            "demo",
+            fixed,
+            "-",
+            "fp",
+            &["192.168.60.30".into(), "172.16.5.40".into()],
+        );
+        assert_eq!(
+            cmd,
+            format!("{legacy} --fallback 192.168.60.30,172.16.5.40")
+        );
+        assert!(Cli::try_parse_from(cmd.split_whitespace()).is_ok());
+        assert_eq!(
+            pairing_fallbacks(fixed, Some("192.168.50.20,172.16.5.40,172.16.5.40")).unwrap(),
+            ["172.16.5.40:49000"]
+        );
+        assert!(pairing_fallbacks("hub://", Some("192.168.50.20")).is_err());
+        assert_eq!(
+            pairing_fingerprint(fixed, None, true)
+                .unwrap_err()
+                .exit_code(),
+            106
+        );
+    }
 
     #[test]
     fn grouped_help_lists_every_public_command_once() {

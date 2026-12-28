@@ -385,6 +385,87 @@ fn cfg_token(p: &Path) -> String {
 }
 
 #[test]
+fn pairing_fallback_pins_identity_and_saves_only_working_address() {
+    let env = setup();
+    let home = &env.client_home;
+    let token = cfg_token(&env.server_home.join("config.toml"));
+    let offline = env.listen.replace("127.0.0.1", "127.0.0.2");
+    let add = |addr: &str, fp: &str, secret: &str, fallback: &str| {
+        run(
+            home,
+            &[
+                "peer",
+                "add",
+                "multi",
+                addr,
+                "--token",
+                secret,
+                "--fingerprint",
+                fp,
+                "--fallback",
+                fallback,
+            ],
+        )
+    };
+    let peers = home.join("peers.toml");
+    let before = fs::read(&peers).unwrap();
+    let wrong = format!("sha256:{}", "0".repeat(64));
+    // 身份或授权错误必须原样返回，不应继续尝试不可达的下一个地址。
+    for (fp, secret, code) in [(&wrong, &token, 106), (&env.fp, &wrong, 101)] {
+        let o = add(&env.listen, fp, secret, "127.0.0.2");
+        assert_eq!(o.status.code(), Some(code));
+        assert!(!text(&o).contains(secret.as_str()));
+        assert!(fs::read(&peers).unwrap() == before);
+    }
+    for invalid in [
+        "hub://",
+        "host",
+        "127.0.0.1:99",
+        "127.0.0.1,127.0.0.2,127.0.0.3,127.0.0.4",
+    ] {
+        assert_eq!(
+            add(&env.listen, &env.fp, &token, invalid).status.code(),
+            Some(110)
+        );
+    }
+    let o = add(&offline, &env.fp, &token, "127.0.0.3");
+    assert_eq!(o.status.code(), Some(100));
+    assert!(fs::read(&peers).unwrap() == before);
+
+    // 现场代理先接受 TCP，收到 ClientHello 后关闭。使用第二个回环地址模拟 TLS EOF。
+    #[cfg(target_os = "linux")]
+    let proxy = {
+        let listener = TcpListener::bind(&offline).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .unwrap();
+                    let mut data = [0u8; 4096];
+                    assert!(stream.read(&mut data).unwrap() > 0);
+                    assert_eq!(data[0], 0x16);
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("primary was not tried");
+        })
+    };
+    let o = add(&offline, &env.fp, &token, "127.0.0.1");
+    #[cfg(target_os = "linux")]
+    proxy.join().unwrap();
+    assert!(o.status.success(), "{}", text(&o));
+    assert!(!text(&o).contains(&token));
+    assert!(text(&o).contains(&env.listen));
+    assert!(!fs::read_to_string(peers).unwrap().contains(&offline));
+    assert!(run(home, &["info", "multi"]).status.success());
+}
+
+#[test]
 fn full_flow() {
     let env = setup();
     let c = &env.client_home;

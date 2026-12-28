@@ -1,6 +1,7 @@
 package main
 
 import (
+	"net/netip"
 	"regexp"
 	"strings"
 )
@@ -11,6 +12,32 @@ type Pairing struct {
 	Addr        string `json:"addr"`
 	Token       string `json:"token"`
 	Fingerprint string `json:"fingerprint"`
+	Fallback    string `json:"fallback,omitempty"`
+}
+
+// 剪贴板预填和 CLI 调用使用同一组候选。仅中继模式不能夹带直连地址。
+func (p Pairing) command() string {
+	cmd := "agent-cli-x peer add " + p.Name + " " + p.Addr + " --token " + p.Token
+	if p.Fingerprint != "" {
+		cmd += " --fingerprint " + p.Fingerprint
+	}
+	if p.Fallback != "" && p.Addr != "hub://" {
+		cmd += " --fallback " + p.Fallback
+	}
+	return cmd
+}
+
+func (p Pairing) singleAddress(addr string) string {
+	p.Addr, p.Fallback = addr, ""
+	return p.command()
+}
+
+func (p Pairing) addArgs() []string {
+	args := []string{"--json", "peer", "add", p.Name, p.Addr, "--token", "-", "--fingerprint", p.Fingerprint}
+	if p.Fallback != "" && p.Addr != "hub://" {
+		args = append(args, "--fallback="+p.Fallback)
+	}
+	return args
 }
 
 func checkPairTarget(list []Machine, name, previous string) error {
@@ -33,9 +60,10 @@ func checkPairTarget(list []Machine, name, previous string) error {
 }
 
 var (
-	pairHead  = regexp.MustCompile(`peer\s+add\s+(\S+)\s+(\S+)`)
-	pairToken = regexp.MustCompile(`--token[ =]+(\S+)`)
-	pairFP    = regexp.MustCompile(`(?i)--fingerprint[ =]+(sha256:[0-9a-f]{64})\b`)
+	pairHead     = regexp.MustCompile(`peer\s+add\s+(\S+)\s+(\S+)`)
+	pairToken    = regexp.MustCompile(`--token[ =]+(\S+)`)
+	pairFallback = regexp.MustCompile(`(?:^|\s)--fallback[ =]+(\S+)`)
+	pairFP       = regexp.MustCompile(`(?i)--fingerprint[ =]+(sha256:[0-9a-f]{64})\b`)
 )
 
 // cleanCommand 去掉聊天软件转发时常带上的换行、引号和自动替换的破折号；过长的文字不处理。
@@ -60,6 +88,19 @@ func parsePairing(text string) (*Pairing, bool) {
 	p := &Pairing{Name: head[1], Addr: head[2], Token: token[1]}
 	if fp := pairFP.FindStringSubmatch(text); fp != nil {
 		p.Fingerprint = strings.ToLower(fp[1])
+	}
+	if m := pairFallback.FindStringSubmatch(text); m != nil && p.Addr != "hub://" {
+		ips := strings.Split(m[1], ",")
+		if len(ips) > 3 || p.Fingerprint == "" {
+			return nil, false
+		}
+		for _, ip := range ips {
+			addr, err := netip.ParseAddr(ip)
+			if err != nil || !addr.Is4() {
+				return nil, false
+			}
+		}
+		p.Fallback = m[1]
 	}
 	return p, true
 }

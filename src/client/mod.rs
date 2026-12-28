@@ -344,14 +344,40 @@ impl Client {
 
     /// 展示对端信息时附上调用方维护的备注，以及对端能否反向访问本机（`reverse`）。
     pub fn info(&self, timeout: Duration) -> Result<Value> {
-        self.query_info(timeout, false)
+        self.query_info(self.open(timeout)?, false)
     }
 
-    pub fn pairing_info(&self, timeout: Duration) -> Result<Value> {
-        self.query_info(timeout, true)
+    pub fn pairing_info(&self, timeout: Duration, others: &[String]) -> Result<(String, Value)> {
+        let primary = self.addr();
+        if others.is_empty() {
+            return Ok((primary, self.query_info(self.open(timeout)?, true)?));
+        }
+        // 每个地址只做一次固定指纹的握手。仅连接失败可切换，指纹异常、发出请求后均不可重试。
+        let probe = Duration::from_secs(3);
+        let mut addrs = std::iter::once(&primary).chain(others).peekable();
+        while let Some(addr) = addrs.next() {
+            match connect_with(addr, Some(&self.peer.fingerprint), None, probe, probe) {
+                Ok((stream, _)) => {
+                    stream.sock.set_read_timeout(Some(timeout))?;
+                    return Ok((addr.clone(), self.query_info(stream, true)?));
+                }
+                Err(e) if e.code == "connect" && addrs.peek().is_some() => continue,
+                Err(mut e) => {
+                    if e.code == "connect" {
+                        e.message = format!(
+                            "all {} pairing addresses failed, last error: {}",
+                            others.len() + 1,
+                            e.message
+                        );
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        unreachable!("pairing always includes the primary address")
     }
 
-    fn query_info(&self, timeout: Duration, pairing: bool) -> Result<Value> {
+    fn query_info(&self, stream: Stream, pairing: bool) -> Result<Value> {
         let home = crate::config::home_dir();
         let mut body = match crate::tls::local_fingerprint(&home) {
             Ok(fp) => json!({"fingerprint": fp}),
@@ -361,7 +387,7 @@ impl Client {
         if pairing {
             body["pair_hostname"] = json!(crate::platform::hostname());
         }
-        let mut info = self.call("/v1/info", &body, timeout)?;
+        let mut info = self.call_on(stream, "/v1/info", &body)?;
         let hashes = info
             .as_object_mut()
             .and_then(|o| o.remove("registered_caller"));
@@ -430,7 +456,10 @@ impl Client {
         body: &Value,
         timeout: Duration,
     ) -> Result<(u16, BufReader<Stream>)> {
-        let mut s = self.open(timeout)?;
+        self.send_on(self.open(timeout)?, path, body)
+    }
+
+    fn send_on(&self, mut s: Stream, path: &str, body: &Value) -> Result<(u16, BufReader<Stream>)> {
         let bytes = serde_json::to_vec(body).unwrap_or_default();
         let sent = http::write_request(&mut s, path, &self.peer.token, &bytes).map_err(map_io);
         if sent.is_err() {
@@ -450,7 +479,11 @@ impl Client {
     }
 
     pub fn call(&self, path: &str, body: &Value, timeout: Duration) -> Result<Value> {
-        let (status, mut br) = self.send(path, body, timeout)?;
+        self.call_on(self.open(timeout)?, path, body)
+    }
+
+    fn call_on(&self, stream: Stream, path: &str, body: &Value) -> Result<Value> {
+        let (status, mut br) = self.send_on(stream, path, body)?;
         let mut data = Vec::new();
         read_all(&mut br, &mut data)?;
         let v: Value = serde_json::from_slice(&data)

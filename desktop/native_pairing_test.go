@@ -8,6 +8,36 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
+func TestPairingFallback(t *testing.T) {
+	cmd := "agent-cli-x peer add test 192.168.50.20:49000 --token example --fingerprint sha256:" + strings.Repeat("a", 64) + " --fallback 192.168.60.30,172.16.5.40"
+	p, ok := parsePairing(cmd)
+	if !ok || p.command() != cmd || p.Fallback != "192.168.60.30,172.16.5.40" {
+		t.Fatal("clipboard lost candidate addresses")
+	}
+	args := strings.Join(p.addArgs(), " ")
+	if !strings.Contains(args, "--fallback="+p.Fallback) || strings.Contains(args, p.Token) {
+		t.Fatal("CLI must receive backup addresses and read token from stdin")
+	}
+	for _, extra := range []string{",127.0.0.1,127.0.0.2", ":8080", ",invalid"} {
+		if _, ok := parsePairing(cmd + extra); ok {
+			t.Fatal("invalid fallback list")
+		}
+	}
+	if strings.Contains(p.singleAddress("192.168.60.30:49000"), "--fallback") {
+		t.Fatal("manual address must work with legacy clients")
+	}
+	s := &nativeApp{ctx: t.Context(), d: &Desk{}, ready: true, page: "access", overview: Overview{Initialized: true}}
+	s.addDialog(p, "")
+	tt := ui.NewTester(s.view, 1024, 800)
+	if !tt.HasText(T("连接失败时依次尝试 %s", "192.168.60.30、172.16.5.40")) || tt.HasText(p.Token) {
+		t.Fatal("prefilled invitation must preview addresses and mask the token")
+	}
+	p.Addr = "hub://"
+	if strings.Contains(p.command(), "--fallback") || strings.Contains(strings.Join(p.addArgs(), " "), "--fallback") {
+		t.Fatal("relay-only pairing must not try direct addresses")
+	}
+}
+
 func TestNativePairTarget(t *testing.T) {
 	list := []Machine{{Name: "a", Fingerprint: "sha256:abc"}, {Name: "b", Fingerprint: "sha256:abc"}}
 	p := Pairing{Name: "other", Fingerprint: "SHA256:ABC"}

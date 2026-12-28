@@ -2,6 +2,12 @@
 
 Chinese version: [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md). Every release needs an entry in both files; the release workflow combines them into bilingual release notes.
 
+## 0.0.36
+
+- Windows invitations now prefer the LAN address of an external Hyper-V switch over VPN adapters, even when a VPN takes over the default route.
+- CLI and desktop invitations can include up to three backup IPv4 addresses on the same port. Pairing tries them in order on connection failure, checks the same certificate fingerprint before sending credentials and saves only the working address. A fingerprint mismatch or authorization failure stops pairing.
+- For older clients, select a single address in the desktop app or remove the trailing `--fallback` option and its value.
+
 ## 0.0.35
 
 - Moved desktop navigation back to a left sidebar, grouped into Remote machines and This PC. Settings, updates and this PC's status stay at the bottom.

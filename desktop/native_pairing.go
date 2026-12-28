@@ -169,10 +169,7 @@ func (s *nativeApp) addDialog(found *Pairing, target string) {
 	}
 	var input, previous, name, remark string
 	if found != nil {
-		input = "agent-cli-x peer add " + found.Name + " " + found.Addr + " --token " + found.Token
-		if found.Fingerprint != "" {
-			input += " --fingerprint " + found.Fingerprint
-		}
+		input = found.command()
 	}
 	var p *Pairing
 	var old *Machine
@@ -232,6 +229,9 @@ func (s *nativeApp) addDialog(found *Pairing, target string) {
 		}
 		muted(c, T("地址"))
 		body(c, p.Addr)
+		if !relay && p.Fallback != "" {
+			muted(c, T("连接失败时依次尝试 %s", strings.ReplaceAll(p.Fallback, ",", "、")))
+		}
 		if changed {
 			action, kind = T("替换并重新配对"), "destroy"
 			note(c, T("机器身份已变化。请和对方核对新指纹，无法确认时请取消。"))
@@ -414,13 +414,14 @@ func (s *nativeApp) inviteResult(result map[string]any) {
 	}
 	type address struct{ host, command string }
 	var addresses []address
+	automatic := cmd
 	if p, ok := parsePairing(cmd); ok {
 		if host, port, err := net.SplitHostPort(p.Addr); err == nil {
-			addresses = append(addresses, address{host, cmd})
+			addresses = append(addresses, address{host, p.singleAddress(p.Addr)})
 			for _, other := range array(result["other_ips"]) {
 				h := str(other)
 				addr := net.JoinHostPort(strings.Trim(h, "[]"), port)
-				addresses = append(addresses, address{h, strings.Replace(cmd, " "+p.Addr+" ", " "+addr+" ", 1)})
+				addresses = append(addresses, address{h, p.singleAddress(addr)})
 			}
 		}
 	}
@@ -455,8 +456,15 @@ func (s *nativeApp) inviteResult(result map[string]any) {
 			s.btn(c, "invite-start", T("重新启动本机服务"), "", start)
 		}
 		if len(addresses) > 1 {
-			muted(c, T("对方连不上时，换一个本机地址"))
+			muted(c, T("旧版客户端可选择单个地址复制"))
 			ui.Row(c).FillWidth().Gap(6).Wrap().Children(func() {
+				if automatic != addresses[0].command {
+					kind := ""
+					if cmd == automatic {
+						kind = "primary"
+					}
+					s.btn(c, "invite-ip-auto", T("自动选择"), kind, func() { cmd = automatic; copyCommand() })
+				}
 				for _, a := range addresses {
 					kind := ""
 					if cmd == a.command {

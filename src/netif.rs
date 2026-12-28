@@ -11,7 +11,7 @@ pub struct Iface {
     pub ip: Ipv4Addr,
     /// 有默认网关（真实接入局域网的网卡通常有）
     pub gateway: bool,
-    /// 系统报告的隧道 / 虚拟网卡类型（Windows IfType）
+    /// 系统接口类型、网卡描述或地址前缀表明它可能是隧道。
     pub tunnel: bool,
 }
 
@@ -32,8 +32,11 @@ const VIRTUAL_HINTS: &[&str] = &[
     "tailscale",
     "zerotier",
     "zt",
+    "trustagent",
+];
+
+const INTERNAL_HINTS: &[&str] = &[
     "docker",
-    "veth",
     "br-",
     "virbr",
     "vmnet",
@@ -42,19 +45,39 @@ const VIRTUAL_HINTS: &[&str] = &[
     "loopback",
 ];
 
+// Linux veth 与 Windows vEthernet 前缀相同。Hyper-V 外部交换机可能承载唯一的局域网地址。
+fn internal_adapter(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    (n.starts_with("veth") && !n.starts_with("vethernet"))
+        || INTERNAL_HINTS.iter().any(|h| n.contains(h))
+}
+
 fn looks_virtual(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
-    VIRTUAL_HINTS.iter().any(|h| {
-        // 短片段（wg / zt / tun / tap）只匹配名称开头或独立单词，避免误伤 "Ethernet 2" 之类
-        if h.len() <= 3 {
-            n.starts_with(h)
-                || n.split(|c: char| !c.is_ascii_alphanumeric())
-                    .any(|w| w.starts_with(h) && w[h.len()..].chars().all(|c| c.is_ascii_digit()))
-                || n.ends_with(&format!("_{h}"))
-        } else {
-            n.contains(h)
-        }
-    })
+    internal_adapter(name)
+        || VIRTUAL_HINTS.iter().any(|h| {
+            // 短片段（wg / zt / tun / tap）只匹配名称开头或独立单词，避免误伤 "Ethernet 2" 之类
+            if h.len() <= 3 {
+                n.starts_with(h)
+                    || n.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| {
+                        w.starts_with(h) && w[h.len()..].chars().all(|c| c.is_ascii_digit())
+                    })
+                    || n.ends_with(&format!("_{h}"))
+            } else {
+                n.contains(h)
+            }
+        })
+}
+
+// VPN 驱动可能报告普通以太网类型和本地化的通用名称。/32 只降权，保留专线/VPN 配对机会。
+#[cfg(any(windows, test))]
+fn windows_tunnel(if_type: u32, description: &str, prefix: u8) -> bool {
+    // PPP、专有虚拟网卡和隧道。
+    matches!(if_type, 23 | 53 | 131) || prefix == 32 || looks_virtual(description)
+}
+
+fn fake_ip(ip: Ipv4Addr) -> bool {
+    matches!(ip.octets(), [198, 18 | 19, _, _])
 }
 
 /// 分数越高越可能被其他机器访问到；负数表示不应作为首选。
@@ -71,7 +94,7 @@ fn score(i: &Iface) -> i32 {
         s -= 60;
     }
     // 198.18.0.0/15：常见代理 fake-ip 网段
-    if o[0] == 198 && (o[1] == 18 || o[1] == 19) {
+    if fake_ip(i.ip) {
         s -= 60;
     }
     if i.ip.is_private() {
@@ -92,7 +115,8 @@ pub fn ranked(mut list: Vec<Iface>, route: Option<Ipv4Addr>) -> Vec<Iface> {
         let bonus = i32::from(Some(i.ip) == route);
         -(score(i) * 2 + bonus)
     });
-    list.dedup_by_key(|i| i.ip);
+    let mut seen = std::collections::HashSet::new();
+    list.retain(|i| seen.insert(i.ip));
     list
 }
 
@@ -106,20 +130,42 @@ fn route_ip() -> Option<Ipv4Addr> {
     }
 }
 
-/// 配对用地址：首选 + 其他候选（只含分数不为负的，供人工替换）。
+pub const MAX_FALLBACKS: usize = 3;
+
+/// Hub 沿用原来的上报范围。只有主动发出的对端邀请可以附带低优先级的 VPN 地址。
 pub fn pair_ips() -> (Option<String>, Vec<String>) {
-    let route = route_ip();
-    let list = ranked(list(), route);
-    if list.is_empty() {
-        return (route.map(|r| r.to_string()), Vec::new());
+    candidates(list(), route_ip(), false)
+}
+
+pub fn peer_ips() -> (Option<String>, Vec<String>) {
+    candidates(list(), route_ip(), true)
+}
+
+fn candidates(
+    list: Vec<Iface>,
+    route: Option<Ipv4Addr>,
+    invite: bool,
+) -> (Option<String>, Vec<String>) {
+    let mut list = ranked(list, route);
+    let no_adapters = list.is_empty();
+    if invite {
+        list.retain(|i| !internal_adapter(&i.name) && !fake_ip(i.ip));
     }
-    let best = list[0].ip.to_string();
-    let others = list[1..]
+    let Some((first, rest)) = list.split_first() else {
+        return (
+            route
+                .filter(|ip| !invite || (no_adapters && !fake_ip(*ip) && !ip.is_link_local()))
+                .map(|r| r.to_string()),
+            Vec::new(),
+        );
+    };
+    let others = rest
         .iter()
-        .filter(|i| score(i) >= 0)
+        .filter(|i| invite || score(i) >= 0)
+        .take(if invite { MAX_FALLBACKS } else { usize::MAX })
         .map(|i| i.ip.to_string())
         .collect();
-    (Some(best), others)
+    (Some(first.ip.to_string()), others)
 }
 
 #[cfg(windows)]
@@ -130,9 +176,6 @@ fn list() -> Vec<Iface> {
     };
     use windows_sys::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
 
-    // IF_TYPE_PROP_VIRTUAL（Wintun 等）与 IF_TYPE_TUNNEL
-    const IF_TYPE_PROP_VIRTUAL: u32 = 53;
-    const IF_TYPE_TUNNEL: u32 = 131;
     const IF_OPER_STATUS_UP: i32 = 1;
 
     let flags = GAA_FLAG_INCLUDE_GATEWAYS
@@ -170,8 +213,21 @@ fn list() -> Vec<Iface> {
                 continue;
             }
             let name = wide_to_string(a.FriendlyName);
-            let gateway = !a.FirstGatewayAddress.is_null();
-            let tunnel = matches!(a.IfType, IF_TYPE_PROP_VIRTUAL | IF_TYPE_TUNNEL);
+            let description = wide_to_string(a.Description);
+            // VPN 常附带 0.0.0.0 占位网关，不能仅凭链表非空给它加分。
+            let mut gateway = false;
+            let mut g = a.FirstGatewayAddress;
+            while !g.is_null() {
+                let sa = (*g).Address.lpSockaddr;
+                if !sa.is_null()
+                    && (*sa).sa_family == AF_INET
+                    && (*(sa as *const SOCKADDR_IN)).sin_addr.S_un.S_addr != 0
+                {
+                    gateway = true;
+                    break;
+                }
+                g = (*g).Next;
+            }
             let mut u = a.FirstUnicastAddress;
             while !u.is_null() {
                 let ua = &*u;
@@ -186,7 +242,7 @@ fn list() -> Vec<Iface> {
                     name: name.clone(),
                     ip,
                     gateway,
-                    tunnel,
+                    tunnel: windows_tunnel(a.IfType, &description, ua.OnLinkPrefixLength),
                 });
             }
         }
@@ -262,6 +318,67 @@ mod tests {
             gateway,
             tunnel,
         }
+    }
+
+    #[test]
+    fn windows_lan_beats_vpn_even_when_vpn_owns_default_route() {
+        assert!(!looks_virtual("vEthernet (外部网络)"));
+        assert!(looks_virtual("veth12ab"));
+        assert!(looks_virtual("vEthernet (Default Switch)"));
+        assert!(windows_tunnel(6, "iNode VPN Virtual NIC", 24));
+        assert!(windows_tunnel(6, "TrustAgent VNIC", 24));
+        assert!(windows_tunnel(6, "Ethernet", 32));
+        assert!(!windows_tunnel(
+            6,
+            "Hyper-V Virtual Ethernet Adapter #3",
+            24
+        ));
+        let list = vec![
+            i(
+                "以太网 2",
+                "172.16.5.40",
+                false,
+                windows_tunnel(6, "TrustAgent VNIC", 32),
+            ),
+            i(
+                "以太网 3",
+                "192.168.60.30",
+                true,
+                windows_tunnel(6, "iNode VPN Virtual NIC", 32),
+            ),
+            i("vEthernet (外部网络)", "192.168.50.20", true, false),
+            i("vEthernet (Default Switch)", "172.20.0.1", false, false),
+        ];
+        let route = Some("192.168.60.30".parse().unwrap());
+        let (best, others) = candidates(list.clone(), route, true);
+        assert_eq!(best.as_deref(), Some("192.168.50.20"));
+        assert_eq!(others, ["192.168.60.30", "172.16.5.40"]);
+        assert!(candidates(list.clone(), route, false).1.is_empty());
+        assert_eq!(
+            candidates(list[..2].to_vec(), route, true).0.as_deref(),
+            Some("192.168.60.30")
+        );
+    }
+
+    #[test]
+    fn invitation_candidates_are_distinct_bounded_and_routable() {
+        let mut list = vec![
+            i("vethabc", "172.17.0.1", true, false),
+            i("singbox_tun", "198.18.0.1", true, true),
+            i("vEthernet (WSL)", "172.22.0.1", false, false),
+        ];
+        assert_eq!(
+            candidates(list.clone(), Some(list[0].ip), true),
+            (None, vec![])
+        );
+        for ip in [
+            "10.0.0.1", "10.0.0.2", "10.0.0.1", "10.0.0.3", "10.0.0.4", "10.0.0.5",
+        ] {
+            list.push(i("eth0", ip, true, false));
+        }
+        let (best, others) = candidates(list, None, true);
+        assert_eq!(best.as_deref(), Some("10.0.0.1"));
+        assert_eq!(others, ["10.0.0.2", "10.0.0.3", "10.0.0.4"]);
     }
 
     #[test]

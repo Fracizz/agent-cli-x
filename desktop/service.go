@@ -294,7 +294,7 @@ func (d *Desk) AddMachine(ctx context.Context, p Pairing, remark, previous strin
 		return err
 	}
 	// peer add 会先验证指纹和令牌，成功后才写回。省略 --remark 保留当前备注。
-	args := []string{"--json", "peer", "add", p.Name, p.Addr, "--token", "-", "--fingerprint", p.Fingerprint}
+	args := p.addArgs()
 	if remark = strings.TrimSpace(remark); previous == "" && remark != "" {
 		args = append(args, "--remark="+remark)
 	}

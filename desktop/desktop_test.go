@@ -93,7 +93,7 @@ func TestParsePairing(t *testing.T) {
 	cmd := "agent-cli-x peer add build-01 10.0.0.5:47821 --token abc123 --fingerprint " + fp
 	for _, text := range []string{cmd, "麻烦执行：\n`" + cmd + "`\n谢谢", strings.Replace(cmd, " --token", " \\\r\n  --token", 1), strings.ReplaceAll(cmd, "--", "—")} {
 		p, ok := parsePairing(text)
-		if !ok || *p != (Pairing{"build-01", "10.0.0.5:47821", "abc123", fp}) {
+		if !ok || *p != (Pairing{Name: "build-01", Addr: "10.0.0.5:47821", Token: "abc123", Fingerprint: fp}) {
 			t.Errorf("%q → %+v", text, p)
 		}
 	}

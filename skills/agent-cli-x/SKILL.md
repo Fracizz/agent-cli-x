@@ -2,16 +2,18 @@
 name: agent-cli-x
 description: Run commands, inspect logs, search or edit files, sync code, fetch downloads, forward ports and view Windows desktops on registered peers. Use for remote builds, tests and troubleshooting.
 metadata:
-  version: "0.0.35"
+  version: "0.0.36"
 ---
 
 # agent-cli-x
 
-Skill version 0.0.35; if a flag is rejected, compare `agent-cli-x --version` and refresh via `agent-cli-x skill`.
+Skill version 0.0.36; if a flag is rejected, compare `agent-cli-x --version` and refresh via `agent-cli-x skill`.
 
 ## Choose the peer
 
 `agent-cli-x peer list [query]` shows cached OS and shell. Check `agent-cli-x info B` for workspaces, permissions (`rcud` = read/create/update/delete), tools and policies. `info @all` gives an overview.
+
+Keep an invitation’s `--fallback` IPv4 list for direct pairing. Pass the token via `--token -` on stdin. For `hub://` or an older CLI, omit `--fallback` and its value. Never bypass a fingerprint mismatch.
 
 Use `proj:src/a.rs` under workspace `proj:` or omit the prefix for the default workspace. Remote file paths cannot be absolute or contain `..`. For authorized registration, `workspace add B NAME DIR` restarts the peer service. Never hand-edit peer config.
 
