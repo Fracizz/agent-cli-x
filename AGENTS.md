@@ -1,65 +1,69 @@
-# agent-cli-x 开发约定
+# agent-cli-x Development Conventions
 
-agent-cli-x 的主要使用者是 AI agent，它的每一行输出都会进入模型上下文，按 token 计费。
-**节省 AI token 是本项目的核心设计原则**：新增或修改任何命令、输出、提示语、技能文档时都要遵守下面的规则。
+The primary users of agent-cli-x are AI agents. Every line it outputs enters the model context and is billed by token.
+**Saving AI tokens is the core design principle of this project**: when adding or modifying any command, output, prompt, or skill documentation, follow the rules below.
 
-## 输出必须有上限
+## Output must be bounded
 
-- 任何可能随数据量增长的输出都要有默认上限，并同时按**行数和字节数**限制；单行也要截断（当前 2000 字符）。
-- 被截断时必须：说明省略了多少、怎么拿到其余部分（下一段 `--lines` 范围、`--max`、本地完整日志路径）。不要让 AI 靠猜去重试。
-- `--json` 和普通输出使用**同一套上限**；只有显式的 `--full` / 明确的范围参数才能放开。
-- 当前默认值（改动前先想清楚 token 成本，并同步 `docs/reference.md` 的 "Output limits"、`docs/reference.zh-CN.md` 的“输出上限”与 SKILL.md）：
+- Any output that can grow with data volume must have a default limit and be constrained by both **line count and byte count**; individual lines must also be truncated (currently 2000 characters).
+- When truncated, you must: state how much was omitted and how to get the rest (next `--lines` range, `--max`, local full log path). Do not make the AI guess and retry.
+- `--json` and normal output use **the same limits**; only an explicit `--full` / explicit range parameter can lift them.
+- Current defaults (think through token cost before changing, and update the “Output limits” section of `docs/reference.md`, the “Output limits” section of `docs/reference.zh-CN.md`, and SKILL.md):
 
-  | 输出 | 默认上限 | 代码位置 |
+  | Output | Default limit | Code location |
   |---|---|---|
-  | `exec` / `job logs` | 头尾各 100 行、各 16KB | `src/client/output.rs` `SINGLE` |
-  | 多对端 `exec` 的每个对端 | 头尾各 50 行、各 8KB | `src/client/output.rs` `PER_PEER` |
-  | `read`（未给结束行） | 2000 行 / 64KB、单行 2000 字符 | `src/cli.rs` `READ_WINDOW_*` |
-  | `ls` | 500 条 / 60KB 条目 JSON（`--max` / `--offset`） | `src/cli.rs` / `src/server/fs.rs` |
-| `find` | 200 条（`--max`），按修改时间倒序 | `src/server/fs.rs` |
-  | `grep` | 200 条匹配或文件 / 60KB 条目 JSON（含上下文）、单行 300 字符（`--max` / `--offset`） | `src/server/fs.rs` |
-  | `sync` 变更列表 / 冲突 | 各 30 条（总数完整给出） | `src/client/transfer.rs` `SYNC_LIST` |
-  | `sync` 保持不动 / 无权限的文件 | 各 10 个文件名（另给总数） | `src/client/transfer.rs` `SYNC_AHEAD_LIST` |
+  | `exec` / `job logs` | first and last 100 lines each, 16KB each | `src/client/output.rs` `SINGLE` |
+  | each peer for multi-peer `exec` | first and last 50 lines each, 8KB each | `src/client/output.rs` `PER_PEER` |
+  | `read` (no end line given) | 2000 lines / 64KB, 2000 characters per line | `src/cli.rs` `READ_WINDOW_*` |
+  | `ls` | 500 entries / 60KB entry JSON (`--max` / `--offset`) | `src/cli.rs` / `src/server/fs.rs` |
+| `find` | 200 entries (`--max`), sorted by modification time descending | `src/server/fs.rs` |
+  | `grep` | 200 matching entries or files / 60KB entry JSON (including context), 300 characters per line (`--max` / `--offset`) | `src/server/fs.rs` |
+  | `sync` change list / conflicts | 30 each (total count given in full) | `src/client/transfer.rs` `SYNC_LIST` |
+  | `sync` files left unchanged / files with no permission | 10 filenames each (total count also given) | `src/client/transfer.rs` `SYNC_AHEAD_LIST` |
 
-- `desktop windows` 默认 50 条 / 32KB 条目 JSON、标题 200 字符（`--max` / `--offset` / `--full`）；`desktop screenshot` 默认最长边 1600 像素 / 1MB PNG，`--full` 仍限制 64M 像素 / 32MB。
+- `desktop windows` defaults to 50 entries / 32KB entry JSON and a 200-character title (`--max` / `--offset` / `--full`); `desktop screenshot` defaults to a longest side of 1600 pixels / 1MB PNG, and `--full` still limits it to 64M pixels / 32MB.
 
-- 截断逻辑统一复用 `client::output::HeadTail` / `clip_text`，不要再各自实现。
+- Reuse `client::output::HeadTail` / `clip_text` uniformly for truncation logic; do not implement separate versions.
 
-## 减少调用轮次
+## Reduce call rounds
 
-一次多余的往返要重发整个上下文，往往比多几行输出更贵。
+An extra round trip requires resending the entire context, which is often more expensive than a few more lines of output.
 
-- 退出码要稳定、语义明确（见 SKILL.md 的退出码表），让 AI 不读错误文本也能判断下一步。
-- 错误和提示里直接给出可执行的下一条命令（例如 `继续读取用 --lines 2001:4000`、`请先执行 agent-cli-x peer add`）。
-- 能缓存的就缓存（如 `peer list` 缓存 OS/shell），能一次做完的不要拆成多次调用（多对端并行、`cp` 直传、`exec --script`）。
+- Exit codes must be stable and semantically clear (see the exit code table in SKILL.md), so AI can determine the next step without reading error text.
+- Errors and prompts should directly give the executable next command (e.g. `继续读取用 --lines 2001:4000`, `请先执行 agent-cli-x peer add`).
+- Cache what can be cached (e.g. `peer list` caches OS/shell); do not split something that can be done in one call into multiple calls (multi-peer parallel, direct `cp` transfer, `exec --script`).
 
-## 输出要紧凑
+## Output must be compact
 
-- 普通输出不加装饰性内容（横幅、表情、重复的标题、成功时的冗长说明）。成功时尽量一行，失败时给原因加下一步。
-- 状态与提示走 stderr，数据走 stdout，方便 AI 和脚本分别处理。
-- `--json` 只放必要字段，不重复内容（同一份文本不要既在 `stdout` 又在别的字段里）。
+- Normal output must not include decorative content (banners, emoji, repeated headings, verbose success messages). On success, ideally use one line; on failure, give the reason plus the next step.
+- Status and prompts go to stderr, and data goes to stdout, so AI and scripts can process them separately.
+- `--json` should contain only necessary fields without duplicating content (the same text should not appear both in `stdout` and another field).
 
-## 技能文档（`skills/agent-cli-x/SKILL.md`）
+## Skill documentation (`skills/agent-cli-x/SKILL.md`)
 
-- 篇幅按实际任务需要决定，不设固定的 token 数或文件大小目标。精简时优先去除重复内容，保留影响命令选择、操作安全和失败恢复的关键信息。
-- 只写 AI 高频需要的命令、规则和安全约束；低频内容（开机自启、升级细节、配置项说明）放 `docs/reference.md`（README 只做介绍和入门），在 SKILL.md 里一句话指过去。
-- 新增功能时先问：AI 不知道它会不会犯错或多走几轮？不会就不写进 SKILL.md。
-- SKILL.md 通过 `include_str!` 编进二进制（`agent-cli-x skill`），修改后要重新构建。
+- Length should be determined by actual task needs; do not set a fixed token count or file size target. When trimming, prioritize removing duplicate content and retain key information that affects command selection, operational safety, and failure recovery.
+- Write only the commands, rules, and safety constraints that AI needs frequently; put low-frequency content (auto-start on boot, upgrade details, configuration option descriptions) in `docs/reference.md` (README only provides an introduction and getting started), and point to it with one sentence in SKILL.md.
+- When adding a feature, first ask: if AI did not know about it, would it make a mistake or take extra rounds? If not, do not put it in SKILL.md.
+- SKILL.md is compiled into the binary via `include_str!` (`agent-cli-x skill`); rebuild after modifying it.
 
-## 测试
+## Tests
 
-- 改动输出上限或截断逻辑时，同步更新 `src/client/output.rs` 的单测和 `tests/e2e.rs` 的 `output_limits_save_context`。
-- 提交前：`cargo fmt --check`、`cargo clippy --all-targets`、`cargo test`。
+- When changing output limits or truncation logic, update the unit tests in `src/client/output.rs` and `output_limits_save_context` in `tests/e2e.rs` accordingly.
+- Before committing: `cargo fmt --check`, `cargo clippy --all-targets`, `cargo test`.
 
-## 桌面版（`desktop/`）
+## Desktop version (`desktop/`)
 
-- MyGo `ui.View` 原生绘制，产物是免安装的单个 exe，不做安装器。业务一律调用 CLI 的 `--json`，不在 Go 里重写协议；缺能力先补 CLI。
-- 远端返回的内容仅通过原生文本控件显示，不得作为本机操作或可执行代码。
-- 界面文字用中文写在 Go 源码里并支持英文，使用 `T` / `errf`，英文加到 `i18n.go`。漏译、占位符不一致或词典有多余条目时 `TestTranslationsComplete` 会失败。
-- 改动后在 `desktop/` 执行 `go vet ./... && go test ./...`；打包用 `desktop/scripts/build.ps1`。
+- Native rendering via MyGo `ui.View`; the artifact is a single portable exe, with no installer. All business logic calls the CLI's `--json`; do not reimplement the protocol in Go; if a capability is missing, add it to the CLI first.
+- Content returned from the remote side is displayed only through native text controls and must not be used as local operations or executable code.
+- UI text is written in Chinese in the Go source and supports English, using `T` / `errf`; add English to `i18n.go`. `TestTranslationsComplete` fails when translations are missing, placeholders are inconsistent, or the dictionary has extra entries.
+- After changes, run `go vet ./... && go test ./...` in `desktop/`; package with `desktop/scripts/build.ps1`.
 
-## 发版
+## Release
 
-- 改版本号时同步 `skills/agent-cli-x/SKILL.md` 的 `metadata.version` 和正文 `Skill version`（单测 `skill_version_matches_package` 校验），以及 `desktop/mygo.json` 的 `version`（`desktop` 的 `TestVersionMatchesCLI` 校验）。
-- 每个版本必须同时在 `CHANGELOG.md`（英文）和 `CHANGELOG.zh-CN.md`（中文）写 `## <版本号>` 条目，内容对应。
-- 发布工作流用 `.github/scripts/release_notes.py` 合成中英文发布说明；缺任一语言时在构建前失败。本地可先运行 `python .github/scripts/release_notes.py v<版本号>` 预览。
+- When changing the version number, synchronize `metadata.version` and the body `Skill version` in `skills/agent-cli-x/SKILL.md` (validated by unit test `skill_version_matches_package`), as well as `version` in `desktop/mygo.json` (validated by `TestVersionMatchesCLI` in `desktop`).
+- Every version must have a corresponding `## <版本号>` entry in both `CHANGELOG.md` (English) and `CHANGELOG.zh-CN.md` (Chinese), with matching content.
+- The release workflow uses `.github/scripts/release_notes.py` to combine Chinese and English release notes; if either language is missing, it fails before the build. Locally, you can preview by first running `python .github/scripts/release_notes.py v<版本号>`.
+
+## Documentation Language
+
+Write documentation in English by default. Code comments and docstrings should be written in English unless a task explicitly requires otherwise.
