@@ -13,6 +13,8 @@ pub struct Iface {
     pub gateway: bool,
     /// 系统接口类型、网卡描述或地址前缀表明它可能是隧道。
     pub tunnel: bool,
+    /// Windows 上网卡名称可能很普通，只有驱动描述能识别代理。
+    proxy: bool,
 }
 
 /// VPN / 代理 / 容器 / 虚拟机内部网卡的常见名称片段（小写比较）。
@@ -22,18 +24,20 @@ const VIRTUAL_HINTS: &[&str] = &[
     "wintun",
     "wireguard",
     "wg",
-    "singbox",
-    "sing-box",
-    "clash",
-    "mihomo",
-    "v2ray",
-    "xray",
     "vpn",
     "tailscale",
     "zerotier",
     "zt",
     "trustagent",
 ];
+
+// 代理的本地入口不适合分享。通用 TUN、WireGuard 等仍可能是可达的组网地址。
+const PROXY_HINTS: &[&str] = &["singbox", "sing-box", "clash", "mihomo", "v2ray", "xray"];
+
+fn proxy_adapter(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    PROXY_HINTS.iter().any(|hint| lower.contains(hint))
+}
 
 const INTERNAL_HINTS: &[&str] = &[
     "docker",
@@ -55,6 +59,7 @@ fn internal_adapter(name: &str) -> bool {
 fn looks_virtual(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
     internal_adapter(name)
+        || proxy_adapter(name)
         || VIRTUAL_HINTS.iter().any(|h| {
             // 短片段（wg / zt / tun / tap）只匹配名称开头或独立单词，避免误伤 "Ethernet 2" 之类
             if h.len() <= 3 {
@@ -137,6 +142,11 @@ pub fn pair_ips() -> (Option<String>, Vec<String>) {
     candidates(list(), route_ip(), false)
 }
 
+/// 旧邀请可能包含本机也拥有的代理地址。这里必须查看原始网卡，不能用过滤后的邀请列表。
+pub fn local_ipv4s() -> Vec<Ipv4Addr> {
+    list().into_iter().map(|i| i.ip).collect()
+}
+
 pub fn peer_ips() -> (Option<String>, Vec<String>) {
     candidates(list(), route_ip(), true)
 }
@@ -147,15 +157,13 @@ fn candidates(
     invite: bool,
 ) -> (Option<String>, Vec<String>) {
     let mut list = ranked(list, route);
-    let no_adapters = list.is_empty();
     if invite {
-        list.retain(|i| !internal_adapter(&i.name) && !fake_ip(i.ip));
+        list.retain(|i| !i.proxy && !internal_adapter(&i.name) && !fake_ip(i.ip));
     }
     let Some((first, rest)) = list.split_first() else {
         return (
-            route
-                .filter(|ip| !invite || (no_adapters && !fake_ip(*ip) && !ip.is_link_local()))
-                .map(|r| r.to_string()),
+            // 枚举失败时也无法判断出口是否为代理，不能将它直接写进邀请。
+            route.filter(|_| !invite).map(|r| r.to_string()),
             Vec::new(),
         );
     };
@@ -214,6 +222,7 @@ fn list() -> Vec<Iface> {
             }
             let name = wide_to_string(a.FriendlyName);
             let description = wide_to_string(a.Description);
+            let proxy = proxy_adapter(&name) || proxy_adapter(&description);
             // VPN 常附带 0.0.0.0 占位网关，不能仅凭链表非空给它加分。
             let mut gateway = false;
             let mut g = a.FirstGatewayAddress;
@@ -240,6 +249,7 @@ fn list() -> Vec<Iface> {
                 let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.S_un.S_addr));
                 out.push(Iface {
                     name: name.clone(),
+                    proxy,
                     ip,
                     gateway,
                     tunnel: windows_tunnel(a.IfType, &description, ua.OnLinkPrefixLength),
@@ -297,6 +307,7 @@ fn list() -> Vec<Iface> {
                 .to_string();
             out.push(Iface {
                 gateway: gw_ifaces.contains(&name),
+                proxy: proxy_adapter(&name),
                 tunnel: a.ifa_flags & (libc::IFF_POINTOPOINT as u32) != 0,
                 name,
                 ip,
@@ -314,6 +325,7 @@ mod tests {
     fn i(name: &str, ip: &str, gateway: bool, tunnel: bool) -> Iface {
         Iface {
             name: name.into(),
+            proxy: proxy_adapter(name),
             ip: ip.parse().unwrap(),
             gateway,
             tunnel,
@@ -379,6 +391,33 @@ mod tests {
         let (best, others) = candidates(list, None, true);
         assert_eq!(best.as_deref(), Some("10.0.0.1"));
         assert_eq!(others, ["10.0.0.2", "10.0.0.3", "10.0.0.4"]);
+    }
+
+    #[test]
+    fn invitations_exclude_proxy_adapters_even_when_they_own_the_route() {
+        let proxies = vec![
+            i("singbox_tun", "172.18.0.1", true, true),
+            i("Clash Verge", "10.1.0.1", true, true),
+            i("Mihomo", "10.2.0.1", true, true),
+        ];
+        let route = Some(proxies[0].ip);
+        assert_eq!(candidates(vec![], route, true), (None, vec![]));
+        assert_eq!(candidates(proxies.clone(), route, true), (None, vec![]));
+        assert!(candidates(proxies.clone(), route, false).0.is_some());
+        let mut list = proxies;
+        list.extend([
+            i("vEthernet (外部网络)", "192.168.10.93", true, false),
+            i("wg0", "10.9.0.1", false, true),
+            i("Tailscale", "100.64.0.2", false, true),
+        ]);
+        let (best, others) = candidates(list, route, true);
+        assert_eq!(best.as_deref(), Some("192.168.10.93"));
+        assert_eq!(others, ["10.9.0.1", "100.64.0.2"]);
+        // 同一网段也可能是真实的局域网，不能按地址封禁。
+        assert_eq!(
+            candidates(vec![i("eth0", "172.18.0.1", true, false)], route, true).0,
+            Some("172.18.0.1".into())
+        );
     }
 
     #[test]

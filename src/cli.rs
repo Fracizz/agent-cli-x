@@ -14,6 +14,9 @@ use std::time::Duration;
 const SKILL: &str = include_str!("../skills/agent-cli-x/SKILL.md");
 const CALL_TIMEOUT: Duration = Duration::from_secs(120);
 const DEFAULT_LISTEN: &str = "0.0.0.0:47821";
+const MISSING_PEER_IP: &str = "peer-ip.invalid";
+const PAIR_HINT: &str =
+    "Use the peer's reachable IP or replace the entire address with hub:// if relay is enabled";
 
 #[derive(Parser)]
 #[command(
@@ -1595,7 +1598,11 @@ fn pair_command(node_name: &str, listen: &str, token: &str, fp: &str) -> (String
     let (ip, others) = match host {
         "" | "0.0.0.0" | "[::]" => {
             let (best, others) = crate::netif::peer_ips();
-            (best.unwrap_or_else(|| "<local-IP>".into()), others)
+            let ip = best.unwrap_or_else(|| {
+                eprintln!("No usable IPv4 address for pairing. {PAIR_HINT}");
+                MISSING_PEER_IP.into()
+            });
+            (ip, others)
         }
         h => (h.to_string(), Vec::new()),
     };
@@ -2539,6 +2546,34 @@ fn pairing_fallbacks(addr: &str, fallback: Option<&str>) -> Result<Vec<String>> 
     Ok(others)
 }
 
+// 只在首次配对前排除本机网卡地址，保留显式回环地址供端口转发和同机实例使用。
+fn pairing_addresses(
+    addr: String,
+    fallback: Option<&str>,
+    local: &[std::net::Ipv4Addr],
+) -> Result<(String, Vec<String>)> {
+    if matches!(
+        addr.split_once(':'),
+        Some((MISSING_PEER_IP | "<local-IP>", _))
+    ) {
+        return Err(AppError::bad_request(format!(
+            "Missing peer IP. {PAIR_HINT}"
+        )));
+    }
+    let others = pairing_fallbacks(&addr, fallback)?;
+    let mut candidates = std::iter::once(addr).chain(others).filter(|candidate| {
+        !candidate
+            .parse::<std::net::SocketAddrV4>()
+            .is_ok_and(|a| !a.ip().is_loopback() && local.contains(a.ip()))
+    });
+    let first = candidates.next().ok_or_else(|| {
+        AppError::bad_request(format!(
+            "All pairing addresses belong to this machine. {PAIR_HINT}"
+        ))
+    })?;
+    Ok((first, candidates.collect()))
+}
+
 fn pairing_fingerprint(addr: &str, fingerprint: Option<&str>, multi: bool) -> Result<String> {
     let want = fingerprint.map(str::trim);
     // 中继用指纹路由，多地址邀请用同一指纹验证每条连接。两种场景都不能从陌生地址学习身份。
@@ -2586,8 +2621,11 @@ fn peer(cmd: PeerCmd, json: bool) -> Result<i32> {
             if let Some(r) = &remark {
                 config::validate_remark(r)?;
             }
-            let addr = config::normalize_addr(&addr);
-            let others = pairing_fallbacks(&addr, fallback.as_deref())?;
+            let (addr, others) = pairing_addresses(
+                config::normalize_addr(&addr),
+                fallback.as_deref(),
+                &crate::netif::local_ipv4s(),
+            )?;
             let seen = pairing_fingerprint(&addr, fingerprint.as_deref(), fallback.is_some())?;
             let mut peers = config::load_peers(&home)?;
             let remark = remark
@@ -3832,6 +3870,32 @@ fn text_arg(inline: Option<String>, file: Option<PathBuf>, name: &str) -> Result
 #[cfg(test)]
 mod output_compat_tests {
     use super::*;
+
+    #[test]
+    fn pairing_skips_local_addresses_before_handshake() {
+        let local = [
+            "172.18.0.1".parse().unwrap(),
+            "192.168.10.93".parse().unwrap(),
+            "127.0.0.1".parse().unwrap(),
+        ];
+        let select = |host: &str, fallback| {
+            pairing_addresses(config::normalize_addr(host), fallback, &local)
+        };
+        for fallback in [None, Some("172.18.0.1"), Some("192.168.10.93,172.18.0.1")] {
+            let err = select("172.18.0.1:47821", fallback).unwrap_err();
+            assert_eq!(err.exit_code(), 110);
+            assert!(err.message.contains("this machine") && err.message.contains("hub://"));
+        }
+        assert_eq!(
+            select("172.18.0.1:49000", Some("10.0.0.5,192.168.10.93,10.0.0.6")).unwrap(),
+            ("10.0.0.5:49000".into(), vec!["10.0.0.6:49000".into()])
+        );
+        for addr in ["hub://", "127.0.0.1:9000", "example.org:443"] {
+            assert_eq!(select(addr, None).unwrap(), (addr.into(), vec![]));
+        }
+        assert!(select("peer-ip.invalid:47821", None).is_err());
+        assert!(select("172.18.0.1", Some("bad")).is_err());
+    }
 
     #[test]
     fn pairing_invitation_preserves_port_and_fixed_listeners() {

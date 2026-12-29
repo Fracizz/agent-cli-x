@@ -8,6 +8,31 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
+func TestPairingDuplicateAddresses(t *testing.T) {
+	base := "agent-cli-x peer add demo 172.18.0.1:47821 --token example --fingerprint sha256:" + strings.Repeat("a", 64)
+	p, ok := parsePairing(base + " --fallback 172.18.0.1")
+	if !ok || p.command() != base || strings.Contains(strings.Join(p.addArgs(), " "), "--fallback") {
+		t.Fatal("same address advertised twice")
+	}
+	p, ok = parsePairing(base + " --fallback 192.168.10.93,172.18.0.1,192.168.10.93")
+	if !ok || p.Fallback != "192.168.10.93" {
+		t.Fatal("expected a single distinct alternative")
+	}
+}
+
+func TestPairingMissingAddress(t *testing.T) {
+	p := &Pairing{Name: "demo", Addr: "peer-ip.invalid:47821", Token: "example", Fingerprint: "sha256:" + strings.Repeat("a", 64)}
+	if pairDefaultName(*p) != p.Name {
+		t.Fatal("placeholder used as machine name")
+	}
+	s := &nativeApp{ctx: t.Context(), d: &Desk{}, ready: true, page: "access", overview: Overview{Initialized: true}}
+	s.addDialog(p, "")
+	tt := ui.NewTester(s.view, 1024, 800)
+	if !tt.HasText(T("请把邀请中的占位地址换成对方可访问的 IP，或选择仅通过 Hub 连接。")) || tt.HasText(p.Token) {
+		t.Fatal("missing address must explain recovery without showing the token")
+	}
+}
+
 func TestPairingFallback(t *testing.T) {
 	cmd := "agent-cli-x peer add test 192.168.50.20:49000 --token example --fingerprint sha256:" + strings.Repeat("a", 64) + " --fallback 192.168.60.30,172.16.5.40"
 	p, ok := parsePairing(cmd)

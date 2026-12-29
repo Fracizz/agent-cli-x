@@ -3,6 +3,7 @@ package main
 import (
 	"net/netip"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -94,13 +95,21 @@ func parsePairing(text string) (*Pairing, bool) {
 		if len(ips) > 3 || p.Fingerprint == "" {
 			return nil, false
 		}
+		host := p.Addr
+		if primary, err := netip.ParseAddrPort(p.Addr); err == nil {
+			host = primary.Addr().String()
+		}
+		var others []string
 		for _, ip := range ips {
 			addr, err := netip.ParseAddr(ip)
-			if err != nil || !addr.Is4() {
+			if err != nil || !addr.Is4() || addr.IsUnspecified() || addr.IsMulticast() || ip == "255.255.255.255" {
 				return nil, false
 			}
+			if ip != host && !slices.Contains(others, ip) {
+				others = append(others, ip)
+			}
 		}
-		p.Fallback = m[1]
+		p.Fallback = strings.Join(others, ",")
 	}
 	return p, true
 }

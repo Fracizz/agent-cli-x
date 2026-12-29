@@ -299,6 +299,9 @@ func (d *Desk) AddMachine(ctx context.Context, p Pairing, remark, previous strin
 		args = append(args, "--remark="+remark)
 	}
 	_, err := d.cli.run(ctx, callTimeout, p.Token, args...)
+	if e := new(CLIError); errors.As(err, &e) && e.Code == "bad_request" && strings.HasPrefix(e.Detail, "All pairing addresses belong to this machine.") {
+		return errf("邀请中的地址都指向本机。请让对方提供其他 IP，或选择仅通过 Hub 连接。")
+	}
 	return err
 }
 

@@ -134,8 +134,12 @@ func (s *nativeApp) offerClipboard() {
 	s.showPairPrompt(T("剪贴板里有 %s 的配对命令", name), action, func() { s.addDialog(p, target) })
 }
 
+func missingPairIP(addr string) bool {
+	return strings.HasPrefix(addr, "peer-ip.invalid:") || strings.HasPrefix(addr, "<local-IP>:")
+}
+
 func pairDefaultName(p Pairing) string {
-	if p.Addr == "hub://" {
+	if p.Addr == "hub://" || missingPairIP(p.Addr) {
 		return p.Name
 	}
 	host, _, err := net.SplitHostPort(p.Addr)
@@ -229,6 +233,9 @@ func (s *nativeApp) addDialog(found *Pairing, target string) {
 		}
 		muted(c, T("地址"))
 		body(c, p.Addr)
+		if !relay && missingPairIP(p.Addr) {
+			note(c, T("请把邀请中的占位地址换成对方可访问的 IP，或选择仅通过 Hub 连接。"))
+		}
 		if !relay && p.Fallback != "" {
 			muted(c, T("连接失败时依次尝试 %s", strings.ReplaceAll(p.Fallback, ",", "、")))
 		}
@@ -254,7 +261,7 @@ func (s *nativeApp) addDialog(found *Pairing, target string) {
 		row(c, func() {
 			spacer(c)
 			s.btn(c, "pair-cancel", T("取消"), "quiet", s.closeDialog)
-			if (changed || observed) && !verified {
+			if (changed || observed) && !verified || !relay && missingPairIP(p.Addr) {
 				ui.Button(c.Key("pair-confirm"), action).Disabled(true)
 				return
 			}
@@ -415,7 +422,9 @@ func (s *nativeApp) inviteResult(result map[string]any) {
 	type address struct{ host, command string }
 	var addresses []address
 	automatic := cmd
+	var missingIP bool
 	if p, ok := parsePairing(cmd); ok {
+		missingIP = missingPairIP(p.Addr)
 		if host, port, err := net.SplitHostPort(p.Addr); err == nil {
 			addresses = append(addresses, address{host, p.singleAddress(p.Addr)})
 			for _, other := range array(result["other_ips"]) {
@@ -446,7 +455,11 @@ func (s *nativeApp) inviteResult(result map[string]any) {
 		if copied {
 			badge(c, T("已复制"), true)
 		}
-		body(c, T("把下面这行发给对方，在对方的 agent-cli-x 里点“添加机器”。"))
+		if missingIP {
+			note(c, T("未找到可分享的 IPv4 地址。请把 peer-ip.invalid 换成本机可达的 IP，或让对方通过 Hub 中继连接。"))
+		} else {
+			body(c, T("把下面这行发给对方，在对方的 agent-cli-x 里点“添加机器”。"))
+		}
 		ui.TextArea(c.Key("invite-output"), &cmd).Label(T("邀请命令")).FillWidth().Height(116).ReadOnly(true)
 		if starting {
 			muted(c, T("正在启动本机服务…"))

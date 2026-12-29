@@ -2,6 +2,11 @@
 
 Chinese version: [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md). Every release needs an entry in both files; the release workflow combines them into bilingual release notes.
 
+## 0.0.37
+
+- Automatic pairing invitations skip recognized proxy adapters such as sing-box, Clash and Mihomo. VPNs and external Hyper-V switches remain eligible.
+- Pairing skips duplicate addresses and non-loopback IPv4 addresses assigned to the caller before connecting. The CLI and desktop app explain how to use a reachable IP or the Hub relay when no usable address remains. Fingerprint verification is unchanged.
+
 ## 0.0.36
 
 - Windows invitations now prefer the LAN address of an external Hyper-V switch over VPN adapters, even when a VPN takes over the default route.

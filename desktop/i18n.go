@@ -425,6 +425,10 @@ var english = map[string]string{
 	"本机 agent-cli-x 已更新": "agent-cli-x updated on this PC",
 
 	// native_pairing.go
+	"请把邀请中的占位地址换成对方可访问的 IP，或选择仅通过 Hub 连接。":                           "Replace the placeholder with a reachable IP for the peer or connect only through the hub.",
+	"未找到可分享的 IPv4 地址。请把 peer-ip.invalid 换成本机可达的 IP，或让对方通过 Hub 中继连接。": "No IPv4 address to share. Replace peer-ip.invalid with a reachable IP for this PC or ask the caller to use the hub relay.",
+	"邀请中的地址都指向本机。请让对方提供其他 IP，或选择仅通过 Hub 连接。":                         "All invited addresses point to this PC. Ask for another IP or connect only through the hub.",
+
 	"剪贴板里有 Hub 的加入命令":        "There’s a hub join command on the clipboard",
 	"添加":                     "Add",
 	"剪贴板里有 %s 的配对命令":         "There’s a pairing command for %s on the clipboard",
