@@ -163,7 +163,9 @@ impl Auth {
                         no_relay: token.no_relay,
                         restricted: token.restricted.clone(),
                         job_owner: token.restricted.as_ref().map(|p| {
-                            util::sha256_hex(format!("job:{h}:{}", p.workspace).as_bytes())
+                            // A sandbox token must not inherit logs from earlier service-user jobs.
+                            let scope = if p.sandbox { "sandbox-job" } else { "job" };
+                            util::sha256_hex(format!("{scope}:{h}:{}", p.workspace).as_bytes())
                         }),
                     });
                 }

@@ -79,6 +79,9 @@ pub struct Policy {
     /// Optional named presets for restricted project tokens.
     #[serde(default)]
     pub profiles: BTreeMap<String, RestrictedProfile>,
+    /// Linux execution policy keyed by explicit project workspace.
+    #[serde(default)]
+    pub sandboxes: BTreeMap<String, SandboxPolicy>,
     /// Allow read-only desktop observation independently of filesystem/exec permissions.
     #[serde(default)]
     pub desktop_capture: bool,
@@ -140,6 +143,7 @@ impl Default for Policy {
     fn default() -> Self {
         Self {
             profiles: BTreeMap::new(),
+            sandboxes: BTreeMap::new(),
             desktop_capture: false,
             net_proxy: false,
             net_proxy_local: false,
@@ -266,7 +270,18 @@ pub fn parse_config(text: &str, p: &Path) -> Result<Config> {
     if cfg.token.len() < 16 {
         return Err(AppError::config("token too short (min 16 characters)"));
     }
+    for (name, sandbox) in &cfg.policy.sandboxes {
+        if !cfg.workspaces.contains_key(name) {
+            return Err(AppError::config(
+                "sandbox needs an explicit project workspace",
+            ));
+        }
+        sandbox.validate()?;
+    }
     for (name, profile) in &cfg.policy.profiles {
+        if profile.sandbox && !cfg.policy.sandboxes.contains_key(&profile.workspace) {
+            return Err(AppError::config("sandbox profile has no workspace policy"));
+        }
         validate_name(name, "profile")?;
         validate_name(&profile.workspace, "workspace")?;
     }
@@ -399,8 +414,8 @@ token = {token}
 #   - "<workspace>:" prefix: applies to that workspace only, e.g. "proj:config/prod"
 #   - absolute pattern: matched against the real path, e.g. "C:/", "C:/Users/me/.ssh", "/etc"
 #   - a matched directory covers everything under it; supports * ? ** [abc] globs, case-insensitive on Windows
-# Note: shell commands run by exec cannot be sandboxed (`cat secrets/x`, `rm x` in a command still work);
-# for strong isolation run `agent-cli-x serve` under a dedicated low-privilege account and protect directories with file-system permissions.
+# Path rules do not filter shell access inside a workspace. Use OS permissions.
+# For opt-in Linux command isolation, see --sandbox and [policy.sandboxes.NAME] in docs/reference.md.
 # agent-cli-x's own data directory (token, private key) is always denied.
 
 # Hard deny (no permissions): denied if the path or any parent matches; cannot be reopened by [[policy.paths]].
@@ -849,6 +864,53 @@ pub struct RestrictedProfile {
     pub upload: bool,
     #[serde(default)]
     pub download: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sandbox: bool,
+}
+
+impl RestrictedProfile {
+    fn marker(&self) -> &'static str {
+        if self.sandbox {
+            "sandbox:"
+        } else {
+            "restricted:"
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "lowercase")]
+pub enum SandboxNetwork {
+    Inherit,
+    None,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct SandboxPolicy {
+    pub uid: u32,
+    pub gid: u32,
+    pub network: SandboxNetwork,
+    pub cpu_seconds: Option<u32>,
+    pub address_space_mb: Option<u32>,
+}
+
+impl SandboxPolicy {
+    pub fn validate(&self) -> Result<()> {
+        if !cfg!(target_os = "linux") {
+            return Err(AppError::config("sandbox requires Linux"));
+        }
+        if [self.uid, self.gid]
+            .iter()
+            .any(|id| matches!(*id, 0 | u32::MAX))
+        {
+            return Err(AppError::config("sandbox requires a non-root UID and GID"));
+        }
+        if self.cpu_seconds == Some(0) || self.address_space_mb == Some(0) {
+            return Err(AppError::config("sandbox limits must be positive"));
+        }
+        Ok(())
+    }
 }
 
 fn default_upload() -> bool {
@@ -896,10 +958,10 @@ pub fn load_tokens(home: &Path) -> Result<Tokens> {
             let mut tokens: Tokens = toml::from_str(&t)
                 .map_err(|e| AppError::config(format!("failed to parse {}: {e}", p.display())))?;
             for entry in tokens.tokens.values_mut() {
-                if entry.restricted.is_some() {
+                if let Some(profile) = &entry.restricted {
                     entry.sha256 = entry
                         .sha256
-                        .strip_prefix("restricted:")
+                        .strip_prefix(profile.marker())
                         .ok_or_else(|| AppError::config("invalid restricted token marker"))?
                         .to_string();
                 }
@@ -917,8 +979,10 @@ pub fn save_tokens(home: &Path, tokens: &Tokens) -> Result<()> {
     // Older servers ignore unknown TOML fields. Keep them from accepting
     // restricted credentials as ordinary full-access tokens.
     let mut disk = tokens.clone();
-    for entry in disk.tokens.values_mut().filter(|t| t.restricted.is_some()) {
-        entry.sha256.insert_str(0, "restricted:");
+    for entry in disk.tokens.values_mut() {
+        if let Some(profile) = &entry.restricted {
+            entry.sha256.insert_str(0, profile.marker());
+        }
     }
     let body = toml::to_string(&disk).map_err(|e| AppError::internal(e.to_string()))?;
     let text = format!(
@@ -1013,6 +1077,28 @@ pub fn normalize_addr(addr: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn sandbox_requires_explicit_valid_policy() {
+        let parse = |fields: &str| {
+            parse_config(&format!(
+            "token = 'abcdefghijklmnop'\n[workspaces]\nproj = '/srv/proj'\n[policy.sandboxes.proj]\n{fields}"
+        ), Path::new("config.toml"))
+        };
+        let valid = "uid = 12001\ngid = 12001\nnetwork = 'inherit'";
+        assert!(parse(valid).is_ok());
+        for invalid in [
+            valid.replace("uid = 12001", "uid = 0"),
+            valid.replace("gid = 12001", "gid = 4294967295"),
+            valid.replace("inherit", "automatic"),
+            valid.replace("network = 'inherit'", ""),
+            format!("{valid}\ncpu_seconds = 0"),
+            format!("{valid}\nunknown = true"),
+        ] {
+            assert!(parse(&invalid).is_err(), "{invalid}");
+        }
+    }
+
     #[test]
     fn peer_remark_is_optional_and_bounded() {
         let old = "addr = '127.0.0.1:47821'\ntoken = 'test'\nfingerprint = 'sha256:00'\n";

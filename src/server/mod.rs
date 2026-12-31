@@ -14,6 +14,7 @@ pub mod log;
 mod netproxy;
 mod recycle;
 mod restricted;
+pub mod sandbox;
 pub mod transfer;
 pub mod upgrade;
 mod warm;
@@ -194,7 +195,10 @@ fn load_full(home: &Path, path: &Path) -> Result<(Config, Workspaces)> {
 
 /// `serve --check`：校验 config.toml 与证书，返回监听地址。
 pub fn check(home: &Path) -> Result<String> {
-    let (cfg, _) = load_full(home, &config::config_path(home))?;
+    let (cfg, ws) = load_full(home, &config::config_path(home))?;
+    for name in cfg.policy.sandboxes.keys() {
+        sandbox::check(&cfg, &ws, home, name)?;
+    }
     tls::server_config(home)?;
     Ok(cfg.listen)
 }
@@ -479,6 +483,17 @@ fn handle_conn(st: Arc<State>, tcp: TcpStream, relay_source: Option<String>) {
         };
         let ws = if let Some(profile) = &caller.restricted {
             let check = restricted::authorize(profile, &req.path)
+                .and_then(|_| {
+                    if profile.sandbox {
+                        if st.config_error.is_some() {
+                            return Err(AppError::denied(
+                                "sandbox unavailable during config fallback",
+                            ));
+                        }
+                        sandbox::check(&st.cfg, &st.ws, &st.home, &profile.workspace)?;
+                    }
+                    Ok(())
+                })
                 .and_then(|_| st.ws.restricted(&profile.workspace));
             match check {
                 Ok(view) => Arc::new(view),
@@ -695,6 +710,8 @@ fn info(ctx: &Ctx, body: &Value) -> Value {
     if let Some(p) = &ctx.restricted {
         return json!({
             "restricted": true, "version": http::VERSION,
+            "sandbox": p.sandbox,
+            "sandbox_network": ctx.st.cfg.policy.sandboxes.get(&p.workspace).filter(|_| p.sandbox).map(|s| &s.network),
             "os": std::env::consts::OS, "arch": std::env::consts::ARCH,
             "shell": platform::default_shell().name(),
             "features": ["exec_stdin", "put_stream", "sync"],

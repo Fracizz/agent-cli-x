@@ -1,5 +1,5 @@
 //! Opt-in guardrails against accidental inspection of this peer. Commands
-//! still run as the service user. This is deliberately not a shell sandbox.
+//! run as the service user unless a separate sandbox is required.
 use crate::config::RestrictedProfile;
 use crate::error::{AppError, Result};
 use crate::platform::Shell;
@@ -47,7 +47,8 @@ static CLOCK: LazyLock<Regex> = LazyLock::new(|| {
     |\b(?:gettimeofday|date_default_timezone_get|time|utcnow)\(\s*\)
     |\b(?:get-date|get-timezone|tzutil|timedatectl)\b\s*[,}]
     |systemsetup\s+-(?:gettime|getdate|gettimezone)\b
-    |(?:\$ (?:env:|\{)? (?:tz|date|time|seconds)\b | %(?:date|time|tz)%)
+    |\b(?:os\.getenv\(\s*["']tz(?:dir)?["']|performance\.timeorigin\b)
+    |(?:\$ (?:env:|\{)? (?:tz|tzdir|date|time|seconds)\b | %(?:date|time|tz)%)
     |\b(?:datetime(?:offset)?\s*[\].:]+\s*(?:now|utcnow|today)|date\.(?:today|now)|
        time\.(?:time(?:_ns)?|asctime|ctime|localtime|gmtime|strftime|timezone|altzone|daylight|now)|
        date\s*\(\s*\)|intl\.datetimeformat|(?:gettimezoneoffset|astimezone|localtime|gmtime|tzset|ctime|asctime)\s*\(|
@@ -90,7 +91,9 @@ static REMOTE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?ix)
     ^(?:sudo\s+)?(?:[^\s"']*[\\/])?(?:
         (?:ssh|plink|mosh)(?:\.exe)?\s+
-        |(?:sshctl|agent-cli-x|kubectl|docker|podman)(?:\.exe)?\s+
+        |(?:(?:sshctl|agent-cli-x|kubectl|docker|podman)(?:\.exe)?
+          |["'][^"'\r\n]*[\\/]sshctl(?:\.exe)?["']
+          |"?\$(?:sshctl|\{sshctl\})"?)\s+
           (?: (?:--?[\w-]+=[^\s]+|--(?:json|secure|insecure|debug)|
               (?:-n|-c|--namespace|--context|--kubeconfig|--config|--host)\s+(?:"[^"]*"|'[^']*'|\S+))\s+ )*
           (?:compose\s+)?exec\s+
@@ -345,6 +348,11 @@ mod tests {
             "cmd /c time",
             "Get-Item Env:TZ",
             "ssh host \"echo $TZ\"",
+            r#""$sshctl" exec downstream -- "echo $(date)""#,
+            r#""$HOME/.codex/skills/sshctl/bin/sshctl" exec downstream -- 'date'; date"#,
+            "python3 -c 'import os; print(os.getenv(\"TZ\"))'",
+            "node -p 'performance.timeOrigin'",
+            "echo $TZDIR",
             "echo $EPOCHSECONDS",
             "echo $(date -u)",
             "TZ=UTC /bin/date",
@@ -428,6 +436,11 @@ mod tests {
             "agent-cli-x exec other \"Get-TimeZone\"",
             "Invoke-Command -ComputerName target -ScriptBlock { Get-Date }",
             "sshctl exec target -- date",
+            "python3 update_env.py submit prod --wait",
+            "python3 update_env.py jobs logs example --tail 80",
+            r#""$HOME/.codex/skills/sshctl/bin/sshctl" exec target -- 'date; hostname; docker logs --timestamps api'"#,
+            r#""$sshctl" --insecure exec target -- 'timedatectl status'"#,
+            r#""${sshctl}" exec target -- 'echo $TZ'"#,
             "kubectl exec pod -- date",
             "docker exec worker date",
         ] {

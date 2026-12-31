@@ -216,11 +216,39 @@ download = true
 
 **适用边界**　命令匹配可能误判或漏判，无法检查磁盘上已有程序的内部行为。Shell 仍以服务账号权限运行，可以访问工作区以外的路径，项目文件、日志和程序输出也可能包含日期和主机信息。此模式不提供系统级隔离、断网或防泄漏保证。
 
+**Linux 发布与排障**　普通 `--restricted` 保留服务账号的 HOME、PATH、工具和配置路径，便于 Git、Python 和用户级 sshctl 继续工作。进程从空环境开始，不自动传入其他服务密钥、Agent 状态变量或 SSH 代理套接字。普通受限模式和沙箱模式均继承服务进程的 TZ 和 TZDIR。未设置 TZ 时使用所在容器或系统的时区。沙箱在 /etc/localtime 存在时将其只读挂载，挂载范围外的自定义时区文件仍不可用。升级前请检查脚本是否依赖自定义环境变量。禁止用 `--env` 覆盖 TZ 或 TZDIR。查询下游时可用 `"$sshctl" exec target -- 'date; hostname'`，本机展开和后续本机命令仍受检查。程序仍能读取真实时间，应用输出和下游日志的时间戳保持原样，方便排障。
+
+## Linux 命令沙箱
+
+专用构建工作区可用 `--sandbox`，同时保留受限检查。需要 Linux、支持用户命名空间和 `--disable-userns` 的 /usr/bin/bwrap，以及切换到独立非 root UID 和 GID 的权限。不要为此给现有服务提权。项目应独占一个目录，上级目录由可信账号管理。执行用户需要能够逐级进入目录，且对项目及服务端创建的文件具备所需权限。请将凭据、敏感文件、套接字及其他挂载移出项目和系统工具目录。
+
+已有工作区 `proj` 时，在机主的 config.toml 末尾追加以下配置。两个示例 ID 应替换为专用账号和组的实际编号。网络必须明确选择，`none` 使用独立网络命名空间，`inherit` 继承服务网络，包括回环访问。可选的 CPU 秒数和虚拟地址空间上限按进程生效，总量限制请使用 cgroups。
+
+```toml
+[policy.sandboxes.proj]
+uid = 12001
+gid = 12001
+network = "none"
+# cpu_seconds = 300
+# address_space_mb = 4096
+```
+
+同时升级本机 CLI 和运行中的服务，执行 `agent-cli-x serve --check`，重启服务加载策略。按需选择签发或修改令牌，分享前先用新令牌试运行。
+
+```bash
+agent-cli-x token add worker --sandbox --workspace proj
+agent-cli-x token set worker --sandbox --workspace proj
+```
+
+受限模板也可设置 `sandbox = true`。令牌记录必须使用沙箱，服务启动时加载对应工作区策略。策略缺失、配置回退或启动器失败时，沙箱命令无法执行。已运行的任务沿用原设置。用 `info B` 查看沙箱要求，后台任务用 `job logs B ID --follow` 确认结果。
+
+每条 sh/bash 命令将项目挂载到 `/work`，使用全新的 HOME 和 /tmp、独立的 PID、IPC 和 UTS 命名空间及只读系统工具，清除 Linux capabilities 并禁止提权。个人 Git 和 sshctl 配置不会挂入。额外环境变量只接受 CI、NODE_ENV、RUST_LOG、CARGO_TERM_COLOR、PYTHONDONTWRITEBYTECODE。文件接口仍以服务账号执行并沿用路径检查。Shell 可访问挂载项目内执行用户有权访问的文件，包括文件接口排除的路径，因此整个项目的内容都应适合授权给该用户。
+
 ## 安全与权限
 
 - 适用于你管理的机器和可信网络。连接使用 TLS 并固定服务端指纹，调用需要令牌。
 - 文件接口经过工作区、拒绝列表以及按路径配置的读写权限检查。工作区与访问规则保存在 `~/.agent-cli-x/config.toml`。可用 `AGENT_CLI_X_HOME` 指定配置目录。
-- `exec` 以运行 `serve` 的系统用户权限执行。工作区规则只检查文件接口和工作目录，Shell 命令的隔离由系统权限负责。需要强隔离时，使用独立的低权限系统用户，并配置文件系统权限。
+- 未启用沙箱时，`exec` 以运行 `serve` 的系统用户权限执行。工作区规则只检查文件接口和工作目录，Shell 命令的隔离由系统权限负责。需要强隔离时，使用独立的低权限系统用户，并配置文件系统权限。
 - 写入、编辑和上传会保留备份，文件删除默认使用系统回收站。请求写入 `~/.agent-cli-x/audit/`，记录来源 IP 和调用令牌名称。
 
 [配置字段](reference.md#configuration) · [安全模型](reference.md#security-model) · [退出码](reference.md#exit-codes)

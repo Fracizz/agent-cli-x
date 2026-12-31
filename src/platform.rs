@@ -153,7 +153,7 @@ fn ps_script(prelude: &str, cmd: &str) -> String {
 }
 
 /// 构造执行命令的进程。`prelude` 只用于 PowerShell（见 [`crate::toolchain::ps_prelude`]）。
-pub fn build_command(shell: Shell, cmd: &str, prelude: &str) -> Result<Command> {
+pub fn build_command(shell: Shell, cmd: &str, prelude: &str, clean_env: bool) -> Result<Command> {
     let mut c = match shell {
         Shell::Pwsh | Shell::PowerShell => {
             let script = ps_script(prelude, cmd);
@@ -167,6 +167,9 @@ pub fn build_command(shell: Shell, cmd: &str, prelude: &str) -> Result<Command> 
                 ));
             }
             let mut c = ps_command(shell);
+            if clean_env {
+                c.env_clear();
+            }
             c.env(PS_SCRIPT_ENV, &script);
             // 读出后立即删除该变量，避免泄漏给用户命令启动的子进程
             c.args([
@@ -190,6 +193,9 @@ pub fn build_command(shell: Shell, cmd: &str, prelude: &str) -> Result<Command> 
         }
         Shell::Sh | Shell::Bash => {
             let mut c = Command::new(posix_shell_program(shell)?);
+            if clean_env {
+                c.env_clear();
+            }
             c.arg("-c").arg(cmd);
             c
         }

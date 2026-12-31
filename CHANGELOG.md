@@ -2,6 +2,12 @@
 
 Chinese version: [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md). Every release needs an entry in both files; the release workflow combines them into bilingual release notes.
 
+## 0.0.41
+
+- Linux restricted commands and detached jobs inherit the service time zone and keep development tool paths while dropping unrelated service environment variables. Quoted sshctl commands can query downstream hosts. Checks still cover local substitutions and common host queries.
+- Added optional Linux command isolation with `token add/set --sandbox --workspace NAME` and `[policy.sandboxes.NAME]`. Bubblewrap uses a separate non-root identity, a project mount, a fresh home and temporary directory, configurable networking and optional per-process limits. A failed sandbox launch never falls back to service-user execution.
+- Existing restricted tokens retain service-user execution. Check custom environment dependencies before upgrading. Use a dedicated workspace without secrets for sandboxed tasks. Shell programs can read accessible project files and real time.
+
 ## 0.0.40
 
 - Restricted tokens catch more host time queries, including JavaScript `Date()` and Python `time.asctime()`. Source searches, fixed date conversions and common downstream commands trigger fewer false alarms. Local shell expansions still receive checks. Restricted mode remains opt-in and does not sandbox commands.

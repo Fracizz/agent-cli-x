@@ -707,8 +707,11 @@ struct RestrictionArgs {
     /// Guard against accidental host queries and disable proxy, desktop and admin access
     #[arg(long, conflicts_with = "profile")]
     restricted: bool,
-    /// Bind --restricted to a workspace (default: current default workspace)
-    #[arg(long, requires = "restricted")]
+    /// Require a Linux sandbox from [policy.sandboxes.WORKSPACE] (implies restricted)
+    #[arg(long, requires = "workspace", conflicts_with_all = ["restricted", "profile"])]
+    sandbox: bool,
+    /// Project for --restricted or --sandbox (required for --sandbox)
+    #[arg(long, conflicts_with = "profile")]
     workspace: Option<String>,
     /// Issue a restricted token from [policy.profiles.NAME]
     #[arg(long)]
@@ -726,11 +729,16 @@ fn profile_path(cfg: &config::Config, p: &config::RestrictedProfile) -> Option<S
 fn profile_summary(cfg: &config::Config, p: &config::RestrictedProfile) -> String {
     let path = profile_path(cfg, p).unwrap_or_else(|| "unavailable".into());
     format!(
-        "restricted({}) {} upload={} download={} (commands are not sandboxed)",
+        "restricted({}) {} upload={} download={} ({})",
         p.workspace,
         path.replace(['\r', '\n'], " "),
         p.upload,
-        p.download
+        p.download,
+        if p.sandbox {
+            "Linux sandbox required"
+        } else {
+            "commands are not sandboxed"
+        }
     )
 }
 
@@ -740,7 +748,12 @@ impl RestrictionArgs {
         cfg: &config::Config,
         home: &std::path::Path,
     ) -> Result<Option<config::RestrictedProfile>> {
-        if !self.restricted && self.profile.is_none() {
+        if !self.restricted && !self.sandbox && self.profile.is_none() {
+            if self.workspace.is_some() {
+                return Err(AppError::bad_request(
+                    "--workspace requires --restricted or --sandbox",
+                ));
+            }
             return Ok(None);
         }
         let ws = server::workspace::Workspaces::new(cfg, home)?;
@@ -758,6 +771,7 @@ impl RestrictionArgs {
                 workspace: workspace.to_string(),
                 upload: true,
                 download: false,
+                sandbox: self.sandbox,
             }
         };
         if !ws.list().any(|(n, _)| n == &profile.workspace) {
@@ -765,6 +779,9 @@ impl RestrictionArgs {
                 "unknown workspace {}",
                 profile.workspace
             )));
+        }
+        if profile.sandbox {
+            server::sandbox::check(cfg, &ws, home, &profile.workspace)?;
         }
         Ok(Some(profile))
     }
@@ -791,7 +808,7 @@ enum TokenCmd {
     Set {
         name: String,
         /// No relay
-        #[arg(long, required_unless_present_any = ["allow_relay", "restricted", "profile", "unrestricted"])]
+        #[arg(long, required_unless_present_any = ["allow_relay", "restricted", "sandbox", "profile", "unrestricted"])]
         no_relay: bool,
         /// Allow relay again
         #[arg(long, conflicts_with = "no_relay")]
@@ -799,7 +816,7 @@ enum TokenCmd {
         #[command(flatten)]
         access: RestrictionArgs,
         /// Remove the restricted profile without changing the relay flag
-        #[arg(long, conflicts_with_all = ["restricted", "profile"])]
+        #[arg(long, conflicts_with_all = ["restricted", "profile", "sandbox"])]
         unrestricted: bool,
     },
     /// List issued tokens (name, creation time, restrictions)
@@ -2411,7 +2428,13 @@ fn token(cmd: TokenCmd, json: bool) -> Result<i32> {
                     let scope = e
                         .restricted
                         .as_ref()
-                        .map(|p| format!("\trestricted({})", p.workspace))
+                        .map(|p| {
+                            format!(
+                                "\trestricted({}){}",
+                                p.workspace,
+                                if p.sandbox { " sandbox" } else { "" }
+                            )
+                        })
                         .unwrap_or_default();
                     println!("{n}\t{}{flag}{scope}{exp}", e.created);
                 }
@@ -3655,7 +3678,14 @@ fn print_info(name: &str, v: &Value) {
             v["upload"],
             v["download"]
         );
-        println!("Host queries, proxy, forwarding, desktop and admin denied. Commands are not sandboxed.");
+        if v["sandbox"] == true {
+            println!(
+                "Linux sandbox required. Network: {}. Project mounted at /work.",
+                v["sandbox_network"].as_str().unwrap_or("unknown")
+            );
+        } else {
+            println!("Host queries, proxy, forwarding, desktop and admin denied. Commands are not sandboxed.");
+        }
         return;
     }
     println!(

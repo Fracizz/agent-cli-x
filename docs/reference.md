@@ -353,6 +353,34 @@ Use `agent-cli-x token add reviewer --profile review`. The token stores a snapsh
 
 **Limits.** Command matching is heuristic. It can miss dynamically generated commands and programs on disk or reject harmless text. Shell commands can access other paths with the service user's permissions. Logs, output and project files may reveal dates or host details. Use this mode only with trusted callers. It provides no OS sandbox, egress isolation or data loss prevention.
 
+**Linux deployment and diagnostics.** Ordinary `--restricted` commands keep the service account's HOME, PATH, tool and configuration paths for Git, Python and user-installed sshctl. They start with a clean environment and omit arbitrary service secrets, agent state variables and the SSH agent socket. Both restricted and sandboxed commands inherit the service's TZ and TZDIR settings. When TZ is unset they use the system time zone. The sandbox makes /etc/localtime available read-only when present. Custom zone files outside the sandbox mounts remain inaccessible. Check dependencies on custom environment variables before updating. Local `--env TZ` and `TZDIR` overrides are refused. To inspect a downstream machine, quote the payload for that machine, e.g. `"$sshctl" exec target -- 'date; hostname'`. Local substitutions and subsequent local commands remain subject to checks. Programs still see real time. Application output and downstream timestamps are preserved for diagnosis.
+
+### Linux command sandbox
+
+Choose `--sandbox` for a dedicated build workspace. It includes restricted checks. It requires Linux, /usr/bin/bwrap with user namespaces and `--disable-userns`, and permission to change to a separate, non-root UID and GID. Do not elevate an existing service to make this work. Use a dedicated project directory with trusted parent directories. Grant the worker traversal and the required project permissions, including for files created by the service. Keep credentials, sensitive files, sockets and unrelated mounts outside the project and system tool directories.
+
+For an existing workspace named `proj`, append this to the owner's config.toml. Replace both sample IDs with dedicated local IDs. Choose `none` for a private network namespace or `inherit` for the service's network access, including loopback. Optional limits apply to CPU seconds and virtual address space **per process**. Use cgroups for aggregate quotas.
+
+```toml
+[policy.sandboxes.proj]
+uid = 12001
+gid = 12001
+network = "none"
+# cpu_seconds = 300
+# address_space_mb = 4096
+```
+
+Update both the local CLI and the running service. Run `agent-cli-x serve --check`, restart the service to load the policy and smoke-test a fresh token before sharing. Use one of these commands to issue or change a token.
+
+```bash
+agent-cli-x token add worker --sandbox --workspace proj
+agent-cli-x token set worker --sandbox --workspace proj
+```
+
+A restricted profile may also set `sandbox = true`. The token records the sandbox requirement. The server reads the workspace policy at startup. Missing policy, configuration fallback or launcher failure prevents sandbox execution. A running job keeps its original settings. Check `info B` for the required mode and verify detached jobs with `job logs B ID --follow`.
+
+Each sh/bash command gets the project at `/work`, a fresh HOME and /tmp, private PID, IPC and UTS namespaces, read-only system tools, no capabilities and no new privileges. It receives no personal Git or sshctl configuration. Extra environment keys are limited to CI, NODE_ENV, RUST_LOG, CARGO_TERM_COLOR and PYTHONDONTWRITEBYTECODE. File APIs retain their original service identity and path checks. Shell programs can access everything their worker account can access inside the mounted project, including files excluded by API rules. Use only workspaces whose contents are safe for that worker.
+
 ### One-way access
 
 Access is per direction: A can call B only with a token B issued. B never calls back on its own, so if A issues no token to B, B cannot call A directly.
@@ -441,7 +469,7 @@ Intended for machines you own on a trusted network.
 - Access requires a token: the `default` one from `config.toml`, or a per-caller token from `token add`. Tokens are compared in constant time, and failures are delayed and audited.
 - Rollback re-resolves recorded paths before checking permissions and again before applying each entry, rejecting directory symlinks that would leave the workspace.
 - File operations are confined to workspaces: canonicalized paths, no `..`, no absolute paths, no symlink/junction escapes, deny-list checked on every ancestor. The agent-cli-x data folder is always denied.
-- Path permissions are enforced per operation: `ls`/`find`/`read`/`grep`/`get` and the `exec` working directory need `r`; `write`/`put` need `c` for new files and `u` for existing ones; `edit` needs `u`; `rm` needs `d` on **every** entry it would remove (otherwise nothing is deleted); `rollback` checks the action it performs (restore = `u`, re-create = `c`, remove = `d`). **A shell command itself cannot be sandboxed**: `exec "cat secrets/x"` or `exec "rm x"` still works, and if `serve` runs as root/Administrator so can `exec "npm install -g …"` into a read-only `/usr`. `info` prints the exec user and whether it is elevated so callers can see this. For hard isolation, run `serve` as a dedicated low-privilege OS user and protect directories with file-system permissions.
+- Path permissions are enforced per operation: `ls`/`find`/`read`/`grep`/`get` and the `exec` working directory need `r`; `write`/`put` need `c` for new files and `u` for existing ones; `edit` needs `u`; `rm` needs `d` on **every** entry it would remove (otherwise nothing is deleted); `rollback` checks the action it performs (restore = `u`, re-create = `c`, remove = `d`). **Path rules apply only to file operations and the initial directory.** With ordinary service-user execution, `exec "cat secrets/x"` or `exec "rm x"` still works, and if `serve` runs as root/Administrator so can `exec "npm install -g …"` into a read-only `/usr`. `info` prints the exec user and whether it is elevated so callers can see this. Protect directories with OS permissions. See [Linux command sandbox](#linux-command-sandbox) for additional execution controls.
 - `init` writes OS-specific presets, which you are free to edit:
   - Windows: `C:/` read-only, `C:/Windows/System32/config` denied; commands such as `rd /s /q c:\`, `Remove-Item -Recurse -Force C:\Windows`, `format c:`, `diskpart`, `bcdedit` blocked. **If your workspaces live on `C:`, add a more specific `[[policy.paths]]` rule for them (e.g. `allow = "rcud"`) to allow writes.**
   - Linux: `/bin`, `/sbin`, `/lib*`, `/usr`, `/etc`, `/boot`, `/var/lib`, `/proc`, `/sys`, `/dev` read-only; `/etc/shadow`, `/etc/gshadow`, `/etc/sudoers*`, `/root/.ssh` denied; `rm -rf /etc` (and other system dirs), `--no-preserve-root`, `mkfs`, `reboot` etc. blocked.

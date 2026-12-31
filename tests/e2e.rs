@@ -4375,3 +4375,294 @@ fn restricted_project_token() {
     ok(s, &["token", "remove", "guest"]);
     wait_code(c, &["info", "guest"], 101);
 }
+
+#[cfg(target_os = "linux")]
+fn pair_project(env: &Env, mode: &str) {
+    let token = json_of(&run(
+        &env.server_home,
+        &[
+            "token",
+            "add",
+            "worker",
+            mode,
+            "--workspace",
+            "proj",
+            "--json",
+        ],
+    ));
+    let pair = run(
+        &env.client_home,
+        &[
+            "peer",
+            "add",
+            "worker",
+            &env.listen,
+            "--token",
+            token["token"].as_str().unwrap(),
+            "--fingerprint",
+            &env.fp,
+        ],
+    );
+    assert!(pair.status.success(), "{}", text(&pair));
+}
+
+#[cfg(target_os = "linux")]
+fn check_project_jobs(env: &Env, cmd: &str) {
+    let c = &env.client_home;
+    let o = run(c, &["exec", "worker", "--cwd", "proj:src", cmd]);
+    assert!(
+        o.status.success() && text(&o).contains("workflow-ok"),
+        "{}",
+        text(&o)
+    );
+    let job = json_of(&run(
+        c,
+        &[
+            "exec", "worker", "--detach", "--cwd", "proj:src", "--json", cmd,
+        ],
+    ));
+    let logs = run(
+        c,
+        &[
+            "job",
+            "logs",
+            "worker",
+            job["job_id"].as_str().unwrap(),
+            "--follow",
+        ],
+    );
+    assert!(
+        logs.status.success() && text(&logs).contains("workflow-ok"),
+        "{}",
+        text(&logs)
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn restricted_linux_development_environment() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = setup_full(
+        false,
+        &[],
+        &[
+            ("TZ", "Pacific/Honolulu"),
+            ("TEST_SERVICE_SECRET", "canary"),
+        ],
+    );
+    let (s, c) = (&env.server_home, &env.client_home);
+    let missing = run(
+        s,
+        &["token", "add", "bad", "--sandbox", "--workspace", "proj"],
+    );
+    assert_eq!(missing.status.code(), Some(102), "{}", text(&missing));
+    assert!(!text(&run(s, &["token", "list"])).contains("bad"));
+    pair_project(&env, "--restricted");
+    fs::write(
+        env.ws.join("src/update_env.py"),
+        r#"import os, sys, time
+assert sys.argv[1:] == ['submit','prod','--wait']
+assert os.getenv('TZ') == 'Pacific/Honolulu' and os.getenv('HOME') and os.getenv('PATH')
+assert time.strftime('%z', time.localtime(1704067200)) == '-1000'
+assert not any(os.getenv(k) for k in ['AGENT_CLI_X_HOME','TEST_SERVICE_SECRET','HTTPS_PROXY'])
+print('workflow-ok')"#,
+    )
+    .unwrap();
+    check_project_jobs(&env, "python3 update_env.py submit prod --wait");
+    let stub = env.ws.join("src/sshctl");
+    fs::write(&stub, "#!/bin/sh\ntest \"$4\" = 'date; hostname; docker logs --timestamps web' && echo workflow-ok\n").unwrap();
+    fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+    check_project_jobs(
+        &env,
+        r#"sshctl=./sshctl; "$sshctl" exec target -- 'date; hostname; docker logs --timestamps web'"#,
+    );
+    for name in ["TZ", "TZDIR"] {
+        let denied = run(
+            c,
+            &[
+                "exec",
+                "worker",
+                "--env",
+                &format!("{name}=foo"),
+                "echo test",
+            ],
+        );
+        assert_eq!(denied.status.code(), Some(102), "{}", text(&denied));
+    }
+    let normal = run(
+        c,
+        &[
+            "exec",
+            "b",
+            r#"test "$TEST_SERVICE_SECRET" = canary && test "$TZ" = Pacific/Honolulu"#,
+        ],
+    );
+    assert!(normal.status.success(), "{}", text(&normal));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires Linux root, /usr/bin/bwrap, user namespaces and a traversable temporary parent"]
+fn linux_sandbox_project() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = setup_full(false, &[("[policy]", "[policy.sandboxes.proj]\nuid = 61004\ngid = 61004\nnetwork = 'none'\ncpu_seconds = 20\naddress_space_mb = 512\n[policy]")], &[("TEST_SERVICE_SECRET","canary"), ("TZ","America/Los_Angeles"), ("TZDIR","/usr/share/zoneinfo")]);
+    let (s, c) = (&env.server_home, &env.client_home);
+    fs::set_permissions(env.ws.parent().unwrap(), fs::Permissions::from_mode(0o711)).unwrap();
+    std::os::unix::fs::chown(env.ws.join("src"), Some(61004), Some(61004)).unwrap();
+    pair_project(&env, "--sandbox");
+    let info = json_of(&run(c, &["info", "worker", "--json"]));
+    assert_eq!(info["sandbox"], true);
+    assert_eq!(info["sandbox_network"], "none");
+    assert!(fs::read_to_string(s.join("tokens.toml"))
+        .unwrap()
+        .contains("sandbox:"));
+    fs::write(
+        env.ws.join("src/check.py"),
+        format!(
+            r#"import os, resource, pathlib, time
+P = pathlib.Path
+assert os.getcwd() == '/work/src'
+assert os.getuid() == os.getgid() == 61004 and not os.getgroups()
+assert not os.getenv('AGENT_CLI_X_HOME') and not os.getenv('TEST_SERVICE_SECRET')
+assert os.getenv('TZ') == 'America/Los_Angeles'
+assert os.getenv('TZDIR') == '/usr/share/zoneinfo'
+assert [time.strftime('%z', time.localtime(t)) for t in (1704067200, 1719792000)] == ['-0800', '-0700']
+assert resource.getrlimit(resource.RLIMIT_CPU)[1] == 20
+assert resource.getrlimit(resource.RLIMIT_AS)[1] == 512 * 1024**2
+assert not P('/root').exists() and not os.access('/etc/localtime', os.W_OK)
+assert not P({:?}).exists()
+assert 'NoNewPrivs:\t1' in P('/proc/self/status').read_text()
+assert 'CapEff:\t0000000000000000' in P('/proc/self/status').read_text()
+assert not os.access('/', os.W_OK) and not os.access('/usr', os.W_OK)
+assert all('lo:' in line for line in P('/proc/net/dev').read_text().splitlines()[2:])
+for f in [P.home()/'private', P('/tmp/private')]:
+    assert not f.exists()
+    f.write_text('temporary')
+P('built.txt').write_text('ok')
+print('workflow-ok')"#,
+            s.join("config.toml")
+        ),
+    )
+    .unwrap();
+    check_project_jobs(&env, "python3 check.py");
+    assert_eq!(
+        fs::read_to_string(env.ws.join("src/built.txt")).unwrap(),
+        "ok"
+    );
+    for args in [["--env", "LD_PRELOAD=invalid"], ["--shell", "pwsh"]] {
+        let o = run(c, &["exec", "worker", args[0], args[1], "echo no"]);
+        assert_eq!(o.status.code(), Some(102), "{}", text(&o));
+    }
+    let o = run(
+        c,
+        &[
+            "exec",
+            "worker",
+            "--shell",
+            "bash",
+            "--stdin",
+            env.ws.join("src/main.rs").to_str().unwrap(),
+            "cat",
+        ],
+    );
+    assert!(
+        o.status.success() && text(&o).contains("fn main"),
+        "{}",
+        text(&o)
+    );
+    let o = run(
+        s,
+        &[
+            "token",
+            "set",
+            "worker",
+            "--restricted",
+            "--workspace",
+            "proj",
+        ],
+    );
+    assert!(o.status.success(), "{}", text(&o));
+    let o = run(
+        s,
+        &["token", "set", "worker", "--sandbox", "--workspace", "proj"],
+    );
+    assert!(o.status.success(), "{}", text(&o));
+    let o = run(
+        c,
+        &["exec", "worker", "--cwd", "proj:src", "python3 check.py"],
+    );
+    assert!(o.status.success(), "{}", text(&o));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires Linux root, /usr/bin/bwrap, user namespaces and a traversable temporary parent"]
+fn linux_sandbox_inherit_and_failed_launch() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = setup_options(
+        false,
+        &[(
+            "[policy]",
+            "[policy.sandboxes.proj]\nuid = 61005\ngid = 61005\nnetwork = 'inherit'\n[policy]",
+        )],
+    );
+    fs::set_permissions(env.ws.parent().unwrap(), fs::Permissions::from_mode(0o711)).unwrap();
+    pair_project(&env, "--sandbox");
+    let c = &env.client_home;
+    if std::env::var_os("TZ").is_none() {
+        // Compare fixed instants with the service's system time zone, without
+        // assuming the test machine uses a particular zone or observes DST.
+        let reference = Command::new("python3")
+            .args(["-c", "import time; print([time.strftime('%z', time.localtime(t)) for t in (1704067200, 1719792000)])"])
+            .output().unwrap();
+        assert!(reference.status.success());
+        let offsets = String::from_utf8(reference.stdout).unwrap();
+        fs::write(
+            env.ws.join("src/clock.py"),
+            format!(
+                r#"import os, time
+assert 'TZ' not in os.environ
+assert os.path.isfile('/etc/localtime') == {}
+assert [time.strftime('%z', time.localtime(t)) for t in (1704067200, 1719792000)] == {}
+print('workflow-ok')"#,
+                if Path::new("/etc/localtime").is_file() {
+                    "True"
+                } else {
+                    "False"
+                },
+                offsets.trim()
+            ),
+        )
+        .unwrap();
+        check_project_jobs(&env, "python3 clock.py");
+    }
+    let net = fs::read_link("/proc/self/ns/net").unwrap();
+    let o = run(c, &["exec", "worker", "readlink /proc/self/ns/net"]);
+    assert!(o.status.success(), "{}", text(&o));
+    assert_eq!(
+        String::from_utf8_lossy(&o.stdout).trim(),
+        net.to_str().unwrap()
+    );
+    // Block the configured worker's access to the workspace. The service UID
+    // would be able to create this marker if it fell back to direct execution.
+    fs::set_permissions(env.ws.parent().unwrap(), fs::Permissions::from_mode(0o700)).unwrap();
+    let cmd = "touch unexpected-fallback";
+    let o = run(c, &["exec", "worker", cmd]);
+    assert!(!o.status.success(), "{}", text(&o));
+    let job = run(c, &["exec", "worker", "--detach", "--json", cmd]);
+    if job.status.success() {
+        let job = json_of(&job);
+        let logs = run(
+            c,
+            &[
+                "job",
+                "logs",
+                "worker",
+                job["job_id"].as_str().unwrap(),
+                "--follow",
+            ],
+        );
+        assert!(!logs.status.success(), "{}", text(&logs));
+    }
+    assert!(!env.ws.join("unexpected-fallback").exists());
+}

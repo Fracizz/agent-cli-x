@@ -146,7 +146,9 @@ pub fn start(ctx: &Ctx, body: Value) -> Result<Value> {
         let spec = json!({
             "id": id,
             "cmd": p.cmd,
-            "shell": p.shell.name(),
+            // Older runners must reject this shell rather than ignore the sandbox.
+            "shell": if p.execution.sandboxed() { format!("sandbox:{}", p.shell.name()) } else { p.shell.name().to_owned() },
+            "execution": p.execution,
             "cwd": p.cwd.to_string_lossy(),
             "env": p.env,
             "prelude": p.prelude,
@@ -246,6 +248,7 @@ fn wait_started(dir: &Path) -> Result<()> {
 
 #[derive(Deserialize)]
 struct Spec {
+    execution: exec::Execution,
     cmd: String,
     shell: String,
     cwd: PathBuf,
@@ -286,18 +289,18 @@ pub fn run(dir: &Path) -> Result<i32> {
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .ok_or_else(|| fail("invalid spec.json".into()))?;
-    let shell = Shell::parse(Some(&spec.shell)).map_err(|e| fail(e.message))?;
-    let mut command =
-        platform::build_command(shell, &spec.cmd, &spec.prelude).map_err(|e| fail(e.message))?;
-    command
-        .current_dir(&spec.cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    exec::apply_base_env(&mut command);
-    for (k, v) in &spec.env {
-        command.env(k, v);
-    }
+    let name = if spec.execution.sandboxed() {
+        spec.shell
+            .strip_prefix("sandbox:")
+            .ok_or_else(|| fail("invalid sandbox job".into()))?
+    } else {
+        &spec.shell
+    };
+    let shell = Shell::parse(Some(name)).map_err(|e| fail(e.message))?;
+    let mut command = spec
+        .execution
+        .command(shell, &spec.cmd, &spec.prelude, &spec.cwd, &spec.env)
+        .map_err(|e| fail(e.message))?;
     let mut log = OpenOptions::new()
         .append(true)
         .open(dir.join(LOG))
@@ -422,7 +425,7 @@ pub fn run(dir: &Path) -> Result<i32> {
         &spec.caller,
         "job_end",
         outcome == "exited" && code == 0,
-        json!({"id": spec.id, "status": outcome, "code": code}),
+        json!({"id": spec.id, "status": outcome, "code": code, "sandbox": spec.execution.sandboxed(), "ms": m["ms"]}),
     );
     // 结果写完再释放锁：serve 看到锁释放时 meta 已是最终状态
     drop(lock);

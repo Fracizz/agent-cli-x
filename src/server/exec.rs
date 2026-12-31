@@ -5,7 +5,7 @@ use crate::decode::StreamDecoder;
 use crate::error::{AppError, Result};
 use crate::http;
 use crate::platform::{self, KillHandle, Shell};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -70,7 +70,152 @@ pub fn denied_command(cmd: &str, rules: &[String]) -> Option<String> {
     None
 }
 
+/// This plan comes only from the authenticated server, never from ExecReq.
+/// Serialize it for the job runner so both execution paths use identical rules.
+#[derive(Serialize, Deserialize)]
+pub(super) enum Execution {
+    Normal,
+    Restricted,
+    Sandbox(super::sandbox::Sandbox),
+}
+
+impl Execution {
+    fn resolve(ctx: &Ctx, root: &std::path::Path) -> Result<Self> {
+        let Some(p) = &ctx.restricted else {
+            return Ok(Self::Normal);
+        };
+        if !p.sandbox {
+            return Ok(Self::Restricted);
+        }
+        let policy = ctx
+            .st
+            .cfg
+            .policy
+            .sandboxes
+            .get(&p.workspace)
+            .ok_or_else(|| AppError::denied("sandbox policy missing"))?;
+        Ok(Self::Sandbox(super::sandbox::Sandbox {
+            root: root.to_owned(),
+            policy: policy.clone(),
+        }))
+    }
+
+    pub fn sandboxed(&self) -> bool {
+        matches!(self, Self::Sandbox(_))
+    }
+
+    fn clean_env(&self) -> bool {
+        cfg!(target_os = "linux") && !matches!(self, Self::Normal)
+    }
+
+    pub fn command(
+        &self,
+        shell: Shell,
+        cmd: &str,
+        prelude: &str,
+        cwd: &std::path::Path,
+        env: &BTreeMap<String, String>,
+    ) -> Result<Command> {
+        let mut command = match self {
+            Self::Sandbox(sandbox) => sandbox.command(shell, cmd, cwd)?,
+            _ => {
+                let mut c = platform::build_command(shell, cmd, prelude, self.clean_env())?;
+                c.current_dir(cwd);
+                c
+            }
+        };
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        apply_base_env(&mut command);
+        command.envs(env);
+        Ok(command)
+    }
+
+    fn environment(
+        &self,
+        ctx: &Ctx,
+        extra: BTreeMap<String, String>,
+    ) -> Result<BTreeMap<String, String>> {
+        let mut env = if self.sandboxed() {
+            if extra.keys().any(|k| {
+                !matches!(
+                    k.as_str(),
+                    "CI" | "NODE_ENV" | "RUST_LOG" | "CARGO_TERM_COLOR" | "PYTHONDONTWRITEBYTECODE"
+                )
+            }) {
+                return Err(AppError::denied("sandbox: unsupported build variable"));
+            }
+            BTreeMap::from([
+                ("HOME".into(), "/home/dev".into()),
+                ("TMPDIR".into(), "/tmp".into()),
+                ("PATH".into(), "/usr/local/bin:/usr/bin:/bin".into()),
+                ("USER".into(), "dev".into()),
+                ("LOGNAME".into(), "dev".into()),
+            ])
+        } else if self.clean_env() {
+            // Keep tool discovery and the owner's normal Git/sshctl locations.
+            // Never copy the entire login or service environment into a job.
+            let login = ctx.st.execenv.vars();
+            let mut vars = BTreeMap::new();
+            for k in [
+                "PATH",
+                "HOME",
+                "CARGO_HOME",
+                "RUSTUP_HOME",
+                "GOPATH",
+                "GOROOT",
+                "JAVA_HOME",
+                "PNPM_HOME",
+                "VIRTUAL_ENV",
+                "SSHCTL_CONFIG",
+                "XDG_CONFIG_HOME",
+                "CODEX_HOME",
+                "TMPDIR",
+                "SSL_CERT_FILE",
+                "SSL_CERT_DIR",
+            ] {
+                if let Some(value) = login.get(k).cloned().or_else(|| std::env::var(k).ok()) {
+                    vars.insert(k.to_owned(), value);
+                }
+            }
+            vars
+        } else {
+            ctx.st.execenv.vars()
+        };
+        env.extend(extra);
+        if self.clean_env() {
+            env.insert("LANG".into(), "C.UTF-8".into());
+            // Preserve the service's time zone for builds, logs and scheduled work.
+            // An unset TZ selects /etc/localtime. An empty TZ has different semantics.
+            for key in ["TZ", "TZDIR"] {
+                if let Ok(value) = std::env::var(key) {
+                    env.insert(key.to_owned(), value);
+                }
+            }
+        }
+        if ctx.restricted.is_some() {
+            for key in ["http_proxy", "https_proxy", "all_proxy"] {
+                env.insert(key.to_owned(), String::new());
+                env.insert(key.to_ascii_uppercase(), String::new());
+            }
+        }
+        env.retain(|k, _| !k.eq_ignore_ascii_case(crate::config::NO_RELAY_ENV));
+        if ctx.no_relay {
+            let caller = if ctx.restricted.is_some() {
+                "restricted"
+            } else {
+                &ctx.caller
+            };
+            env.insert(crate::config::NO_RELAY_ENV.to_string(), caller.to_owned());
+        }
+        Ok(env)
+    }
+}
+
 pub(super) struct Prepared {
+    pub execution: Execution,
     pub cmd: String,
     pub cwd_display: String,
     pub shell: Shell,
@@ -112,6 +257,9 @@ pub(super) fn spawn(ctx: &Ctx, p: &mut Prepared) -> std::io::Result<(Child, bool
             });
         }
         return Ok((child, false));
+    }
+    if p.execution.clean_env() || p.execution.sandboxed() {
+        return p.command.spawn().map(|c| (c, false));
     }
     if let Some(mut child) = ctx.st.warm.take(p.shell) {
         let payload = platform::warm_payload(&p.cwd, &p.env, &p.cmd, &p.prelude);
@@ -187,6 +335,15 @@ pub(super) fn prepare(
     };
     if ctx.restricted.is_some() {
         super::restricted::command(&req.cmd, stdin.as_deref(), shell)?;
+        if req
+            .env
+            .keys()
+            .any(|key| matches!(key.to_ascii_uppercase().as_str(), "TZ" | "TZDIR"))
+        {
+            return Err(AppError::denied(
+                "restricted token: time zone override denied",
+            ));
+        }
         if req.env.keys().any(|k| {
             matches!(
                 k.to_ascii_lowercase().as_str(),
@@ -203,33 +360,11 @@ pub(super) fn prepare(
     } else {
         String::new()
     };
-    let mut command = platform::build_command(shell, &req.cmd, &prelude)?;
-    command
-        .current_dir(&cwd.abs)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    apply_base_env(&mut command);
-    // 登录环境 / 新增 PATH / POSIX 工具在前，用户 --env 可以覆盖
-    let mut env = ctx.st.execenv.vars();
-    env.extend(req.env);
-    if ctx.restricted.is_some() {
-        // Use the shared environment for cold, prewarmed and detached commands.
-        // Leave the service process and unrelated callers untouched.
-        for key in ["http_proxy", "https_proxy", "all_proxy"] {
-            env.insert(key.to_owned(), String::new());
-            env.insert(key.to_ascii_uppercase(), String::new());
-        }
-    }
-    // 禁止借道的调用方：放在用户 --env 之后，不能被覆盖或清空；同时进入预热 shell 的载荷
-    env.retain(|k, _| !k.eq_ignore_ascii_case(crate::config::NO_RELAY_ENV));
-    if ctx.no_relay {
-        env.insert(crate::config::NO_RELAY_ENV.to_string(), ctx.caller.clone());
-    }
-    for (k, v) in &env {
-        command.env(k, v);
-    }
+    let execution = Execution::resolve(ctx, &cwd.root)?;
+    let env = execution.environment(ctx, req.env)?;
+    let command = execution.command(shell, &req.cmd, &prelude, &cwd.abs, &env)?;
     Ok(Prepared {
+        execution,
         cmd: req.cmd,
         cwd_display: cwd.display(),
         shell,
@@ -424,7 +559,7 @@ pub fn run<W: Write>(ctx: &Ctx, body: Value, w: &mut W) {
         &ctx.ip, &ctx.caller,
         "exec",
         !timed_out && code == 0,
-        json!({"cmd": ctx.audit_command(&p.cmd), "cwd": p.cwd_display, "shell": p.shell.name(), "code": code, "ms": ms, "timed_out": timed_out, "client_gone": client_gone, "warm": warm}),
+        json!({"cmd": ctx.audit_command(&p.cmd), "cwd": p.cwd_display, "shell": p.shell.name(), "code": code, "ms": ms, "timed_out": timed_out, "client_gone": client_gone, "warm": warm, "sandbox": p.execution.sandboxed()}),
     );
 }
 
