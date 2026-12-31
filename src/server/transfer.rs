@@ -88,6 +88,7 @@ pub fn put<S: Read + Write>(ctx: &Ctx, len: Option<u64>, conn: &mut BufReader<S>
     match res {
         Ok(mut v) => {
             v["op_id"] = json!(op_id);
+            ctx.recovery_hint(&mut v);
             ctx.st
                 .audit
                 .log(&ctx.ip, &ctx.caller, "put", true, v.clone());
@@ -95,8 +96,13 @@ pub fn put<S: Read + Write>(ctx: &Ctx, len: Option<u64>, conn: &mut BufReader<S>
         }
         Err(mut e) => {
             if let Some(id) = &op_id {
-                e.message
-                    .push_str(&format!(" (written part can be undone with rollback {id})"));
+                if ctx.restricted.is_some() {
+                    e.message
+                        .push_str(&format!(" (partial write, owner can recover op_id={id})"));
+                } else {
+                    e.message
+                        .push_str(&format!(" (written part can be undone with rollback {id})"));
+                }
             }
             ctx.st.audit.log(
                 &ctx.ip,

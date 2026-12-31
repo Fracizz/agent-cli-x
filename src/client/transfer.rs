@@ -736,6 +736,9 @@ pub fn sync(client: &Client, local: &Path, dest: &str, o: &SyncOpts) -> Result<V
                 v["deleted"] = r["deleted"].clone();
             }
             v["op_id"] = r["op_id"].clone();
+            if r["can_rollback"] == false {
+                v["can_rollback"] = json!(false);
+            }
         }
     }
     save_state(&state_file, &client.name, dest, &scan.root, &new_base);
@@ -798,6 +801,9 @@ fn legacy_push(
         v["deleted"] = r["deleted"].clone();
     }
     v["op_id"] = r["op_id"].clone();
+    if r["can_rollback"] == false {
+        v["can_rollback"] = json!(false);
+    }
     Ok(v)
 }
 

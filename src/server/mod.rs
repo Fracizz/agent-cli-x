@@ -101,6 +101,12 @@ pub struct Ctx {
 }
 
 impl Ctx {
+    fn recovery_hint(&self, v: &mut Value) {
+        if self.restricted.is_some() && v["op_id"].is_string() {
+            v["can_rollback"] = json!(false);
+        }
+    }
+
     fn operation_id(&self) -> String {
         if self.restricted.is_some() {
             util::random_hex(12)
@@ -666,7 +672,10 @@ fn dispatch(ctx: Ctx, req: http::Request, conn: &mut Conn) {
         _ => e,
     });
     let _ = match result {
-        Ok(v) => http::write_json(w, 200, &v),
+        Ok(mut v) => {
+            ctx.recovery_hint(&mut v);
+            http::write_json(w, 200, &v)
+        }
         Err(e) => http::write_error(w, &e),
     };
 }

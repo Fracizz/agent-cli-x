@@ -45,7 +45,7 @@ func deviceStatus(m Machine) string {
 
 func deviceUpgradeAvailable(m Machine, local string) bool {
 	cmp, ok := compareVersions(m.Version, local)
-	return m.State == "online" && ok && cmp < 0
+	return m.RestrictedWorkspace == "" && m.State == "online" && ok && cmp < 0
 }
 
 func deviceLabels(m Machine) (name, detail string) {
@@ -56,6 +56,9 @@ func deviceLabels(m Machine) (name, detail string) {
 	alias := host
 	if strings.Contains(host, ":") {
 		alias = "ip6-" + strings.NewReplacer(":", "-", "%", "-").Replace(host)
+	}
+	if m.RestrictedWorkspace != "" {
+		return m.Name, T("受限工作区 %s", m.RestrictedWorkspace)
 	}
 	if m.Name == alias {
 		return host, cmp.Or(m.Hostname, m.NodeName, m.Addr)
@@ -690,7 +693,7 @@ func (s *nativeApp) deviceMenu(c *ui.Context, menu *ui.Menu, m Machine, r Relati
 		s.upgradeDevice(m)
 	}
 	if m.State == "online" {
-		if menu.Item(T("重启服务")).Chosen() {
+		if m.RestrictedWorkspace == "" && menu.Item(T("重启服务")).Chosen() {
 			s.restartDevice(m.Name)
 		}
 		if r.Kind == relationOut && menu.Item(T("邀请它访问本机")).Chosen() {
@@ -857,6 +860,9 @@ func (s *nativeApp) machineDrawer(name string) {
 			address += " · " + T("经 Hub 中继")
 		}
 		field(T("地址"), address)
+		if m.RestrictedWorkspace != "" {
+			field(T("受限模式"), m.RestrictedWorkspace)
+		}
 		field(T("主机"), cmp.Or(str(info["hostname"]), m.Hostname, m.NodeName))
 		field(T("系统"), strings.TrimSpace(deviceOS(m)+" "+m.Arch))
 		field(T("版本"), m.Version)
@@ -910,7 +916,9 @@ func (s *nativeApp) machineDrawer(name string) {
 				if deviceUpgradeAvailable(m, s.overview.CLIVersion) {
 					s.btn(c, "upgrade-device", T("升级到 %s", s.overview.CLIVersion), "primary", func() { s.upgradeDevice(m) })
 				}
-				s.btn(c, "restart-device", T("重启服务"), "", func() { s.restartDevice(name) })
+				if m.RestrictedWorkspace == "" {
+					s.btn(c, "restart-device", T("重启服务"), "", func() { s.restartDevice(name) })
+				}
 			}
 			s.btn(c, "remove-device", T("移除"), "danger", func() { s.removeDevice(name) })
 		})

@@ -177,3 +177,24 @@ func TestNativeVerifySwitch(t *testing.T) {
 		t.Fatal("switch did not update")
 	}
 }
+
+func TestRestrictedPreviewAndDevice(t *testing.T) {
+	if restrictedPreview(nil) != "" {
+		t.Fatal("unrestricted preview")
+	}
+	result := map[string]any{"restricted": map[string]any{"workspace": "work", "upload": true, "download": false}}
+	if restrictedPreview(result) != T("受限工作区 %s · 上传%s · 批量下载%s", "work", T("允许"), T("禁止")) {
+		t.Fatal("unexpected restricted preview")
+	}
+	monitor := newMonitor(nil)
+	monitor.machines["demo"] = &Machine{Name: "demo", NodeName: "old", Hostname: "old"}
+	m, _, _ := monitor.apply("demo", []byte(`{"version":"0.0.38","restricted":true,"default_workspace":"work"}`), nil)
+	_, label := deviceLabels(m)
+	if label != T("受限工作区 %s", "work") || m.Hostname != "" || m.NodeName != "" || deviceUpgradeAvailable(m, "0.0.39") {
+		t.Fatal("restricted device should show workspace and no upgrade")
+	}
+	m, _, _ = monitor.apply("demo", []byte(`{"version":"0.0.38","default_workspace":"work","node_name":"normal"}`), nil)
+	if m.RestrictedWorkspace != "" || !deviceUpgradeAvailable(m, "0.0.39") {
+		t.Fatal("restriction remained after refresh")
+	}
+}

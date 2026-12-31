@@ -2,6 +2,13 @@
 
 Chinese version: [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md). Every release needs an entry in both files; the release workflow combines them into bilingual release notes.
 
+## 0.0.40
+
+- Restricted tokens catch more host time queries, including JavaScript `Date()` and Python `time.asctime()`. Source searches, fixed date conversions and common downstream commands trigger fewer false alarms. Local shell expansions still receive checks. Restricted mode remains opt-in and does not sandbox commands.
+- `peer list` and the Windows desktop show the restricted workspace. Refresh with `info` after permission changes to clear cached host details. Restricted invitations use a random alias and show the owner the local path and bulk transfer permissions.
+- Restricted file operations keep the operation ID for owner recovery and no longer suggest unavailable rollback or purge commands. The desktop hides unavailable upgrade and restart actions.
+- The bundled agent guide now requires explicit user intent to use agent-cli-x.
+
 ## 0.0.39
 
 - The CLI and Windows desktop can join Hubs over secure WebSockets (`wss://`). Use `hub join` with the Hub join key, or paste the invitation into the desktop app.

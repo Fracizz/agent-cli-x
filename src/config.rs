@@ -673,6 +673,9 @@ pub struct Peer {
     /// Windows 对端 POSIX 工具的用法（path / full），没有时为空。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub posix: Option<String>,
+    /// Last authenticated restricted workspace, for offline display only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restricted_workspace: Option<String>,
     /// `peer list` 上次尝试补全上面缓存的时间（Unix 秒）。补不全（离线或对端太旧）时
     /// 一段时间内不再重试，避免每次 `peer list` 都卡在连接超时上。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -694,6 +697,20 @@ impl Peer {
     /// info 中缺失的字段（如旧版本对端）保留原值，不会被清空。
     pub fn absorb_info(&mut self, info: &serde_json::Value) -> bool {
         let mut changed = false;
+        let restricted = info["restricted"] == true;
+        if restricted || info["node_name"].is_string() || info["restricted"] == false {
+            let workspace =
+                restricted.then(|| info["default_workspace"].as_str().unwrap_or("?").to_owned());
+            if self.restricted_workspace != workspace {
+                self.restricted_workspace = workspace;
+                changed = true;
+            }
+        }
+        if restricted {
+            changed |= self.node_name.take().is_some();
+            changed |= self.node_id.take().is_some();
+            changed |= self.posix.take().is_some();
+        }
         for (slot, key) in [
             (&mut self.node_name, "node_name"),
             (&mut self.node_id, "node_id"),
@@ -701,6 +718,9 @@ impl Peer {
             (&mut self.arch, "arch"),
             (&mut self.shell, "shell"),
         ] {
+            if restricted && matches!(key, "node_name" | "node_id") {
+                continue;
+            }
             if let Some(v) = info[key].as_str() {
                 if slot.as_deref() != Some(v) {
                     *slot = Some(v.to_string());
@@ -709,7 +729,7 @@ impl Peer {
             }
         }
         // 新版本总会带 posix 字段（不适用时为 null），据此也能清除旧值
-        if let Some(p) = info.get("posix") {
+        if let Some(p) = info.get("posix").filter(|_| !restricted) {
             let mode = p["mode"].as_str().map(str::to_string);
             if self.posix != mode {
                 self.posix = mode;

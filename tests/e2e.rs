@@ -4181,6 +4181,13 @@ fn restricted_project_token() {
     ));
     assert_eq!(issued["restricted"]["workspace"], "proj");
     assert!(issued["expires"].is_string());
+    assert_eq!(
+        Path::new(issued["workspace_path"].as_str().unwrap()),
+        env.ws
+    );
+    let invite = issued["pair_command"].as_str().unwrap();
+    assert!(invite.starts_with("agent-cli-x peer add restricted-"));
+    assert!(!invite.contains(issued["workspace_path"].as_str().unwrap()));
     let disk = fs::read_to_string(s.join("tokens.toml")).unwrap();
     assert!(disk.contains("restricted:"));
     let pair = |v: &serde_json::Value| {
@@ -4200,6 +4207,10 @@ fn restricted_project_token() {
         assert!(o.status.success(), "{}", text(&o));
     };
     pair(&issued);
+    let cached = || json_of(&ok(c, &["peer", "list", "guest", "--json"]))[0].clone();
+    assert_eq!(cached()["restricted"], true);
+    assert_eq!(cached()["default_workspace"], "proj");
+    assert!(text(&ok(c, &["peer", "list", "restricted"])).contains("restricted(proj)"));
     let info = json_of(&ok(c, &["info", "guest", "--json"]));
     assert_eq!(info["restricted"], true);
     assert_eq!(info["net_proxy"], false);
@@ -4219,9 +4230,34 @@ fn restricted_project_token() {
     assert!(info["workspaces"][0].get("path").is_none());
     assert!(text(&ok(c, &["info", "guest"])).contains("restricted"));
     ok(c, &["exec", "guest", "echo hello"]);
+    let write = text(&ok(
+        c,
+        &["write", "guest", "sample.txt", "--content", "Get-Date"],
+    ));
+    assert!(write.contains("op_id=") && write.contains("requires owner"));
+    assert!(!write.contains("rollback"));
+    let search = if cfg!(windows) {
+        "Select-String 'Get-Date' sample.txt"
+    } else {
+        "grep 'Get-Date' sample.txt"
+    };
+    assert!(text(&ok(c, &["exec", "guest", search])).contains("Get-Date"));
+    assert!(text(&ok(c, &["exec", "guest", "echo 'date'"])).contains("date"));
+    if cfg!(windows) {
+        deny(&["exec", "guest", "Write-Output (Get-Date)"]);
+        deny(&[
+            "exec",
+            "guest",
+            "Invoke-Command -ComputerName dummy { Get-Date; Get-TimeZone }; Get-Date",
+        ]);
+    } else {
+        deny(&["exec", "guest", "echo \"$(date)\""]);
+    }
     ok(c, &["read", "guest", "src/main.rs"]);
     for cmd in [
         "date",
+        "node -p 'Date()'",
+        "python -c 'import time; print(time.asctime())'",
         "timedatectl",
         "Get-Date",
         "Get-TimeZone",
@@ -4259,6 +4295,8 @@ fn restricted_project_token() {
     deny(&["get", "guest", "src/main.rs", dest]);
     let uploaded = json_of(&ok(c, &["put", "guest", file, "copy.txt", "--json"]));
     assert!(!uploaded["op_id"].as_str().unwrap().contains('-'));
+    assert_eq!(uploaded["can_rollback"], false);
+    deny(&["rollback", "guest", uploaded["op_id"].as_str().unwrap()]);
     deny(&["proxy", "guest", "--", "unused"]);
     deny(&["forward", "guest", "8731", "--", "unused"]);
     for via in ["auto", "proxy", "peer"] {
@@ -4310,6 +4348,10 @@ fn restricted_project_token() {
     deny(&["job", "logs", "guest", id]);
     ok(s, &["token", "set", "guest", "--unrestricted"]);
     wait_code(c, &["read", "guest", "timezone"], 0);
+    ok(c, &["info", "guest"]);
+    assert!(cached()["node_name"].is_string());
+    assert!(cached()["node_id"].is_string());
+    assert!(cached().get("restricted").is_none());
     ok(
         s,
         &[
@@ -4323,4 +4365,12 @@ fn restricted_project_token() {
     );
     wait_code(c, &["read", "guest", "timezone"], 102);
     ok(c, &["read", "b", "timezone"]);
+    ok(c, &["info", "guest"]);
+    let refreshed = cached();
+    assert_eq!(refreshed["restricted"], true);
+    for k in ["node_name", "node_id", "posix"] {
+        assert!(refreshed[k].is_null());
+    }
+    ok(s, &["token", "remove", "guest"]);
+    wait_code(c, &["info", "guest"], 101);
 }

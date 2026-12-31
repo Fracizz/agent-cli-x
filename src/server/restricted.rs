@@ -2,6 +2,7 @@
 //! still run as the service user. This is deliberately not a shell sandbox.
 use crate::config::RestrictedProfile;
 use crate::error::{AppError, Result};
+use crate::platform::Shell;
 use regex::Regex;
 use std::sync::LazyLock;
 
@@ -43,15 +44,16 @@ static CLOCK: LazyLock<Regex> = LazyLock::new(|| {
     |\b(?:get-item(?:property)?|gi|gp)\s+env:tz\b
     |\b(?:cmd|powershell|pwsh|sh|bash|zsh)(?:\.exe)?\s+(?:-\w+\s+)*(?:/c|-c|-command|-lc)\s+date\b
     |\b(?:env:tz|tzselect|tzoffset|epochseconds|epochrealtime)\b
-    |\b(?:gettimeofday|date_default_timezone_get|time)\(\s*\)
+    |\b(?:gettimeofday|date_default_timezone_get|time|utcnow)\(\s*\)
     |\b(?:get-date|get-timezone|tzutil|timedatectl)\b\s*[,}]
     |systemsetup\s+-(?:gettime|getdate|gettimezone)\b
     |(?:\$ (?:env:|\{)? (?:tz|date|time|seconds)\b | %(?:date|time|tz)%)
     |\b(?:datetime(?:offset)?\s*[\].:]+\s*(?:now|utcnow|today)|date\.(?:today|now)|
-       time\.(?:time(?:_ns)?|ctime|localtime|gmtime|strftime|timezone|altzone|daylight|now)|
-       new\s+date\s*\(|intl\.datetimeformat|(?:gettimezoneoffset|astimezone|localtime|gmtime|tzset|ctime|strftime)\s*\(|
+       time\.(?:time(?:_ns)?|asctime|ctime|localtime|gmtime|strftime|timezone|altzone|daylight|now)|
+       date\s*\(\s*\)|intl\.datetimeformat|(?:gettimezoneoffset|astimezone|localtime|gmtime|tzset|ctime|asctime)\s*\(|
        timezone\.getdefault|zoneid\.systemdefault|timezoneinfo\]::local|timezone\]::currenttimezone|zoneddatetime\.now|localdatetime\.now|instant\.now|system\.currenttimemillis|
        systemtime::now|chrono::local|os\.date\s*\(|os\.time\s*\()
+    |\b(?:clock\.systemdefaultzone|offsetdatetime\.now)\b|(?:^|[\s(])strftime\s*\(
     |\b(?:get-ciminstance|get-wmiobject|gwmi|gcim|wmic)\b.*\b(?:win32_operatingsystem|os)\b
     |\bprintf\b.*%\(.*\)t
 "#).unwrap()
@@ -77,42 +79,61 @@ static PROXY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?ix)
     \bagent-cli-x(?:\.exe)?\s+(?:--\S+\s+)*(?:proxy|forward|fetch|token|peer|hub|whoami|doctor|serve|workspace|autostart|firewall|set-port|upgrade|restart|stop)\b
     |(?:^|\s)(?:https?_proxy|all_proxy)\s*=|\s--(?:proxy|socks[45]h?)(?:=|\s)
-    |\bcurl(?:\.exe)?\s+.*?(?-i:-x)\s+|\bssh(?:\.exe)?\s+.*?-[dlr]\s*\d
+    |\bcurl(?:\.exe)?\s+.*?(?-i:-x)\s+
+    |\bssh(?:\.exe)?\s+.*?-(?-i:[DLR])\s*\d
 "#).unwrap()
 });
 
+// Only recognize an exec subcommand after the tool's own options. In
+// particular, an arbitrary argument named "exec" is not a remote boundary.
 static REMOTE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"(?ix)
+    Regex::new(r#"(?ix)
     ^(?:sudo\s+)?(?:[^\s"']*[\\/])?(?:
-        (?:ssh|plink|mosh|sshctl\s+exec)(?:\.exe)?\s+
-        |agent-cli-x(?:\.exe)?\s+(?:--json\s+)?exec\s+
-        |(?:invoke-command|icm)\s+.*?-(?:computername|session|hostname)\s+
-        |(?:kubectl|docker|podman)\s+exec\s+
+        (?:ssh|plink|mosh)(?:\.exe)?\s+
+        |(?:sshctl|agent-cli-x|kubectl|docker|podman)(?:\.exe)?\s+
+          (?: (?:--?[\w-]+=[^\s]+|--(?:json|secure|insecure|debug)|
+              (?:-n|-c|--namespace|--context|--kubeconfig|--config|--host)\s+(?:"[^"]*"|'[^']*'|\S+))\s+ )*
+          (?:compose\s+)?exec\s+
+        |(?:invoke-command|icm)\s+[^{}]*?-(?:computername|session|hostname)\s+
     )
-"#,
-    )
-    .unwrap()
+"#).unwrap()
 });
 
-/// Split shell lists without treating separators in a quoted downstream
-/// command as a new local command. Preserve quotes for the query matchers.
-fn segments(input: &str) -> impl Iterator<Item = &str> {
+// Treat a remote PowerShell script block as one argument, even when it
+// contains pipelines or several statements. Resume local checks after it.
+fn segments(input: &str, shell: Shell) -> impl Iterator<Item = &str> {
     let mut quote = None;
     let mut escaped = false;
+    let mut braces = 0;
+    let mut start = 0;
+    let mut index = 0;
     input
         .split(move |c: char| {
+            let pos = index;
+            index += c.len_utf8();
             if escaped {
                 escaped = false;
-            } else if c == '\\' && quote != Some('\'') {
+            } else if quote != Some('\'')
+                && match shell {
+                    Shell::Sh | Shell::Bash => c == '\\',
+                    Shell::PowerShell | Shell::Pwsh => c == '`',
+                    Shell::Cmd => c == '^',
+                }
+            {
                 escaped = true;
             } else if Some(c) == quote {
                 quote = None;
             } else if quote.is_none() {
-                if matches!(c, '"' | '\'') {
-                    quote = Some(c);
-                } else {
-                    return matches!(c, ';' | '\n' | '|' | '&');
+                match c {
+                    '"' => quote = Some(c),
+                    '\'' if shell != Shell::Cmd => quote = Some(c),
+                    '{' if braces > 0 || remote_block(&input[start..pos]) => braces += 1,
+                    '}' if braces > 0 => braces -= 1,
+                    ';' | '\n' | '|' | '&' if braces == 0 => {
+                        start = index;
+                        return true;
+                    }
+                    _ => {}
                 }
             }
             false
@@ -121,61 +142,205 @@ fn segments(input: &str) -> impl Iterator<Item = &str> {
         .filter(|s| !s.is_empty())
 }
 
+fn remote_block(prefix: &str) -> bool {
+    let s = prefix.trim_start();
+    s.split_whitespace().next().is_some_and(|name| {
+        (name.eq_ignore_ascii_case("invoke-command") || name.eq_ignore_ascii_case("icm"))
+            && REMOTE.is_match(s)
+    })
+}
+
+// Separate literal arguments from expressions expanded on this peer. Single
+// quotes suppress expansion in sh and PowerShell, but not in cmd.exe.
+fn expansions(s: &str, shell: Shell) -> Result<()> {
+    static EXPR: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)\$\([^)]*\)|`[^`]*`|\$\{?(?:env:)?\w+|%\w+%").unwrap());
+    if shell.is_powershell() {
+        static QUOTED: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r#"'[^']*'|"[^"]*""#).unwrap());
+        let unquoted = QUOTED.replace_all(s, "");
+        if unquoted.contains(['(', '[', '{']) {
+            local_query(&unquoted)?;
+        }
+    }
+    let mut quote = None;
+    let mut escaped = false;
+    let mut start = 0;
+    let check = |text: &str| -> Result<()> {
+        for expr in EXPR.find_iter(text) {
+            let expr = expr.as_str();
+            if PROXY.is_match(expr) {
+                return Err(denied("proxy or agent administration"));
+            }
+            local_query(expr)?;
+        }
+        Ok(())
+    };
+    for (i, c) in s.char_indices() {
+        if escaped {
+            escaped = false;
+        } else if c == '\\' && quote != Some('\'') && matches!(shell, Shell::Bash | Shell::Sh) {
+            escaped = true;
+        } else if Some(c) == quote {
+            if c == '\'' {
+                start = i + 1;
+            }
+            quote = None;
+        } else if quote.is_none() && matches!(c, '"' | '\'') && shell != Shell::Cmd {
+            if c == '\'' {
+                check(&s[start..i])?;
+            }
+            quote = Some(c);
+        }
+    }
+    if quote != Some('\'') {
+        check(&s[start..])?;
+    }
+    Ok(())
+}
+
+// Searches may contain executable-looking examples. Keep checking file
+// operands and local substitutions, including PowerShell expressions.
+fn literal_arguments(s: &str, shell: Shell) -> Result<bool> {
+    static LITERAL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+        r"(?i)^(?:rg|[ef]?grep|git\s+grep|select-string|findstr|echo|write-output)(?:\.exe)?\s+"
+    ).unwrap()
+    });
+    static SPECIAL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+        r#"(?ix)/(?:etc|proc|sys|usr/share/zoneinfo)\b|(?:^|[\s"'/\\])\.(?:ssh|gnupg|aws|azure|kube|agent-cli-x|netrc|git-credentials)\b|--pre(?:=|\s)|[<>]"#
+    ).unwrap()
+    });
+    let Some(cmd) = LITERAL.find(s) else {
+        return Ok(false);
+    };
+    let args = &s[cmd.end()..];
+    if SPECIAL.is_match(args) {
+        return Ok(false);
+    }
+    expansions(args, shell)?;
+    Ok(true)
+}
+
 fn local_query(s: &str) -> Result<()> {
     if CLOCK.is_match(s) {
         return Err(denied("host time or time zone query"));
     }
-    if PRIVATE.is_match(s) {
+    // Permit specific build settings without exempting an environment
+    // dump, a computed key or the rest of the expression.
+    static BUILD_VAR: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+        r#"\b(?:process\.env\.(?:CI|NODE_ENV|RUST_LOG)\b|(?:os\.environ|process\.env)(?:\.get\(\s*|\[\s*)["'](?:CI|NODE_ENV|RUST_LOG)["'])"#
+    ).unwrap()
+    });
+    if PRIVATE.is_match(&BUILD_VAR.replace_all(s, "")) {
         return Err(denied("host identity, network or environment query"));
     }
     Ok(())
 }
 
-pub fn command(cmd: &str, stdin: Option<&[u8]>) -> Result<()> {
+pub fn command(cmd: &str, stdin: Option<&[u8]>, shell: Shell) -> Result<()> {
     static INTERPRETER: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
         r"(?i)(?:^|[\\/\s])(?:sh|bash|dash|zsh|cmd|pwsh|powershell|python[0-9.]*|node|perl|ruby|php)(?:\.exe)?(?:\s|$)"
     ).unwrap()
     });
     let mut script_input = false;
-    for s in segments(cmd.trim_start_matches('\u{feff}')) {
+    for s in segments(cmd.trim_start_matches('\u{feff}'), shell) {
         if s.starts_with('#') {
+            continue;
+        }
+        if literal_arguments(s, shell)? {
+            continue;
+        }
+        if REMOTE.is_match(s) {
+            // SSH forwarding acts on this peer. A proxy option in the
+            // downstream payload belongs to the downstream peer instead.
+            static FORWARD: LazyLock<Regex> = LazyLock::new(|| {
+                Regex::new(
+                r#"(?i)^(?:sudo\s+)?(?:\S*[\\/])?(?:ssh|plink)(?:\.exe)?\s+(?:-(?:[pifjlobw]\s+\S+|\S+)\s+)*?-(?-i:[DLR])(?:\s|\d|\[)"#
+            ).unwrap()
+            });
+            if FORWARD.is_match(s) {
+                return Err(denied("proxy or agent administration"));
+            }
+            if let Some((prefix, body)) = s.split_once('{') {
+                if remote_block(prefix) {
+                    // $env:TZ inside the block is expanded on the target.
+                    // -ArgumentList after the block still runs here.
+                    expansions(prefix, shell)?;
+                    if let Some((_, tail)) = body.rsplit_once('}') {
+                        local_query(tail)?;
+                    }
+                    continue;
+                }
+            }
+            expansions(s, shell)?;
             continue;
         }
         if PROXY.is_match(s) {
             return Err(denied("proxy or agent administration"));
         }
-        if REMOTE.is_match(s) {
-            // Check only local expansions here. A host supplied as $target
-            // should not make the downstream command a local query.
-            static EXPANSION: LazyLock<Regex> = LazyLock::new(|| {
-                Regex::new(r"(?i)\$\([^)]*\)|`[^`]*`|\$\{?(?:env:)?\w+|%\w+%").unwrap()
-            });
-            for part in s.split('\'').step_by(2) {
-                for expression in EXPANSION.find_iter(part) {
-                    local_query(expression.as_str())?;
-                }
-            }
-            continue;
-        }
         script_input |= INTERPRETER.is_match(s);
         local_query(s)?;
     }
     if let Some(data) = stdin.filter(|_| script_input) {
-        command(&String::from_utf8_lossy(data), None)?;
+        command(&String::from_utf8_lossy(data), None, shell)?;
     }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::Shell;
+    fn command(cmd: &str, input: Option<&[u8]>) -> crate::error::Result<()> {
+        super::command(cmd, input, Shell::Sh)
+    }
+
+    #[test]
+    fn restricted_shell_expansions() {
+        for (s, allow) in [
+            ("echo (Get-Date)", false),
+            ("ssh host (Get-Date)", false),
+            ("ssh host 'echo $(date)'", true),
+            ("echo 'Get-Date'", true),
+            ("echo \"$(Get-TimeZone)\"", false),
+            ("echo '$env:TZ'", true),
+            (
+                "Invoke-Command -ComputerName host { $env:TZ; Get-Date }",
+                true,
+            ),
+            (
+                "Invoke-Command -ComputerName host { $env:TZ }; Get-Date",
+                false,
+            ),
+        ] {
+            assert_eq!(super::command(s, None, Shell::Pwsh).is_ok(), allow, "{s}");
+        }
+        assert!(super::command("echo '%TIME%'", None, Shell::Cmd).is_err());
+        assert!(super::command("echo 'test' & date /t", None, Shell::Cmd).is_err());
+        assert!(command("node", Some(b"console.log(Date())")).is_err());
+    }
 
     #[test]
     fn restricted_host_queries() {
         for cmd in [
             "date",
             "date /t",
+            "node -p 'Date()'",
+            "python3 -c 'import time; print(time.asctime())'",
+            "python -c 'from time import asctime; print(asctime())'",
+            "python -c 'import os; print(os.environ)'",
+            "node -p 'process.env.TZ'",
+            "rg \"$(date)\" src",
+            "grep zone /etc/timezone",
+            "echo \"$TZ\"",
+            "ssh -p 22 -L 8080:localhost:80 host",
+            "ssh -D 1080 example",
+            "Invoke-Command -ComputerName test { Get-Date; Get-TimeZone }; Get-Date",
+            "Invoke-Command -ComputerName test { Get-Date } -ArgumentList $(Get-Date)",
+            "kubectl -n prod exec pod -- date; date",
             "bash -lc date",
             "cmd /c time",
             "Get-Item Env:TZ",
@@ -225,6 +390,27 @@ mod tests {
     fn restricted_keeps_development_and_downstream_queries() {
         for cmd in [
             "cargo test date",
+            "rg 'date' ./src",
+            "rg 'Get-Date' scripts",
+            "git grep 'new Date('",
+            "rg 'time.time()' tests",
+            "rg 'ip' src",
+            "git grep 'process.env'",
+            "rg 'hostname' src",
+            "echo 'date'",
+            "python3 -c 'import os; print(os.environ.get(\"CI\"))'",
+            "node -p 'process.env.NODE_ENV'",
+            "node -p 'new Date(0).toISOString()'",
+            "python -c 'from datetime import date; print(date(2024,1,1).strftime(\"%Y\"))'",
+            "kubectl --context dev exec pod -- hostname",
+            "kubectl -n prod exec pod -- date",
+            "docker compose exec app date",
+            "sshctl --insecure exec target -- 'timedatectl status'",
+            "Invoke-Command -ComputerName target -ScriptBlock { Get-Date; Get-TimeZone }",
+            "Invoke-Command -ComputerName target -ScriptBlock { Get-TimeZone | Select-Object Id }",
+            "ssh host 'curl --proxy http://proxy.example.org https://example.org'",
+            "ssh host 'curl -X POST https://example.org'",
+            "ssh host 'echo $TZ'",
             "cargo fmt --check",
             "time cargo build",
             "git log --date=iso",

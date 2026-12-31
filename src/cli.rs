@@ -715,6 +715,25 @@ struct RestrictionArgs {
     profile: Option<String>,
 }
 
+fn profile_path(cfg: &config::Config, p: &config::RestrictedProfile) -> Option<String> {
+    if cfg.workspaces.is_empty() && p.workspace == server::workspace::AUTO_WORKSPACE {
+        config::user_home().map(|dir| dir.display().to_string())
+    } else {
+        cfg.workspaces.get(&p.workspace).cloned()
+    }
+}
+
+fn profile_summary(cfg: &config::Config, p: &config::RestrictedProfile) -> String {
+    let path = profile_path(cfg, p).unwrap_or_else(|| "unavailable".into());
+    format!(
+        "restricted({}) {} upload={} download={} (commands are not sandboxed)",
+        p.workspace,
+        path.replace(['\r', '\n'], " "),
+        p.upload,
+        p.download
+    )
+}
+
 impl RestrictionArgs {
     fn resolve(
         &self,
@@ -1394,9 +1413,7 @@ pub fn run() -> Result<i32> {
                     human_size(v["bytes"].as_u64().unwrap_or(0)),
                     v["dest"].as_str().unwrap_or_default()
                 );
-                if let Some(op) = v["op_id"].as_str() {
-                    println!("  op_id={op} (undo: agent-cli-x rollback {peer} {op})");
-                }
+                print_operation(&v, &peer, false);
                 if v["skipped_symlinks"].as_u64().unwrap_or(0) > 0 {
                     eprintln!("[agent-cli-x: skipped {} symlinks]", v["skipped_symlinks"]);
                 }
@@ -1488,9 +1505,7 @@ pub fn run() -> Result<i32> {
                     v["path"].as_str().unwrap_or_default(),
                     parts.join(", ")
                 );
-                if let Some(op) = v["op_id"].as_str() {
-                    println!("  op_id={op} (undo: agent-cli-x rollback {peer} {op}; free space: agent-cli-x purge {peer} {op})");
-                }
+                print_operation(&v, &peer, true);
                 if let Some(e) = v["trash_error"].as_str() {
                     eprintln!(
                         "[agent-cli-x: trash unavailable ({e}); deleted after backup instead]"
@@ -2174,7 +2189,12 @@ fn token(cmd: TokenCmd, json: bool) -> Result<i32> {
                   verb: &str,
                   expires: Option<u64>,
                   restricted: Option<&config::RestrictedProfile>| {
-        let (cmd, others) = pair_command(&cfg.node_name(), &cfg.listen, tok, &fp);
+        let alias = if restricted.is_some() {
+            format!("restricted-{}", util::random_hex(4))
+        } else {
+            cfg.node_name()
+        };
+        let (cmd, others) = pair_command(&alias, &cfg.listen, tok, &fp);
         let exp = expires.map(util::unix_iso);
         // 签发的令牌要等本机 serve 运行后调用端才能用
         let serving = client::admin::local_serve_running(&cfg);
@@ -2182,6 +2202,8 @@ fn token(cmd: TokenCmd, json: bool) -> Result<i32> {
             let mut v = json!({"name": name, "token": tok, "pair_command": cmd});
             if let Some(profile) = restricted {
                 v["restricted"] = json!(profile);
+                // Local owner preview only. The pairing command carries no path.
+                v["workspace_path"] = json!(profile_path(&cfg, profile));
             }
             if !others.is_empty() {
                 v["other_ips"] = json!(others);
@@ -2198,10 +2220,7 @@ fn token(cmd: TokenCmd, json: bool) -> Result<i32> {
             println!("{v}");
         } else {
             let rights = if let Some(p) = restricted {
-                eprintln!(
-                    "Restricted to workspace {} (command guardrails only, no sandbox)",
-                    p.workspace
-                );
+                eprintln!("{}", profile_summary(&cfg, p));
                 "restricted"
             } else {
                 "full access"
@@ -2293,11 +2312,10 @@ fn token(cmd: TokenCmd, json: bool) -> Result<i32> {
             } else if changed {
                 println!(
                     "token {name}: {}{}",
-                    if unrestricted {
-                        "unrestricted"
-                    } else {
-                        "restricted"
-                    },
+                    entry
+                        .restricted
+                        .as_ref()
+                        .map_or_else(|| "unrestricted".into(), |p| profile_summary(&cfg, p)),
                     if entry.no_relay { ", no-relay" } else { "" }
                 );
             } else if no_relay {
@@ -2625,6 +2643,8 @@ fn peer_matches(name: &str, p: &config::Peer, terms: &[String]) -> bool {
         Some(p.addr.as_str()),
         p.os.as_deref(),
         p.remark.as_deref(),
+        p.restricted_workspace.as_ref().map(|_| "restricted"),
+        p.restricted_workspace.as_deref(),
     ]
     .into_iter()
     .flatten()
@@ -2914,6 +2934,10 @@ fn peer(cmd: PeerCmd, json: bool) -> Result<i32> {
                             "posix": p.posix,
                             "fingerprint": p.fingerprint,
                         });
+                        if let Some(ws) = &p.restricted_workspace {
+                            v["restricted"] = json!(true);
+                            v["default_workspace"] = json!(ws);
+                        }
                         if let Some(remark) = &p.remark {
                             v["remark"] = json!(remark);
                         }
@@ -2934,10 +2958,16 @@ fn peer(cmd: PeerCmd, json: bool) -> Result<i32> {
                         _ => "-".into(),
                     };
                     println!(
-                        "{n}\t{}\t{} ({})\t{platform}\t{}{}",
+                        "{n}\t{}\t{}\t{platform}\t{}{}",
                         p.addr,
-                        p.node_name.as_deref().unwrap_or("-"),
-                        p.node_id.as_deref().unwrap_or("-"),
+                        p.restricted_workspace.as_ref().map_or_else(
+                            || format!(
+                                "{} ({})",
+                                p.node_name.as_deref().unwrap_or("-"),
+                                p.node_id.as_deref().unwrap_or("-")
+                            ),
+                            |ws| format!("restricted({ws})")
+                        ),
                         p.shell
                             .as_deref()
                             .map_or("-".into(), |sh| config::shell_label(sh, p.posix.as_deref())),
@@ -3349,9 +3379,7 @@ fn cp(
             human_size(bytes * 1000 / ms.max(1)),
             v["dest"].as_str().unwrap_or_default()
         );
-        if let Some(op) = v["op_id"].as_str() {
-            println!("  op_id={op} (undo: agent-cli-x rollback {dst_peer} {op})");
-        }
+        print_operation(&v, dst_peer, false);
     }
     Ok(0)
 }
@@ -3830,9 +3858,7 @@ fn print_sync(peer: &str, v: &Value, json: bool) {
     if omitted > 0 {
         println!("... {omitted} more (all of them: --dry-run --json before syncing)");
     }
-    if let Some(op) = v["op_id"].as_str() {
-        println!("  op_id={op} (undo: agent-cli-x rollback {peer} {op})");
-    }
+    print_operation(v, peer, false);
     if let Some(dir) = v["backup"].as_str() {
         println!("  replaced/deleted local files backed up in {dir}");
     }
@@ -3941,6 +3967,24 @@ fn parse_edits(f: &PathBuf) -> Result<Value> {
     Ok(v)
 }
 
+fn print_operation(v: &Value, peer: &str, purge: bool) {
+    let Some(op) = v["op_id"].as_str() else {
+        return;
+    };
+    // 0.0.38 already issued opaque IDs for restricted operations, before
+    // the server could explicitly report the caller's recovery permission.
+    let legacy = v.get("can_rollback").is_none()
+        && op.len() == 24
+        && op.bytes().all(|b| b.is_ascii_hexdigit());
+    if v["can_rollback"] == false || legacy {
+        println!("  op_id={op} (recovery requires owner)");
+    } else if purge {
+        println!("  op_id={op} (undo: agent-cli-x rollback {peer} {op}; free space: agent-cli-x purge {peer} {op})");
+    } else {
+        println!("  op_id={op} (undo: agent-cli-x rollback {peer} {op})");
+    }
+}
+
 fn print_write_result(v: &Value, json: bool, verb: &str) {
     if json {
         println!("{v}");
@@ -3962,13 +4006,9 @@ fn print_write_result(v: &Value, json: bool, verb: &str) {
             }
         );
     }
-    println!(
-        "{verb} {}{extra}\n  op_id={} (undo: agent-cli-x rollback <peer> {})\n  sha256={}",
-        v["path"].as_str().unwrap_or_default(),
-        v["op_id"].as_str().unwrap_or_default(),
-        v["op_id"].as_str().unwrap_or_default(),
-        v["sha256"].as_str().unwrap_or_default()
-    );
+    println!("{verb} {}{extra}", v["path"].as_str().unwrap_or_default());
+    print_operation(v, "<peer>", false);
+    println!("  sha256={}", v["sha256"].as_str().unwrap_or_default());
 }
 
 fn human_size(n: u64) -> String {

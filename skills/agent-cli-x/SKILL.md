@@ -2,18 +2,18 @@
 name: agent-cli-x
 description: Use only when the user explicitly mentions agent-cli-x or authorizes its use for the current task. Run commands, inspect logs, search or edit files, sync code, fetch downloads, forward ports and view Windows desktops on registered peers.
 metadata:
-  version: "0.0.39"
+  version: "0.0.40"
 ---
 
 # agent-cli-x
 
 Use this skill and run `agent-cli-x` only when the user explicitly mentions it or authorizes its use for the current task. A request to work on a remote machine does not by itself authorize `agent-cli-x`.
 
-Skill version 0.0.39; if a flag is rejected, compare `agent-cli-x --version` and refresh via `agent-cli-x skill`.
+Skill version 0.0.40; if a flag is rejected, compare `agent-cli-x --version` and refresh via `agent-cli-x skill`.
 
 ## Choose the peer
 
-`agent-cli-x peer list [query]` shows cached OS and shell. Check `agent-cli-x info B` for workspaces, permissions (`rcud` = read/create/update/delete), tools and policies. `info @all` gives an overview.
+`agent-cli-x peer list [query]` shows cached OS, shell and `restricted(workspace)`. Refresh with `info B` after permission changes. Check `agent-cli-x info B` for workspaces, permissions (`rcud` = read/create/update/delete), tools and policies. `info @all` gives an overview.
 
 Keep an invitation’s `--fallback` IPv4 list for direct pairing. Pass the token via `--token -` on stdin. For `hub://` or an older CLI, omit `--fallback` and its value. Never bypass a fingerprint mismatch.
 For a `wss://` Hub, join with `hub join wss://host --key -` and the Hub key on stdin. Add `--relay` on a machine that should accept inbound relay.
@@ -47,7 +47,7 @@ agent-cli-x write B proj:notes.md --from ./notes.md
 
 - `ls` (500) and `grep` (200) page via `--offset` from `next_offset`. `find` (200) uses `--max`. No hits returns 1. Locate with `grep -l`, then `read --lines N:M`. Without an end, files share 2000 lines/64KB. Continue with `--lines N:`.
 - Read before editing. Use `--expect-sha` from `read --json` to guard concurrent changes. `--old` must match once unless `--all`. Check `fuzzy` matches. `--edits FILE` applies a JSON array of changes atomically.
-- Keep `op_id` for `agent-cli-x rollback B OP_ID` after write/edit/put/rm or sync push. `rm --permanent` and `purge` only on explicit request.
+- Restricted peers need the owner to recover an `op_id`. Otherwise keep it for `agent-cli-x rollback B OP_ID` after write/edit/put/rm or sync push. `rm --permanent` and `purge` only on explicit request.
 
 ## Transfer and sync
 
@@ -75,7 +75,7 @@ agent-cli-x desktop screenshot B --out ./screen.png
 
 ## Permissions and failures
 
-With a restricted token, keep file operations in its workspace. Do not query the peer's clock, time zone, identity, environment or network. Proxy, fetch, forwarding, desktop and admin are denied. Stop on policy denial (102).
+With a restricted token, use only its workspace for file operations. Search source literals normally. Downstream queries are separate, but local shell expansions still run on the peer. Do not query the peer's clock, time zone, identity, environment or network. Proxy, fetch, forwarding, desktop and admin are denied. Stop on policy denial (102).
 
 `exec` has the service user's rights. Never bypass denied paths, nest agent-cli-x inside remote exec, or read the peer's `.agent-cli-x` directory. Stop on relay denial. Ask a human about token or fingerprint errors. Never re-register to bypass a mismatch.
 

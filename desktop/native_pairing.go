@@ -385,8 +385,13 @@ func (s *nativeApp) inviteDialog(who string, renewal *tokenInfo) {
 				muted(c, T("受限工作区 %s", workspace))
 			} else {
 				s.field(c, "invite-workspace", T("工作区名称"), T("留空使用默认工作区"), &workspace, false)
-				if len(asMap(asMap(s.overview.Self)["workspaces"])) == 0 {
+				folders := asMap(asMap(s.overview.Self)["workspaces"])
+				if len(folders) == 0 {
 					muted(c, T("没有指定目录，默认开放你的用户目录"))
+				} else if path := str(folders[strings.TrimSpace(workspace)]); path != "" {
+					muted(c, path)
+				} else {
+					muted(c, T("建议指定项目工作区。默认允许上传，禁止批量下载。"))
 				}
 			}
 		}
@@ -419,6 +424,20 @@ func (s *nativeApp) copyInvite(cmd string) bool {
 		return false
 	}
 	return true
+}
+
+func restrictedPreview(result map[string]any) string {
+	p := asMap(result["restricted"])
+	if p == nil {
+		return ""
+	}
+	right := func(v any) string {
+		if v == true {
+			return T("允许")
+		}
+		return T("禁止")
+	}
+	return T("受限工作区 %s · 上传%s · 批量下载%s", str(p["workspace"]), right(p["upload"]), right(p["download"]))
 }
 
 // Keep the one-time command in the open dialog if clipboard access or
@@ -475,6 +494,12 @@ func (s *nativeApp) inviteResult(result map[string]any) {
 			note(c, T("未找到可分享的 IPv4 地址。请把 peer-ip.invalid 换成本机可达的 IP，或让对方通过 Hub 中继连接。"))
 		} else {
 			body(c, T("把下面这行发给对方，在对方的 agent-cli-x 里点“添加机器”。"))
+		}
+		if preview := restrictedPreview(result); preview != "" {
+			muted(c, preview)
+			if path := str(result["workspace_path"]); path != "" {
+				muted(c, path)
+			}
 		}
 		ui.TextArea(c.Key("invite-output"), &cmd).Label(T("邀请命令")).FillWidth().Height(116).ReadOnly(true)
 		if starting {

@@ -364,8 +364,16 @@ pub fn info_many(peers: &[String], json: bool) -> i32 {
                 };
                 println!(
                     "{p}\tonline\t{} ({})\t{}/{}\tv{ver}{}\t{ms}ms{warn}{}",
-                    v["node_name"].as_str().unwrap_or("?"),
-                    v["node_id"].as_str().unwrap_or("-"),
+                    if v["restricted"] == true {
+                        "restricted"
+                    } else {
+                        v["node_name"].as_str().unwrap_or("?")
+                    },
+                    if v["restricted"] == true {
+                        v["default_workspace"].as_str().unwrap_or("?")
+                    } else {
+                        v["node_id"].as_str().unwrap_or("-")
+                    },
                     v["os"].as_str().unwrap_or("?"),
                     v["arch"].as_str().unwrap_or("?"),
                     if ver != http::VERSION {

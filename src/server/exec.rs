@@ -186,7 +186,7 @@ pub(super) fn prepare(
         }
     };
     if ctx.restricted.is_some() {
-        super::restricted::command(&req.cmd, stdin.as_deref())?;
+        super::restricted::command(&req.cmd, stdin.as_deref(), shell)?;
         if req.env.keys().any(|k| {
             matches!(
                 k.to_ascii_lowercase().as_str(),

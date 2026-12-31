@@ -22,15 +22,16 @@ const (
 
 // Machine 是界面上的一台机器：登记信息加最近一次查询结果。
 type Machine struct {
-	Name        string `json:"name"`
-	Addr        string `json:"addr"`
-	NodeName    string `json:"nodeName"`
-	Hostname    string `json:"hostname,omitempty"`
-	OS          string `json:"os"`
-	Arch        string `json:"arch"`
-	Shell       string `json:"shell"`
-	Remark      string `json:"remark"`
-	Fingerprint string `json:"fingerprint"`
+	RestrictedWorkspace string `json:"restrictedWorkspace,omitempty"`
+	Name                string `json:"name"`
+	Addr                string `json:"addr"`
+	NodeName            string `json:"nodeName"`
+	Hostname            string `json:"hostname,omitempty"`
+	OS                  string `json:"os"`
+	Arch                string `json:"arch"`
+	Shell               string `json:"shell"`
+	Remark              string `json:"remark"`
+	Fingerprint         string `json:"fingerprint"`
 	// State：unknown（还没查过）/ online / offline / error（连得上但被拒绝）
 	State     string          `json:"state"`
 	Error     string          `json:"error,omitempty"`
@@ -96,6 +97,8 @@ func (m *Monitor) List(ctx context.Context) ([]Machine, error) {
 		return []Machine{}, nil
 	}
 	var peers []struct {
+		Restricted  bool   `json:"restricted"`
+		Workspace   string `json:"default_workspace"`
 		Name        string `json:"name"`
 		Addr        string `json:"addr"`
 		NodeName    string `json:"node_name"`
@@ -117,13 +120,19 @@ func (m *Monitor) List(ctx context.Context) ([]Machine, error) {
 	out := make([]Machine, 0, len(peers))
 	for _, p := range peers {
 		v := m.machines[p.Name]
-		// 同名但换了机器时，旧状态作废
-		if v == nil || v.Fingerprint != p.Fingerprint {
+		// A change of machine or access scope invalidates cached details.
+		workspace := ""
+		if p.Restricted {
+			workspace = p.Workspace
+			p.NodeName = ""
+		}
+		if v == nil || v.Fingerprint != p.Fingerprint || workspace != v.RestrictedWorkspace {
 			v = &Machine{State: "unknown"}
 			delete(m.jobs, p.Name)
 		}
 		v.Name, v.Addr, v.NodeName, v.OS, v.Arch = p.Name, p.Addr, p.NodeName, p.OS, p.Arch
 		v.Shell, v.Remark, v.Fingerprint = p.Shell, p.Remark, p.Fingerprint
+		v.RestrictedWorkspace = workspace
 		next[p.Name] = v
 		out = append(out, *v)
 	}
@@ -231,19 +240,26 @@ func (m *Monitor) apply(name string, raw json.RawMessage, err error) (v Machine,
 		return *p, "", ""
 	}
 	var info struct {
-		Version  string   `json:"version"`
-		OS       string   `json:"os"`
-		Arch     string   `json:"arch"`
-		NodeName string   `json:"node_name"`
-		Hostname string   `json:"hostname"`
-		Jobs     int      `json:"running_jobs"`
-		Reverse  *Reverse `json:"reverse"`
+		Restricted bool     `json:"restricted"`
+		Workspace  string   `json:"default_workspace"`
+		Version    string   `json:"version"`
+		OS         string   `json:"os"`
+		Arch       string   `json:"arch"`
+		NodeName   string   `json:"node_name"`
+		Hostname   string   `json:"hostname"`
+		Jobs       int      `json:"running_jobs"`
+		Reverse    *Reverse `json:"reverse"`
 	}
 	_ = json.Unmarshal(raw, &info)
 	p.State, p.Error, p.fails, p.Info = "online", "", 0, raw
 	p.Version, p.Jobs, p.Reverse = info.Version, info.Jobs, info.Reverse
 	p.OS, p.Arch, p.NodeName = info.OS, info.Arch, info.NodeName
 	p.Hostname = info.Hostname
+	p.RestrictedWorkspace = ""
+	if info.Restricted {
+		p.RestrictedWorkspace = info.Workspace
+		p.NodeName, p.Hostname, p.Reverse = "", "", nil
+	}
 	if was == "offline" {
 		return *p, T("%s 恢复在线", name), p.Addr
 	}
