@@ -148,17 +148,17 @@ pub(super) fn prepare(
         )));
     }
     let spec = req.cwd.unwrap_or_default();
-    if ctx.st.ws.is_empty() {
+    if ctx.ws.is_empty() {
         return Err(super::workspace::Workspaces::none_configured(
             ctx.st.config_error.as_deref(),
         ));
     }
-    if spec.is_empty() && ctx.st.ws.default_name().is_none() {
+    if spec.is_empty() && ctx.ws.default_name().is_none() {
         return Err(AppError::bad_request(
             "no --cwd given and server has no default workspace",
         ));
     }
-    let cwd = ctx.st.ws.resolve(&spec)?;
+    let cwd = ctx.ws.resolve(&spec)?;
     if !cwd.abs.is_dir() {
         return Err(AppError::not_found(format!(
             "working dir not found: {}",
@@ -185,6 +185,19 @@ pub(super) fn prepare(
             Some(data)
         }
     };
+    if ctx.restricted.is_some() {
+        super::restricted::command(&req.cmd, stdin.as_deref())?;
+        if req.env.keys().any(|k| {
+            matches!(
+                k.to_ascii_lowercase().as_str(),
+                "http_proxy" | "https_proxy" | "all_proxy"
+            )
+        }) {
+            return Err(AppError::denied(
+                "restricted token: proxy environment denied",
+            ));
+        }
+    }
     let prelude = if shell.is_powershell() {
         ctx.st.execenv.prelude().to_string()
     } else {
@@ -200,6 +213,14 @@ pub(super) fn prepare(
     // 登录环境 / 新增 PATH / POSIX 工具在前，用户 --env 可以覆盖
     let mut env = ctx.st.execenv.vars();
     env.extend(req.env);
+    if ctx.restricted.is_some() {
+        // Use the shared environment for cold, prewarmed and detached commands.
+        // Leave the service process and unrelated callers untouched.
+        for key in ["http_proxy", "https_proxy", "all_proxy"] {
+            env.insert(key.to_owned(), String::new());
+            env.insert(key.to_ascii_uppercase(), String::new());
+        }
+    }
     // 禁止借道的调用方：放在用户 --env 之后，不能被覆盖或清空；同时进入预热 shell 的载荷
     env.retain(|k, _| !k.eq_ignore_ascii_case(crate::config::NO_RELAY_ENV));
     if ctx.no_relay {
@@ -294,7 +315,7 @@ pub fn run<W: Write>(ctx: &Ctx, body: Value, w: &mut W) {
                 &ctx.caller,
                 "exec",
                 false,
-                json!({"cmd": p.cmd, "cwd": p.cwd_display, "error": err.message}),
+                json!({"cmd": ctx.audit_command(&p.cmd), "cwd": p.cwd_display, "error": err.message}),
             );
             let _ = http::write_error(w, &err);
             return;
@@ -403,7 +424,7 @@ pub fn run<W: Write>(ctx: &Ctx, body: Value, w: &mut W) {
         &ctx.ip, &ctx.caller,
         "exec",
         !timed_out && code == 0,
-        json!({"cmd": p.cmd, "cwd": p.cwd_display, "shell": p.shell.name(), "code": code, "ms": ms, "timed_out": timed_out, "client_gone": client_gone, "warm": warm}),
+        json!({"cmd": ctx.audit_command(&p.cmd), "cwd": p.cwd_display, "shell": p.shell.name(), "code": code, "ms": ms, "timed_out": timed_out, "client_gone": client_gone, "warm": warm}),
     );
 }
 

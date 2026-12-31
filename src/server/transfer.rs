@@ -136,7 +136,7 @@ fn put_inner<R: BufRead>(
     let kind = meta["kind"].as_str().unwrap_or_default().to_string();
     let name = single_name(&meta["name"])?;
     // 目标本身只做路径解析，权限按下面每个条目实际是新建还是覆盖逐个检查
-    let dest_r = ctx.st.ws.resolve_unchecked(&dest)?;
+    let dest_r = ctx.ws.resolve_unchecked(&dest)?;
     // into（sync）：目标就是源目录本身，在其中增量更新，不再放到同名子目录下
     let into = meta["into"] == true;
     if into && (kind != "d" || dest_r.abs.is_file()) {
@@ -159,7 +159,7 @@ fn put_inner<R: BufRead>(
         return Err(AppError::bad_request("unknown source type"));
     }
     let ws = dest_r.ws.clone();
-    *op = Some(Op::new(&ctx.st.home)?);
+    *op = Some(Op::new(ctx)?);
     let (mut files, mut dirs, mut bytes, mut deleted) = (0u64, 0u64, 0u64, 0u64);
     loop {
         let h = frame::read_header(&mut body)?;
@@ -168,13 +168,12 @@ fn put_inner<R: BufRead>(
         }
         let parts = frame::safe_rel(h["p"].as_str().unwrap_or_default())?;
         let r = ctx
-            .st
             .ws
             .resolve_unchecked(&format!("{ws}:{}", join_rel(&base_rel, &parts.join("/"))))?;
         match h["k"].as_str() {
             Some("d") => {
                 if !r.exists {
-                    ctx.st.ws.check(&r, Access::Create)?;
+                    ctx.ws.check(&r, Access::Create)?;
                 }
                 if r.abs.is_file() {
                     return Err(AppError::conflict(format!(
@@ -207,7 +206,7 @@ fn put_inner<R: BufRead>(
                 } else {
                     Access::Create
                 };
-                ctx.st.ws.check(&r, access)?;
+                ctx.ws.check(&r, access)?;
                 let parent = r
                     .abs
                     .parent()
@@ -250,7 +249,7 @@ fn put_inner<R: BufRead>(
                 if !r.exists || !r.abs.is_file() {
                     continue;
                 }
-                ctx.st.ws.check(&r, Access::Delete)?;
+                ctx.ws.check(&r, Access::Delete)?;
                 if let Some(o) = op.as_mut() {
                     o.add(&r.abs, &r.display())?;
                 }
@@ -310,13 +309,20 @@ fn sync_key(rel: &str) -> String {
 pub fn sync_plan(ctx: &Ctx, body: Value) -> Result<Value> {
     let req: SyncReq = serde_json::from_value(body)
         .map_err(|e| AppError::bad_request(format!("bad params: {e}")))?;
+    if ctx
+        .restricted
+        .as_ref()
+        .is_some_and(|p| if req.pull { !p.download } else { !p.upload })
+    {
+        return Err(AppError::denied("restricted token: sync direction denied"));
+    }
     if req.files.len() > SYNC_MAX_FILES {
         return Err(AppError::bad_request(format!(
             "{} files exceed the sync limit of {SYNC_MAX_FILES}; narrow with --exclude or sync subdirectories",
             req.files.len()
         )));
     }
-    let dest = ctx.st.ws.resolve_unchecked(&req.dest)?;
+    let dest = ctx.ws.resolve_unchecked(&req.dest)?;
     if dest.abs.is_file() {
         return Err(AppError::conflict(format!(
             "{} is a file; sync needs a directory target",
@@ -324,14 +330,14 @@ pub fn sync_plan(ctx: &Ctx, body: Value) -> Result<Value> {
         )));
     }
     if dest.exists {
-        ctx.st.ws.check(&dest, Access::Read)?;
+        ctx.ws.check(&dest, Access::Read)?;
     } else if req.pull {
         return Err(AppError::not_found(format!(
             "not found: {}",
             dest.display()
         )));
     } else {
-        ctx.st.ws.check(&dest, Access::Create)?;
+        ctx.ws.check(&dest, Access::Create)?;
     }
     if req.v >= 2 {
         return sync_state(ctx, &req, &dest);
@@ -348,11 +354,11 @@ pub fn sync_plan(ctx: &Ctx, body: Value) -> Result<Value> {
         let rel = parts.join("/");
         wanted.insert(sync_key(&rel));
         let spec = format!("{}:{}", dest.ws, join_rel(&dest.rel, &rel));
-        let Ok(r) = ctx.st.ws.resolve_unchecked(&spec) else {
+        let Ok(r) = ctx.ws.resolve_unchecked(&spec) else {
             denied.push(rel);
             continue;
         };
-        if r.exists && r.abs.is_file() && ctx.st.ws.check(&r, Access::Read).is_ok() {
+        if r.exists && r.abs.is_file() && ctx.ws.check(&r, Access::Read).is_ok() {
             let same = fs::metadata(&r.abs).is_ok_and(|m| m.len() == *n)
                 && util::sha256_file(&r.abs).is_ok_and(|h| h.eq_ignore_ascii_case(sha));
             if same {
@@ -365,7 +371,7 @@ pub fn sync_plan(ctx: &Ctx, body: Value) -> Result<Value> {
         } else {
             Access::Create
         };
-        if ctx.st.ws.check(&r, access).is_err() {
+        if ctx.ws.check(&r, access).is_err() {
             denied.push(rel);
             continue;
         }
@@ -375,7 +381,7 @@ pub fn sync_plan(ctx: &Ctx, body: Value) -> Result<Value> {
     let mut delete_denied = 0u64;
     if req.delete && dest.exists {
         let ex = exclude_set(&req.exclude)?;
-        let st = std::sync::Arc::clone(&ctx.st);
+        let view = std::sync::Arc::clone(&ctx.ws);
         let (ws, root) = (dest.ws.clone(), dest.root.clone());
         let walker = ignore::WalkBuilder::new(&dest.abs)
             .hidden(false)
@@ -386,7 +392,7 @@ pub fn sync_plan(ctx: &Ctx, body: Value) -> Result<Value> {
             .parents(true)
             .sort_by_file_name(|a, b| a.cmp(b))
             .filter_entry(move |e| {
-                e.file_name() != ".git" && st.ws.denied_by(&ws, &root, e.path()).is_none()
+                e.file_name() != ".git" && view.denied_by(&ws, &root, e.path()).is_none()
             })
             .build();
         for item in walker.flatten() {
@@ -403,7 +409,6 @@ pub fn sync_plan(ctx: &Ctx, body: Value) -> Result<Value> {
             }
             let display = format!("{}:{}", dest.ws, join_rel(&dest.rel, &rel));
             if ctx
-                .st
                 .ws
                 .check_abs(&dest.ws, &dest.root, item.path(), &display, Access::Delete)
                 .is_ok()
@@ -455,16 +460,16 @@ fn sync_state(ctx: &Ctx, req: &SyncReq, dest: &super::workspace::Resolved) -> Re
         let rel = parts.join("/");
         wanted.insert(sync_key(&rel));
         let spec = format!("{}:{}", dest.ws, join_rel(&dest.rel, &rel));
-        let Ok(r) = ctx.st.ws.resolve_unchecked(&spec) else {
+        let Ok(r) = ctx.ws.resolve_unchecked(&spec) else {
             remote.push(json!("!"));
             continue;
         };
         if !r.exists {
-            let ok = req.pull || ctx.st.ws.check(&r, Access::Create).is_ok();
+            let ok = req.pull || ctx.ws.check(&r, Access::Create).is_ok();
             remote.push(if ok { Value::Null } else { json!("!") });
             continue;
         }
-        if !r.abs.is_file() || ctx.st.ws.check(&r, Access::Read).is_err() {
+        if !r.abs.is_file() || ctx.ws.check(&r, Access::Read).is_err() {
             remote.push(json!("!"));
             continue;
         }
@@ -472,13 +477,13 @@ fn sync_state(ctx: &Ctx, req: &SyncReq, dest: &super::workspace::Resolved) -> Re
         // 推送时内容不同又不能覆盖：按无权限处理
         let writable = req.pull
             || h.as_str().is_some_and(|x| x.eq_ignore_ascii_case(sha))
-            || ctx.st.ws.check(&r, Access::Update).is_ok();
+            || ctx.ws.check(&r, Access::Update).is_ok();
         remote.push(if writable { h } else { json!("!") });
     }
     let mut extra = Vec::new();
     if dest.exists && (req.delete || req.pull || req.known) {
         let ex = exclude_set(&req.exclude)?;
-        let st = std::sync::Arc::clone(&ctx.st);
+        let view = std::sync::Arc::clone(&ctx.ws);
         let (ws, root) = (dest.ws.clone(), dest.root.clone());
         let walker = ignore::WalkBuilder::new(&dest.abs)
             .hidden(false)
@@ -489,7 +494,7 @@ fn sync_state(ctx: &Ctx, req: &SyncReq, dest: &super::workspace::Resolved) -> Re
             .parents(true)
             .sort_by_file_name(|a, b| a.cmp(b))
             .filter_entry(move |e| {
-                e.file_name() != ".git" && st.ws.denied_by(&ws, &root, e.path()).is_none()
+                e.file_name() != ".git" && view.denied_by(&ws, &root, e.path()).is_none()
             })
             .build();
         // 推送且不删除时只需知道有哪些新文件，不必计算哈希
@@ -518,7 +523,6 @@ fn sync_state(ctx: &Ctx, req: &SyncReq, dest: &super::workspace::Resolved) -> Re
                 Access::Delete
             };
             let allowed = ctx
-                .st
                 .ws
                 .check_abs(&dest.ws, &dest.root, item.path(), &display, access)
                 .is_ok();
@@ -569,7 +573,7 @@ pub fn get<W: Write>(ctx: &Ctx, body: Value, w: &mut W) {
     let prep = (|| -> Result<(String, String, Vec<Entry>)> {
         let req: GetReq =
             serde_json::from_value(body).map_err(|e| AppError::bad_request(e.to_string()))?;
-        let r = ctx.st.ws.resolve(&req.src)?;
+        let r = ctx.ws.resolve(&req.src)?;
         if !r.exists {
             return Err(AppError::not_found(format!("not found: {}", r.display())));
         }
@@ -601,7 +605,7 @@ pub fn get<W: Write>(ctx: &Ctx, body: Value, w: &mut W) {
                 if rel.is_empty()
                     || !abs.is_file()
                     || excluded(&ex, &rel)
-                    || ctx.st.ws.denied_by(&r.ws, &r.root, &abs).is_some()
+                    || ctx.ws.denied_by(&r.ws, &r.root, &abs).is_some()
                 {
                     continue;
                 }
@@ -624,7 +628,7 @@ pub fn get<W: Write>(ctx: &Ctx, body: Value, w: &mut W) {
                 }
                 let crel = join_rel(&rel, &c.file_name().to_string_lossy());
                 let cabs = c.path();
-                if excluded(&ex, &crel) || ctx.st.ws.denied_by(&r.ws, &r.root, &cabs).is_some() {
+                if excluded(&ex, &crel) || ctx.ws.denied_by(&r.ws, &r.root, &cabs).is_some() {
                     continue;
                 }
                 if ft.is_dir() {

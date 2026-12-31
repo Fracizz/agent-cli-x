@@ -137,7 +137,7 @@ pub fn start(ctx: &Ctx, body: Value) -> Result<Value> {
             "--stdin can't be combined with --detach; write the data to a file first (agent-cli-x write/put) and redirect it in the command",
         ));
     }
-    let id = format!("{}-{}", util::compact_ts(), util::random_hex(3));
+    let id = ctx.operation_id();
     let dir = jobs.dir.join(&id);
     let res = (|| {
         fs::create_dir_all(&dir)?;
@@ -168,6 +168,7 @@ pub fn start(ctx: &Ctx, body: Value) -> Result<Value> {
                 "shell": p.shell.name(),
                 "status": "running",
                 "started": util::now_iso(),
+                "owner": ctx.job_owner,
                 "timeout_secs": p.timeout.as_secs(),
             }),
         )?;
@@ -182,7 +183,7 @@ pub fn start(ctx: &Ctx, body: Value) -> Result<Value> {
             &ctx.caller,
             "job_start",
             false,
-            json!({"cmd": p.cmd, "cwd": p.cwd_display, "error": e.message}),
+            json!({"cmd": ctx.audit_command(&p.cmd), "cwd": p.cwd_display, "error": e.message}),
         );
         return Err(e);
     }
@@ -191,7 +192,7 @@ pub fn start(ctx: &Ctx, body: Value) -> Result<Value> {
         &ctx.caller,
         "job_start",
         true,
-        json!({"id": id, "cmd": p.cmd, "cwd": p.cwd_display}),
+        json!({"id": id, "cmd": ctx.audit_command(&p.cmd), "cwd": p.cwd_display}),
     );
     Ok(json!({
         "job_id": id,
@@ -437,6 +438,22 @@ fn list_limit() -> usize {
     20
 }
 
+fn visible(ctx: &Ctx, meta: &Value) -> bool {
+    ctx.job_owner
+        .as_deref()
+        .is_none_or(|owner| meta["owner"].as_str() == Some(owner))
+}
+
+fn checked_dir(ctx: &Ctx, id: &str) -> Result<PathBuf> {
+    let dir = ctx.st.jobs.job_dir(id)?;
+    if ctx.restricted.is_some() && !read_meta(&dir.join(META)).is_some_and(|m| visible(ctx, &m)) {
+        return Err(AppError::denied(
+            "restricted token: access to another job denied",
+        ));
+    }
+    Ok(dir)
+}
+
 pub fn list(ctx: &Ctx, body: Value) -> Result<Value> {
     let req: ListReq =
         serde_json::from_value(body).map_err(|e| AppError::bad_request(e.to_string()))?;
@@ -444,16 +461,28 @@ pub fn list(ctx: &Ctx, body: Value) -> Result<Value> {
         .map(|rd| {
             rd.flatten()
                 .filter_map(|e| load_status(&e.path()))
+                .filter(|m| visible(ctx, m))
                 .collect()
         })
         .unwrap_or_default();
-    // id 以时间戳开头，倒序即最新在前
-    metas.sort_by(|a, b| b["id"].as_str().cmp(&a["id"].as_str()));
+    // Restricted job IDs are opaque. Sort before removing private fields.
+    metas.sort_by(|a, b| {
+        b["started"]
+            .as_str()
+            .cmp(&a["started"].as_str())
+            .then_with(|| b["id"].as_str().cmp(&a["id"].as_str()))
+    });
     metas.truncate(req.limit.clamp(1, 500));
     for m in &mut metas {
         // 内部字段，不占调用方的 token
         if let Some(o) = m.as_object_mut() {
             o.remove("runner_pid");
+            o.remove("owner");
+            if ctx.restricted.is_some() {
+                o.remove("started");
+                o.remove("ended");
+                o.remove("pid");
+            }
         }
     }
     Ok(json!({"jobs": metas}))
@@ -462,7 +491,7 @@ pub fn list(ctx: &Ctx, body: Value) -> Result<Value> {
 pub fn kill(ctx: &Ctx, body: Value) -> Result<Value> {
     let req: IdReq =
         serde_json::from_value(body).map_err(|e| AppError::bad_request(e.to_string()))?;
-    let dir = ctx.st.jobs.job_dir(&req.id)?;
+    let dir = checked_dir(ctx, &req.id)?;
     let status = |d: &Path| {
         load_status(d)
             .and_then(|m| m["status"].as_str().map(|s| s.to_string()))
@@ -519,7 +548,7 @@ pub fn log<W: Write>(ctx: &Ctx, body: Value, w: &mut W) {
     let prep = (|| -> Result<(LogReq, PathBuf, File, u64)> {
         let req: LogReq =
             serde_json::from_value(body).map_err(|e| AppError::bad_request(e.to_string()))?;
-        let dir = ctx.st.jobs.job_dir(&req.id)?;
+        let dir = checked_dir(ctx, &req.id)?;
         let mut file = File::open(dir.join(LOG))?;
         let len = file.metadata()?.len();
         if req.offset > len {
@@ -543,6 +572,15 @@ pub fn log<W: Write>(ctx: &Ctx, body: Value, w: &mut W) {
     let (req, dir, mut file, snapshot) = match prep {
         Ok(x) => x,
         Err(e) => {
+            if e.code == "policy_denied" {
+                ctx.st.audit.log(
+                    &ctx.ip,
+                    &ctx.caller,
+                    "denied",
+                    false,
+                    json!({"path": "/v1/jobs/log", "error": e.message}),
+                );
+            }
             let _ = http::write_error(w, &e);
             return;
         }

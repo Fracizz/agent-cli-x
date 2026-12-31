@@ -76,6 +76,9 @@ pub struct PathRule {
 #[derive(Deserialize, Debug, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct Policy {
+    /// Optional named presets for restricted project tokens.
+    #[serde(default)]
+    pub profiles: BTreeMap<String, RestrictedProfile>,
     /// Allow read-only desktop observation independently of filesystem/exec permissions.
     #[serde(default)]
     pub desktop_capture: bool,
@@ -136,6 +139,7 @@ pub struct Policy {
 impl Default for Policy {
     fn default() -> Self {
         Self {
+            profiles: BTreeMap::new(),
             desktop_capture: false,
             net_proxy: false,
             net_proxy_local: false,
@@ -261,6 +265,10 @@ pub fn parse_config(text: &str, p: &Path) -> Result<Config> {
     }
     if cfg.token.len() < 16 {
         return Err(AppError::config("token too short (min 16 characters)"));
+    }
+    for (name, profile) in &cfg.policy.profiles {
+        validate_name(name, "profile")?;
+        validate_name(&profile.workspace, "workspace")?;
     }
     for name in cfg.workspaces.keys() {
         validate_name(name, "workspace")?;
@@ -805,15 +813,33 @@ pub fn move_peer(home: &Path, fingerprint: &str, old: &str, new: &str) -> Result
 pub const DEFAULT_TOKEN_NAME: &str = "default";
 
 /// 按调用方分别签发的 token（`agent-cli-x token add`）。只保存 sha256，不保存明文。
-#[derive(Serialize, Deserialize, Default)]
+#[derive(Serialize, Deserialize, Default, Clone)]
 pub struct Tokens {
     #[serde(default)]
     pub tokens: BTreeMap<String, TokenEntry>,
 }
 
+/// Snapshot at issuance, so moving the default workspace or editing a
+/// preset cannot silently expand an existing caller's access.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct RestrictedProfile {
+    pub workspace: String,
+    #[serde(default = "default_upload")]
+    pub upload: bool,
+    #[serde(default)]
+    pub download: bool,
+}
+
+fn default_upload() -> bool {
+    true
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct TokenEntry {
     pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restricted: Option<RestrictedProfile>,
     #[serde(default)]
     pub created: String,
     /// 禁止借道：此调用方发起的 exec / 后台任务里不能再调用 agent-cli-x 访问其他节点
@@ -846,8 +872,20 @@ pub fn tokens_path(home: &Path) -> PathBuf {
 pub fn load_tokens(home: &Path) -> Result<Tokens> {
     let p = tokens_path(home);
     match fs::read_to_string(&p) {
-        Ok(t) => toml::from_str(&t)
-            .map_err(|e| AppError::config(format!("failed to parse {}: {e}", p.display()))),
+        Ok(t) => {
+            let mut tokens: Tokens = toml::from_str(&t)
+                .map_err(|e| AppError::config(format!("failed to parse {}: {e}", p.display())))?;
+            for entry in tokens.tokens.values_mut() {
+                if entry.restricted.is_some() {
+                    entry.sha256 = entry
+                        .sha256
+                        .strip_prefix("restricted:")
+                        .ok_or_else(|| AppError::config("invalid restricted token marker"))?
+                        .to_string();
+                }
+            }
+            Ok(tokens)
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Tokens::default()),
         Err(e) => Err(e.into()),
     }
@@ -856,7 +894,13 @@ pub fn load_tokens(home: &Path) -> Result<Tokens> {
 pub fn save_tokens(home: &Path, tokens: &Tokens) -> Result<()> {
     fs::create_dir_all(home)?;
     let p = tokens_path(home);
-    let body = toml::to_string(tokens).map_err(|e| AppError::internal(e.to_string()))?;
+    // Older servers ignore unknown TOML fields. Keep them from accepting
+    // restricted credentials as ordinary full-access tokens.
+    let mut disk = tokens.clone();
+    for entry in disk.tokens.values_mut().filter(|t| t.restricted.is_some()) {
+        entry.sha256.insert_str(0, "restricted:");
+    }
+    let body = toml::to_string(&disk).map_err(|e| AppError::internal(e.to_string()))?;
     let text = format!(
         "# Maintained by `agent-cli-x token add/remove/rotate`: per-caller access tokens (sha256 only).\n\
 # Changes while serve is running apply within seconds; no restart needed.\n\n{body}"

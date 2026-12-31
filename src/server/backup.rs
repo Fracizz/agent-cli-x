@@ -29,9 +29,9 @@ pub struct Op {
 }
 
 impl Op {
-    pub fn new(home: &Path) -> Result<Self> {
-        let id = format!("{}-{}", util::compact_ts(), util::random_hex(3));
-        let dir = op_dir(home, &id)?;
+    pub fn new(ctx: &Ctx) -> Result<Self> {
+        let id = ctx.operation_id();
+        let dir = op_dir(&ctx.st.home, &id)?;
         fs::create_dir_all(&dir)?;
         Ok(Self {
             id,

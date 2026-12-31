@@ -10,7 +10,7 @@
 
 不加 `--workspace` 时，主机的用户主目录会作为工作区 `home`（可读写）提供，授权后即可直接操作。要加目录，在主机上执行 `agent-cli-x workspace add proj /home/me/proj --default`，或由已授权的调用端执行 `agent-cli-x workspace add build-01 proj /home/me/proj --default`。它会保留注释地修改 `config.toml`，按 `serve` 的规则校验并重启 `serve`，不用手改配置；配置了任意工作区后，自动的 `home` 工作区不再提供。工作区名至少 2 个字符；工作区在 Windows 的 `C:` 盘上时加 `--allow rcud` 放开写权限。
 
-临时授权可改用授权码：`agent-cli-x token add guest --code` 签发全权限临时令牌，默认 4 小时有效，`--ttl 8h` 延长到 8 小时；到期后调用返回 101，用 `token rotate guest` 续期；所有授权码都到期且tokens.toml 中没有长期令牌（默认令牌不计）时，`serve` 自动停止（退出码 0）。一次性使用时可跳过 `init`：本机未初始化时 `token add` 会先按默认值自动初始化；本机 `serve` 未运行时会提示先执行 `agent-cli-x serve`。
+临时授权可改用授权码：`agent-cli-x token add guest --code` 默认签发全权限临时令牌，可加 `--restricted` 启用[受限模式](#受限项目令牌)，默认 4 小时有效，`--ttl 8h` 延长到 8 小时；到期后调用返回 101，用 `token rotate guest` 续期；所有授权码都到期且tokens.toml 中没有长期令牌（默认令牌不计）时，`serve` 自动停止（退出码 0）。一次性使用时可跳过 `init`：本机未初始化时 `token add` 会先按默认值自动初始化；本机 `serve` 未运行时会提示先执行 `agent-cli-x serve`。
 
 如果配对时用了其他名字，把 `build-01` 换成登记的名字。需要再次查看默认令牌的配对命令时，在项目主机运行 `agent-cli-x whoami --pair`。
 
@@ -157,6 +157,38 @@ agent-cli-x peer set B --addr 10.0.0.3:47821
 - 桌面版是内嵌 CLI 的单个 exe，放在哪里都能直接运行。本机没有 CLI 时，它会放一份到 `~/.local/bin` 并加入用户 PATH；已有 CLI 时不会自动替换，由界面提示更新。使用 MyGo 原生绘制，无需 WebView2。
 - 桌面版的操作全部通过 CLI 完成，两者共用 `~/.agent-cli-x`。它自己的偏好保存在其中的 `desktop.json`。
 - 不再使用时：在设置里关闭“登录后自动打开”，从托盘退出，删除 exe 即可。CLI、自启任务和配置会保留，可用 `agent-cli-x autostart disable`、`agent-cli-x stop` 停掉服务。
+
+## 受限项目令牌
+
+适用于可信 AI 的防误操作场景。在被控机上使用已更新的 CLI 和服务端，按需签发或修改具名令牌。
+
+```bash
+agent-cli-x token add build --restricted --workspace proj
+agent-cli-x token add guest --restricted --code --ttl 4h
+agent-cli-x token set build --restricted --workspace proj
+agent-cli-x token set build --unrestricted
+```
+
+Windows 桌面端的邀请窗口也可勾选“受限模式”。建议指定项目工作区。省略时绑定当前默认工作区，未设置工作区时会使用自动开放的用户主目录 `home`。有多个工作区且无默认值时必须指定名称。默认令牌不支持受限模式。原有 `--no-relay` 独立生效。
+
+- `info` 显示受限状态、系统平台、Shell、工作区名称和传输权限，隐藏主机身份、启动时间、执行账号、真实目录和工具清单。
+- 文件接口和命令初始目录限于一个工作区，保留原有路径规则，额外排除 `.ssh`、`.env`、`localtime`、`timezone` 等敏感路径。默认允许上传和推送同步，拒绝下载、从本机复制到其他机器和拉取同步。读写文件与批量传输的权限分开处理。
+- 前台命令、`--script`、常见解释器的 `--stdin` 和后台任务都会检查常见的时间、时区、身份、环境、网络和代理查询。`date`、`Get-TimeZone`、`cat /etc/localtime` 会被拒绝。`ssh target date` 查询下游机器，允许执行。同一行另起的本机命令仍会检查。策略拒绝时返回 102，应停止该操作。
+- 服务端拒绝 `proxy`、`fetch` 两种下载路径、`forward`、桌面访问、远程服务和工作区管理、升级、回滚和清理备份。受限命令的常见 HTTP(S) 和 ALL 代理变量置空，仍能直接联网。
+- 受限调用方只能列出、读取和终止该令牌在同一工作区创建的受限任务。轮换令牌保留权限，新令牌看不到旧任务。已经运行的进程和连接沿用原权限。受限命令的执行审计省略命令正文，任务数据和输出仍可能包含敏感信息。
+
+需要调整批量传输时，可在被控机 `config.toml` 末尾追加模板。
+
+```toml
+[policy.profiles.review]
+workspace = "proj"
+upload = false
+download = true
+```
+
+使用 `agent-cli-x token add reviewer --profile review` 签发。令牌保存签发时的工作区名称和传输权限，修改模板后用 `agent-cli-x token set reviewer --profile review` 重新应用。工作区不存在时拒绝访问。请先更新被控机的 CLI 和运行中的服务，旧服务无法使用带受限标记的凭据。
+
+**适用边界**　命令匹配可能误判或漏判，无法检查磁盘上已有程序的内部行为。Shell 仍以服务账号权限运行，可以访问工作区以外的路径，项目文件、日志和程序输出也可能包含日期和主机信息。此模式不提供系统级隔离、断网或防泄漏保证。
 
 ## 安全与权限
 

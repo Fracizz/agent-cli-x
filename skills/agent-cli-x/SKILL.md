@@ -2,12 +2,12 @@
 name: agent-cli-x
 description: Run commands, inspect logs, search or edit files, sync code, fetch downloads, forward ports and view Windows desktops on registered peers. Use for remote builds, tests and troubleshooting.
 metadata:
-  version: "0.0.37"
+  version: "0.0.38"
 ---
 
 # agent-cli-x
 
-Skill version 0.0.37; if a flag is rejected, compare `agent-cli-x --version` and refresh via `agent-cli-x skill`.
+Skill version 0.0.38; if a flag is rejected, compare `agent-cli-x --version` and refresh via `agent-cli-x skill`.
 
 ## Choose the peer
 
@@ -71,6 +71,8 @@ agent-cli-x desktop screenshot B --out ./screen.png
 `fetch` and `proxy` need `net_proxy`. Supply `--sha256 HEX` from the publisher. Rerun to resume with a strong ETag or expected hash. Auto fallback sends the full URL to B. Use `--via proxy` for private HTTPS links. `proxy` runs a local command that must honor proxy variables. `forward` reaches B's loopback. Windows `desktop windows B` and screenshots require `desktop_capture`.
 
 ## Permissions and failures
+
+With a restricted token, keep file operations in its workspace. Do not query the peer's clock, time zone, identity, environment or network. Proxy, fetch, forwarding, desktop and admin are denied. Stop on policy denial (102).
 
 `exec` has the service user's rights. Never bypass denied paths, nest agent-cli-x inside remote exec, or read the peer's `.agent-cli-x` directory. Stop on relay denial. Ask a human about token or fingerprint errors. Never re-register to bypass a mismatch.
 

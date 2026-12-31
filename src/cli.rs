@@ -702,6 +702,55 @@ enum AutostartCmd {
     },
 }
 
+#[derive(clap::Args)]
+struct RestrictionArgs {
+    /// Guard against accidental host queries and disable proxy, desktop and admin access
+    #[arg(long, conflicts_with = "profile")]
+    restricted: bool,
+    /// Bind --restricted to a workspace (default: current default workspace)
+    #[arg(long, requires = "restricted")]
+    workspace: Option<String>,
+    /// Issue a restricted token from [policy.profiles.NAME]
+    #[arg(long)]
+    profile: Option<String>,
+}
+
+impl RestrictionArgs {
+    fn resolve(
+        &self,
+        cfg: &config::Config,
+        home: &std::path::Path,
+    ) -> Result<Option<config::RestrictedProfile>> {
+        if !self.restricted && self.profile.is_none() {
+            return Ok(None);
+        }
+        let ws = server::workspace::Workspaces::new(cfg, home)?;
+        let profile = if let Some(name) = &self.profile {
+            cfg.policy.profiles.get(name).cloned().ok_or_else(|| {
+                AppError::bad_request(format!("unknown restricted profile {name}"))
+            })?
+        } else {
+            let workspace = self
+                .workspace
+                .as_deref()
+                .or(ws.default_name())
+                .ok_or_else(|| AppError::bad_request("choose --restricted --workspace NAME"))?;
+            config::RestrictedProfile {
+                workspace: workspace.to_string(),
+                upload: true,
+                download: false,
+            }
+        };
+        if !ws.list().any(|(n, _)| n == &profile.workspace) {
+            return Err(AppError::bad_request(format!(
+                "unknown workspace {}",
+                profile.workspace
+            )));
+        }
+        Ok(Some(profile))
+    }
+}
+
 #[derive(Subcommand)]
 enum TokenCmd {
     /// Issue a token for a caller and print the `peer add` command it needs
@@ -710,7 +759,9 @@ enum TokenCmd {
         /// No relay: this caller's exec on this machine can't use agent-cli-x to reach other nodes or manage credentials
         #[arg(long)]
         no_relay: bool,
-        /// Authorization code: temporary full-access token that expires after --ttl (default 4h)
+        #[command(flatten)]
+        access: RestrictionArgs,
+        /// Authorization code: temporary token that expires after --ttl (default 4h)
         #[arg(long)]
         code: bool,
         /// Authorization code lifetime: 4h (default) or 8h
@@ -721,11 +772,16 @@ enum TokenCmd {
     Set {
         name: String,
         /// No relay
-        #[arg(long, required_unless_present = "allow_relay")]
+        #[arg(long, required_unless_present_any = ["allow_relay", "restricted", "profile", "unrestricted"])]
         no_relay: bool,
         /// Allow relay again
         #[arg(long, conflicts_with = "no_relay")]
         allow_relay: bool,
+        #[command(flatten)]
+        access: RestrictionArgs,
+        /// Remove the restricted profile without changing the relay flag
+        #[arg(long, conflicts_with_all = ["restricted", "profile"])]
+        unrestricted: bool,
     },
     /// List issued tokens (name, creation time, restrictions)
     List,
@@ -2113,13 +2169,20 @@ fn token(cmd: TokenCmd, json: bool) -> Result<i32> {
     let cfg = config::load_config(&home)?;
     let fp = tls::local_fingerprint(&home)?;
     let mut tokens = config::load_tokens(&home)?;
-    let issued = |name: &str, tok: &str, verb: &str, expires: Option<u64>| {
+    let issued = |name: &str,
+                  tok: &str,
+                  verb: &str,
+                  expires: Option<u64>,
+                  restricted: Option<&config::RestrictedProfile>| {
         let (cmd, others) = pair_command(&cfg.node_name(), &cfg.listen, tok, &fp);
         let exp = expires.map(util::unix_iso);
         // 签发的令牌要等本机 serve 运行后调用端才能用
         let serving = client::admin::local_serve_running(&cfg);
         if json {
             let mut v = json!({"name": name, "token": tok, "pair_command": cmd});
+            if let Some(profile) = restricted {
+                v["restricted"] = json!(profile);
+            }
             if !others.is_empty() {
                 v["other_ips"] = json!(others);
             }
@@ -2134,9 +2197,18 @@ fn token(cmd: TokenCmd, json: bool) -> Result<i32> {
             }
             println!("{v}");
         } else {
+            let rights = if let Some(p) = restricted {
+                eprintln!(
+                    "Restricted to workspace {} (command guardrails only, no sandbox)",
+                    p.workspace
+                );
+                "restricted"
+            } else {
+                "full access"
+            };
             match &exp {
                 Some(e) => {
-                    println!("{verb} authorization code `{name}` (full access, expires {e}; serve then stops unless a permanent token exists): {tok}")
+                    println!("{verb} authorization code `{name}` ({rights}, expires {e}; serve then stops unless a permanent token exists): {tok}")
                 }
                 None => println!("{verb} token `{name}`: {tok}"),
             }
@@ -2154,6 +2226,7 @@ fn token(cmd: TokenCmd, json: bool) -> Result<i32> {
         TokenCmd::Add {
             name,
             no_relay,
+            access,
             code,
             ttl,
         } => {
@@ -2170,11 +2243,18 @@ fn token(cmd: TokenCmd, json: bool) -> Result<i32> {
                     sha256: util::sha256_hex(tok.as_bytes()),
                     created: util::now_iso(),
                     no_relay,
+                    restricted: access.resolve(&cfg, &home)?,
                     expires: code.then(|| code_expiry(ttl)),
                 },
             );
             config::save_tokens(&home, &tokens)?;
-            issued(&name, &tok, "Issued", tokens.tokens[&name].expires);
+            issued(
+                &name,
+                &tok,
+                "Issued",
+                tokens.tokens[&name].expires,
+                tokens.tokens[&name].restricted.as_ref(),
+            );
             if no_relay && !json {
                 println!("This caller is barred from relaying: its exec on this machine can't use agent-cli-x to reach other nodes");
             }
@@ -2182,7 +2262,9 @@ fn token(cmd: TokenCmd, json: bool) -> Result<i32> {
         TokenCmd::Set {
             name,
             no_relay,
-            allow_relay: _,
+            allow_relay,
+            access,
+            unrestricted,
         } => {
             if name == DEFAULT_TOKEN_NAME {
                 return Err(AppError::bad_request(
@@ -2192,10 +2274,32 @@ fn token(cmd: TokenCmd, json: bool) -> Result<i32> {
             let Some(e) = tokens.tokens.get_mut(&name) else {
                 return Err(AppError::not_found(format!("No token named `{name}`")));
             };
-            e.no_relay = no_relay;
+            if no_relay || allow_relay {
+                e.no_relay = no_relay;
+            }
+            let profile = access.resolve(&cfg, &home)?;
+            let changed = unrestricted || profile.is_some();
+            if changed {
+                e.restricted = profile;
+            }
             config::save_tokens(&home, &tokens)?;
+            let entry = &tokens.tokens[&name];
             if json {
-                println!("{}", json!({"name": name, "no_relay": no_relay}));
+                let mut v = json!({"name": name, "no_relay": entry.no_relay});
+                if changed || entry.restricted.is_some() {
+                    v["restricted"] = json!(entry.restricted);
+                }
+                println!("{v}");
+            } else if changed {
+                println!(
+                    "token {name}: {}{}",
+                    if unrestricted {
+                        "unrestricted"
+                    } else {
+                        "restricted"
+                    },
+                    if entry.no_relay { ", no-relay" } else { "" }
+                );
             } else if no_relay {
                 println!("token `{name}` relay disabled (takes effect within seconds on a running serve)");
             } else {
@@ -2229,7 +2333,13 @@ fn token(cmd: TokenCmd, json: bool) -> Result<i32> {
                 expires = e.expires;
                 config::save_tokens(&home, &tokens)?;
             }
-            issued(&name, &tok, "Rotated", expires);
+            issued(
+                &name,
+                &tok,
+                "Rotated",
+                expires,
+                tokens.tokens.get(&name).and_then(|e| e.restricted.as_ref()),
+            );
             if !json {
                 println!("Old token invalidated (effective within seconds on a running serve); callers registered with it must re-run peer add");
             }
@@ -2258,6 +2368,9 @@ fn token(cmd: TokenCmd, json: bool) -> Result<i32> {
                 )
                 .chain(tokens.tokens.iter().map(|(n, e)| {
                     let mut v = json!({"name": n, "created": e.created, "no_relay": e.no_relay});
+                    if let Some(p) = &e.restricted {
+                        v["restricted"] = json!(p);
+                    }
                     if let Some(x) = e.expires {
                         v["expires"] = json!(util::unix_iso(x));
                         v["expired"] = json!(e.expired(now));
@@ -2277,7 +2390,12 @@ fn token(cmd: TokenCmd, json: bool) -> Result<i32> {
                         Some(x) => format!("\tcode until {}", util::unix_iso(x)),
                         None => String::new(),
                     };
-                    println!("{n}\t{}{flag}{exp}", e.created);
+                    let scope = e
+                        .restricted
+                        .as_ref()
+                        .map(|p| format!("\trestricted({})", p.workspace))
+                        .unwrap_or_default();
+                    println!("{n}\t{}{flag}{scope}{exp}", e.created);
                 }
             }
         }
@@ -3488,6 +3606,19 @@ fn print_read(v: &Value, peer: &str, path: &str, number: bool, json: bool, multi
 }
 
 fn print_info(name: &str, v: &Value) {
+    if v["restricted"] == true {
+        println!(
+            "{name}  restricted  {}/{}  shell: {}  workspace: {}  upload: {}  download: {}",
+            v["os"].as_str().unwrap_or("?"),
+            v["arch"].as_str().unwrap_or("?"),
+            v["shell"].as_str().unwrap_or("?"),
+            v["default_workspace"].as_str().unwrap_or("?"),
+            v["upload"],
+            v["download"]
+        );
+        println!("Host queries, proxy, forwarding, desktop and admin denied. Commands are not sandboxed.");
+        return;
+    }
     println!(
         "{name} → node {} ({}){}",
         v["node_name"].as_str().unwrap_or("?"),

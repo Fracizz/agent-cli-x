@@ -4041,3 +4041,169 @@ fn hub_relay_without_direct_route() {
     assert!(run(c, &["hub", "leave"]).status.success());
     assert_eq!(run(c, &["info", "via"]).status.code(), Some(109));
 }
+
+#[test]
+fn restricted_project_token() {
+    let env = setup_options(false, &[
+        ("net_proxy = false", "net_proxy = true"),
+        ("[policy]", "[policy.profiles.export]\nworkspace = \"proj\"\nupload = false\ndownload = true\n[policy]"),
+    ]);
+    let (s, c) = (&env.server_home, &env.client_home);
+    let ok = |home: &Path, args: &[&str]| {
+        let o = run(home, args);
+        assert!(o.status.success(), "{args:?}: {}", text(&o));
+        o
+    };
+    let deny = |args: &[&str]| {
+        let o = run(c, args);
+        assert_eq!(o.status.code(), Some(102), "{args:?}: {}", text(&o));
+    };
+    let issued = json_of(&ok(
+        s,
+        &["token", "add", "guest", "--restricted", "--code", "--json"],
+    ));
+    assert_eq!(issued["restricted"]["workspace"], "proj");
+    assert!(issued["expires"].is_string());
+    let disk = fs::read_to_string(s.join("tokens.toml")).unwrap();
+    assert!(disk.contains("restricted:"));
+    let pair = |v: &serde_json::Value| {
+        let o = run(
+            c,
+            &[
+                "peer",
+                "add",
+                "guest",
+                &env.listen,
+                "--token",
+                v["token"].as_str().unwrap(),
+                "--fingerprint",
+                &env.fp,
+            ],
+        );
+        assert!(o.status.success(), "{}", text(&o));
+    };
+    pair(&issued);
+    let info = json_of(&ok(c, &["info", "guest", "--json"]));
+    assert_eq!(info["restricted"], true);
+    assert_eq!(info["net_proxy"], false);
+    assert_eq!(info["port_forward"], false);
+    for k in [
+        "hostname",
+        "node_id",
+        "node_name",
+        "started",
+        "exec_user",
+        "pid",
+        "tools",
+        "registered_caller",
+    ] {
+        assert!(info.get(k).is_none(), "{info}");
+    }
+    assert!(info["workspaces"][0].get("path").is_none());
+    assert!(text(&ok(c, &["info", "guest"])).contains("restricted"));
+    ok(c, &["exec", "guest", "echo hello"]);
+    ok(c, &["read", "guest", "src/main.rs"]);
+    for cmd in [
+        "date",
+        "timedatectl",
+        "Get-Date",
+        "Get-TimeZone",
+        "hostname",
+        "ipconfig",
+        "cat /etc/localtime",
+    ] {
+        deny(&["exec", "guest", cmd]);
+    }
+    deny(&["exec", "guest", "--detach", "date"]);
+    deny(&[
+        "exec",
+        "guest",
+        "--env",
+        "HTTPS_PROXY=http://invalid",
+        "echo hello",
+    ]);
+    deny(&["exec", "guest", "echo before > blocked.txt; date"]);
+    assert!(!env.ws.join("blocked.txt").exists());
+    let input = env.ws.join("check.txt");
+    fs::write(&input, "echo safe\ndate\n").unwrap();
+    let file = input.to_str().unwrap();
+    deny(&["exec", "guest", "--script", file]);
+    deny(&["exec", "guest", "--stdin", file, "bash"]);
+    fs::write(env.ws.join("timezone"), "private-marker").unwrap();
+    deny(&["read", "guest", "timezone"]);
+    deny(&["read", "guest", "secrets/token.txt"]);
+    assert!(!text(&ok(c, &["ls", "guest", "."])).contains("timezone"));
+    assert_eq!(
+        run(c, &["grep", "guest", "private-marker"]).status.code(),
+        Some(1)
+    );
+    let target = env.ws.join("received.txt");
+    let dest = target.to_str().unwrap();
+    deny(&["get", "guest", "src/main.rs", dest]);
+    let uploaded = json_of(&ok(c, &["put", "guest", file, "copy.txt", "--json"]));
+    assert!(!uploaded["op_id"].as_str().unwrap().contains('-'));
+    deny(&["proxy", "guest", "--", "unused"]);
+    deny(&["forward", "guest", "8731", "--", "unused"]);
+    for via in ["auto", "proxy", "peer"] {
+        deny(&[
+            "fetch",
+            "guest",
+            "http://127.0.0.1:1/",
+            "--via",
+            via,
+            "--out",
+            dest,
+        ]);
+    }
+    deny(&["desktop", "windows", "guest"]);
+    deny(&["restart", "guest"]);
+    let start = |peer| json_of(&ok(c, &["exec", peer, "--detach", "--json", "echo job"]));
+    let other = start("b");
+    let other_id = other["job_id"].as_str().unwrap();
+    deny(&["job", "logs", "guest", other_id]);
+    deny(&["job", "kill", "guest", other_id]);
+    let own = start("guest");
+    let id = own["job_id"].as_str().unwrap();
+    assert!(!id.contains('-'));
+    ok(c, &["job", "logs", "guest", id, "--follow"]);
+    let jobs = json_of(&ok(c, &["job", "list", "guest", "--json"]));
+    assert_eq!(jobs["jobs"].as_array().unwrap().len(), 1);
+    assert_eq!(jobs["jobs"][0]["id"], id);
+    for k in ["owner", "started", "ended", "pid"] {
+        assert!(jobs["jobs"][0].get(k).is_none());
+    }
+    ok(
+        s,
+        &["token", "set", "guest", "--profile", "export", "--no-relay"],
+    );
+    wait_code(c, &["get", "guest", "src/main.rs", dest], 0);
+    assert_eq!(
+        fs::read(&target).unwrap(),
+        fs::read(env.ws.join("src/main.rs")).unwrap()
+    );
+    deny(&["put", "guest", file, "another.txt"]);
+    ok(s, &["token", "set", "guest", "--allow-relay"]);
+    assert!(json_of(&ok(s, &["token", "list", "--json"]))[1]["restricted"]["download"] == true);
+    let rotated = json_of(&ok(s, &["token", "rotate", "guest", "--json"]));
+    assert_eq!(rotated["restricted"]["download"], true);
+    wait_code(c, &["info", "guest"], 101);
+    ok(c, &["peer", "remove", "guest"]);
+    pair(&rotated);
+    deny(&["exec", "guest", "date"]);
+    deny(&["job", "logs", "guest", id]);
+    ok(s, &["token", "set", "guest", "--unrestricted"]);
+    wait_code(c, &["read", "guest", "timezone"], 0);
+    ok(
+        s,
+        &[
+            "token",
+            "set",
+            "guest",
+            "--restricted",
+            "--workspace",
+            "proj",
+        ],
+    );
+    wait_code(c, &["read", "guest", "timezone"], 102);
+    ok(c, &["read", "b", "timezone"]);
+}

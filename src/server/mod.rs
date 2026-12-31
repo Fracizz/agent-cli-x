@@ -13,6 +13,7 @@ mod jobs;
 pub mod log;
 mod netproxy;
 mod recycle;
+mod restricted;
 pub mod transfer;
 pub mod upgrade;
 mod warm;
@@ -64,7 +65,7 @@ pub const FEATURES: &[&str] = &[
 
 pub struct State {
     pub cfg: Config,
-    pub ws: Workspaces,
+    pub ws: Arc<Workspaces>,
     pub home: PathBuf,
     pub audit: audit::Audit,
     pub jobs: jobs::Jobs,
@@ -84,6 +85,9 @@ type Conn = BufReader<StreamOwned<ServerConnection, TcpStream>>;
 
 pub struct Ctx {
     pub st: Arc<State>,
+    pub ws: Arc<Workspaces>,
+    pub restricted: Option<config::RestrictedProfile>,
+    job_owner: Option<String>,
     pub ip: String,
     /// 通过鉴权的 token 名称（默认 token 为 `default`）。
     pub caller: String,
@@ -94,6 +98,24 @@ pub struct Ctx {
     /// 连接来自本机（回环地址，或源地址与本机监听地址相同）；stop 只接受本机请求。
     pub same_host: bool,
     relayed: bool,
+}
+
+impl Ctx {
+    fn operation_id(&self) -> String {
+        if self.restricted.is_some() {
+            util::random_hex(12)
+        } else {
+            format!("{}-{}", util::compact_ts(), util::random_hex(3))
+        }
+    }
+
+    fn audit_command<'a>(&self, cmd: &'a str) -> &'a str {
+        if self.restricted.is_some() {
+            "[restricted]"
+        } else {
+            cmd
+        }
+    }
 }
 
 /// 启动服务端。`wait_port_secs > 0` 时端口被占用会重试这么久（升级后新进程等待旧进程退出）。
@@ -294,7 +316,7 @@ fn serve_inner(home: &Path, wait_port_secs: u64, background_child: bool) -> Resu
         tls: tls_cfg,
         net: admin::Net::default(),
         cfg,
-        ws,
+        ws: Arc::new(ws),
         active: Arc::new(AtomicUsize::new(0)),
     });
     warm.refill();
@@ -448,15 +470,34 @@ fn handle_conn(st: Arc<State>, tcp: TcpStream, relayed: bool) {
                 });
             }
         };
+        let ws = if let Some(profile) = &caller.restricted {
+            let check = restricted::authorize(profile, &req.path)
+                .and_then(|_| st.ws.restricted(&profile.workspace));
+            match check {
+                Ok(view) => Arc::new(view),
+                Err(e) => {
+                    st.audit.log(
+                        &ip,
+                        &caller.name,
+                        "denied",
+                        false,
+                        json!({"error": e.message}),
+                    );
+                    return Err(e);
+                }
+            }
+        } else {
+            Arc::clone(&st.ws)
+        };
         if !is_streaming_upload(&req.path) {
             req.body = http::read_body(&mut conn, req.content_length, max_body)?;
         }
-        Ok((req, caller))
+        Ok((req, caller, ws))
     })();
     match req {
         Err(e) => {
             let _ = http::write_error(conn.get_mut(), &e);
-            if e.code == "auth" {
+            if matches!(e.code.as_str(), "auth" | "policy_denied") {
                 // Windows 在仍有未读上传数据时 close 会发 RST，可能丢掉已经发出的 401。
                 // 先结束响应方向，再限时清空在途密文；不解析、分配或等待整个请求体。
                 let stream = conn.get_mut();
@@ -467,12 +508,15 @@ fn handle_conn(st: Arc<State>, tcp: TcpStream, relayed: bool) {
                 return;
             }
         }
-        Ok((req, caller)) => {
+        Ok((req, caller, ws)) => {
             let ctx = Ctx {
                 st: Arc::clone(&st),
                 ip,
                 caller: caller.name,
                 no_relay: caller.no_relay,
+                ws,
+                restricted: caller.restricted,
+                job_owner: caller.job_owner,
                 local_port,
                 same_host,
                 relayed,
@@ -637,6 +681,18 @@ fn info(ctx: &Ctx, body: &Value) -> Value {
             true,
             json!({"hostname": name.trim()}),
         );
+    }
+    if let Some(p) = &ctx.restricted {
+        return json!({
+            "restricted": true, "version": http::VERSION,
+            "os": std::env::consts::OS, "arch": std::env::consts::ARCH,
+            "shell": platform::default_shell().name(),
+            "features": ["exec_stdin", "put_stream", "sync"],
+            "net_proxy": false, "port_forward": false,
+            "caller_no_relay": ctx.no_relay,
+            "workspaces": [{"name": p.workspace}], "default_workspace": p.workspace,
+            "upload": p.upload, "download": p.download,
+        });
     }
     let mut v = info_base(ctx);
     if ctx.relayed {

@@ -27,8 +27,7 @@ struct Inner {
     cfg_mtime: Option<SystemTime>,
     tok_mtime: Option<SystemTime>,
     default: String,
-    /// (名称, token 的 sha256, 是否禁止借道, 授权码到期时间)
-    named: Vec<(String, String, bool, Option<u64>)>,
+    named: Vec<(String, config::TokenEntry)>,
 }
 
 /// 鉴权结果。
@@ -43,6 +42,8 @@ pub enum Check {
 pub struct Caller {
     pub name: String,
     pub no_relay: bool,
+    pub restricted: Option<config::RestrictedProfile>,
+    pub job_owner: Option<String>,
 }
 
 fn mtime(p: &Path) -> Option<SystemTime> {
@@ -81,8 +82,8 @@ impl Auth {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         self.maybe_reload(&mut g);
         let mut c = Codes::default();
-        for (name, _, _, expires) in &g.named {
-            match expires {
+        for (name, token) in &g.named {
+            match &token.expires {
                 None => c.permanent += 1,
                 Some(e) if now >= *e => c.expired.push(name.clone()),
                 Some(_) => c.valid += 1,
@@ -100,7 +101,10 @@ impl Auth {
                     .tokens
                     .into_iter()
                     .filter(|(n, _)| n != DEFAULT_TOKEN_NAME)
-                    .map(|(n, e)| (n, e.sha256.to_ascii_lowercase(), e.no_relay, e.expires))
+                    .map(|(n, mut e)| {
+                        e.sha256.make_ascii_lowercase();
+                        (n, e)
+                    })
                     .collect();
             }
             // 解析失败时保留旧列表，避免一次误编辑让所有调用方掉线
@@ -139,19 +143,28 @@ impl Auth {
             who = Some(Caller {
                 name: DEFAULT_TOKEN_NAME.to_string(),
                 no_relay: false,
+                restricted: None,
+                job_owner: None,
             });
         }
         let h = util::sha256_hex(got.as_bytes());
         let now = util::unix_now();
         let mut expired = None;
-        for (name, sha, no_relay, expires) in &g.named {
-            if util::ct_eq(h.as_bytes(), sha.as_bytes()) && who.is_none() && expired.is_none() {
-                if expires.is_some_and(|e| now >= e) {
+        for (name, token) in &g.named {
+            if util::ct_eq(h.as_bytes(), token.sha256.as_bytes())
+                && who.is_none()
+                && expired.is_none()
+            {
+                if token.expired(now) {
                     expired = Some(name.clone());
                 } else {
                     who = Some(Caller {
                         name: name.clone(),
-                        no_relay: *no_relay,
+                        no_relay: token.no_relay,
+                        restricted: token.restricted.clone(),
+                        job_owner: token.restricted.as_ref().map(|p| {
+                            util::sha256_hex(format!("job:{h}:{}", p.workspace).as_bytes())
+                        }),
                     });
                 }
             }

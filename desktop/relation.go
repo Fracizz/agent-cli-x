@@ -48,14 +48,19 @@ type RelationMap struct {
 	Incoming []Visitor  `json:"incoming"`
 }
 
+type restrictedProfile struct {
+	Workspace string `json:"workspace"`
+}
+
 type tokenInfo struct {
-	Name     string `json:"name"`
-	Created  string `json:"created"`
-	NoRelay  bool   `json:"no_relay"`
-	IP       string `json:"ip,omitempty"`
-	Hostname string `json:"hostname,omitempty"`
-	Expires  string `json:"expires"`
-	Expired  bool   `json:"expired"`
+	Restricted *restrictedProfile `json:"restricted,omitempty"`
+	Name       string             `json:"name"`
+	Created    string             `json:"created"`
+	NoRelay    bool               `json:"no_relay"`
+	IP         string             `json:"ip,omitempty"`
+	Hostname   string             `json:"hostname,omitempty"`
+	Expires    string             `json:"expires"`
+	Expired    bool               `json:"expired"`
 }
 
 type visit struct{ token, ip, last, hostname string }

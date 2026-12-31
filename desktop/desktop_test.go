@@ -124,11 +124,21 @@ func TestPairTarget(t *testing.T) {
 }
 
 func TestInviteArgs(t *testing.T) {
-	first, err := inviteArgs("  ", 4, true, false)
+	opts := inviteOptions{restricted: true, workspace: "proj"}
+	args, err := inviteArgs("guest", 4, opts)
+	if err != nil || strings.Join(args, " ") != "token add guest --code --ttl 4h --restricted --workspace proj" {
+		t.Fatalf("restricted invitation: %v %v", args, err)
+	}
+	opts.renew = true
+	args, err = inviteArgs("guest", 4, opts)
+	if err != nil || strings.Join(args, " ") != "token rotate guest --ttl 4h" {
+		t.Fatalf("renewal: %v %v", args, err)
+	}
+	first, err := inviteArgs("  ", 4, inviteOptions{noRelay: true})
 	if err != nil || !regexp.MustCompile(`^token add acx-guest-[0-9a-f]{16} --code --ttl 4h --no-relay$`).MatchString(strings.Join(first, " ")) {
 		t.Fatalf("匿名邀请：%v %v", first, err)
 	}
-	next, err := inviteArgs("", 4, true, false)
+	next, err := inviteArgs("", 4, inviteOptions{noRelay: true})
 	if err != nil || slices.Equal(first, next) {
 		t.Fatal("每次留空都应生成独立邀请")
 	}
@@ -145,7 +155,7 @@ func TestInviteArgs(t *testing.T) {
 		{"", 4, true, ""},
 		{"default", 0, true, ""}, {"a", 1, true, ""}, {"--help", 4, true, ""},
 	} {
-		args, err := inviteArgs(tc.name, tc.hours, true, tc.renew)
+		args, err := inviteArgs(tc.name, tc.hours, inviteOptions{noRelay: true, renew: tc.renew})
 		if (err != nil) != (tc.want == "") || strings.Join(args, " ") != tc.want {
 			t.Errorf("%+v: %v %v", tc, args, err)
 		}

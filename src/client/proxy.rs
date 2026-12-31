@@ -155,6 +155,9 @@ pub(super) fn size(n: u64) -> String {
 fn preflight(client: &Client) -> Result<()> {
     let info = client.info(CALL)?;
     let name = &client.name;
+    if info["restricted"] == true {
+        return Err(AppError::denied("restricted token: proxy denied"));
+    }
     let supported = info["features"]
         .as_array()
         .is_some_and(|f| f.iter().any(|v| v == "net_proxy"));

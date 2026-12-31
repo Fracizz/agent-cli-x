@@ -2,6 +2,12 @@
 
 Chinese version: [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md). Every release needs an entry in both files; the release workflow combines them into bilingual release notes.
 
+## 0.0.38
+
+- Enable restricted mode for a named token with `token add` or `token set` and `--restricted`, or select it in the Windows invitation dialog. Existing tokens keep their permissions. Named profiles can customize uploads and downloads.
+- Restricted tokens limit file operations to one workspace, hide host details and other callers' jobs, and disable proxy, fetch, port forwarding, desktop access and remote administration.
+- General commands still run. The peer checks common local time, time zone, identity and network queries in commands, scripts, interpreter input and background jobs. Downstream queries such as `ssh target date` remain available. These checks help prevent mistakes and provide no OS isolation.
+
 ## 0.0.37
 
 - Automatic pairing invitations skip recognized proxy adapters. VPNs and external Hyper-V switches remain eligible.

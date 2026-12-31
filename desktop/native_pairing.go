@@ -345,13 +345,17 @@ func (s *nativeApp) inviteDialog(who string, renewal *tokenInfo) {
 		return
 	}
 	heading, action, kind := T("邀请访问本机"), T("生成邀请"), "primary"
-	name, restricted := "", true
+	name, noRelay := "", true
+	restricted, workspace := false, ""
 	permanent := renewal != nil && renewal.Expires == ""
 	period := 0
 	periods := []string{T("4 小时"), T("8 小时")}
 	if renewal != nil {
 		heading, action, kind = T("重新邀请 %s", pairInviteName(*renewal)), T("生成新邀请"), "destroy"
-		name, restricted = renewal.Name, renewal.NoRelay
+		name, noRelay = renewal.Name, renewal.NoRelay
+		if renewal.Restricted != nil {
+			restricted, workspace = true, renewal.Restricted.Workspace
+		}
 	} else {
 		periods = append(periods, T("长期"))
 	}
@@ -374,17 +378,29 @@ func (s *nativeApp) inviteDialog(who string, renewal *tokenInfo) {
 		} else {
 			muted(c, T("到期自动失效。如果没有其他长期访问者，本机服务届时也会一起停止。"))
 		}
-		s.toggle(c, "invite-relay", T("不允许借道本机访问其他机器"), T("对方在本机执行命令时，不能使用本机保存的其他机器的令牌"), restricted, renewal != nil, func(on bool) { restricted = on })
+		s.toggle(c, "invite-relay", T("不允许借道本机访问其他机器"), T("对方在本机执行命令时，不能使用本机保存的其他机器的令牌"), noRelay, renewal != nil, func(on bool) { noRelay = on })
+		s.toggle(c, "invite-restricted", T("受限模式"), T("防止误查本机时间、时区和身份，禁用代理、桌面和远程管理。命令仍可自由执行。"), restricted, renewal != nil, func(on bool) { restricted = on })
+		if restricted {
+			if renewal != nil {
+				muted(c, T("受限工作区 %s", workspace))
+			} else {
+				s.field(c, "invite-workspace", T("工作区名称"), T("留空使用默认工作区"), &workspace, false)
+				if len(asMap(asMap(s.overview.Self)["workspaces"])) == 0 {
+					muted(c, T("没有指定目录，默认开放你的用户目录"))
+				}
+			}
+		}
 		note(c, T("对方可以用你的身份在本机执行命令，请只邀请信任的人。"))
 		row(c, func() {
 			spacer(c)
 			s.btn(c, "invite-cancel", T("取消"), "quiet", s.closeDialog)
 			s.btn(c, "invite-create", action, kind, func() {
-				alias, noRelay, renew := strings.TrimSpace(name), restricted, renewal != nil
+				alias := strings.TrimSpace(name)
+				opts := inviteOptions{noRelay: noRelay, renew: renewal != nil, restricted: restricted, workspace: workspace}
 				var result any
 				s.run(func() error {
 					var err error
-					result, err = s.d.Invite(s.ctx, alias, hours, noRelay, renew)
+					result, err = s.d.Invite(s.ctx, alias, hours, opts)
 					return err
 				}, func() {
 					s.inviteResult(asMap(result))
@@ -633,6 +649,9 @@ func (s *nativeApp) accessVisitor(c *ui.Context, t tokenInfo) {
 	}
 	if t.Created != "" {
 		details = append(details, T("%s 签发", pairWhen(t.Created)))
+	}
+	if t.Restricted != nil {
+		details = append(details, T("受限工作区 %s", t.Restricted.Workspace))
 	}
 	if t.NoRelay {
 		details = append(details, T("不可借道"))

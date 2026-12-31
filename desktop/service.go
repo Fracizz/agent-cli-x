@@ -378,10 +378,14 @@ func resultError(out []byte, err error) error {
 
 // ---------- 邀请与令牌 ----------
 
-// 重新签发保留访问限制，临时授权仍只能选 4 或 8 小时。
-func inviteArgs(name string, hours int, noRelay, renew bool) ([]string, error) {
+type inviteOptions struct {
+	noRelay, renew, restricted bool
+	workspace                  string
+}
+
+func inviteArgs(name string, hours int, opts inviteOptions) ([]string, error) {
 	name = strings.TrimSpace(name)
-	if name == "" && !renew {
+	if name == "" && !opts.renew {
 		// 首次连接前不知道对方的 IP。保持每份邀请独立，撤销时不依赖 IP。
 		var id [8]byte
 		rand.Read(id[:])
@@ -391,7 +395,7 @@ func inviteArgs(name string, hours int, noRelay, renew bool) ([]string, error) {
 		return nil, err
 	}
 	args := []string{"token", "add", name}
-	if renew {
+	if opts.renew {
 		if name == defaultToken {
 			return nil, errf("不能重新签发默认令牌")
 		}
@@ -400,21 +404,30 @@ func inviteArgs(name string, hours int, noRelay, renew bool) ([]string, error) {
 	switch hours {
 	case 0:
 	case 4, 8:
-		if !renew {
+		if !opts.renew {
 			args = append(args, "--code")
 		}
 		args = append(args, "--ttl", fmt.Sprintf("%dh", hours))
 	default:
 		return nil, errf("有效期只能是长期、4 小时或 8 小时")
 	}
-	if noRelay && !renew {
+	if opts.restricted && !opts.renew {
+		args = append(args, "--restricted")
+		if ws := strings.TrimSpace(opts.workspace); ws != "" {
+			if err := checkPeer(ws); err != nil {
+				return nil, err
+			}
+			args = append(args, "--workspace", ws)
+		}
+	}
+	if opts.noRelay && !opts.renew {
 		args = append(args, "--no-relay")
 	}
 	return args, nil
 }
 
-func (d *Desk) Invite(ctx context.Context, name string, hours int, noRelay, renew bool) (any, error) {
-	args, err := inviteArgs(name, hours, noRelay, renew)
+func (d *Desk) Invite(ctx context.Context, name string, hours int, opts inviteOptions) (any, error) {
+	args, err := inviteArgs(name, hours, opts)
 	if err != nil {
 		return nil, err
 	}

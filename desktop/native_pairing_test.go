@@ -94,9 +94,9 @@ func TestNativePairingAndAccess(t *testing.T) {
 	oldFP := "sha256:" + strings.Repeat("1", 64)
 	newFP := "sha256:" + strings.Repeat("2", 64)
 	s := &nativeApp{ctx: t.Context(), d: &Desk{}, ready: true, page: "access", overview: Overview{Initialized: true, Self: map[string]any{"workspaces": map[string]any{"work": "/example"}}}, machines: []Machine{{Name: "demo", Fingerprint: oldFP}}}
-	s.pair.tokens = []tokenInfo{{Name: defaultToken}, {Name: "guest", NoRelay: true, Expires: "2025-01-01T00:00:00Z", Expired: true}}
+	s.pair.tokens = []tokenInfo{{Name: defaultToken}, {Name: "guest", NoRelay: true, Restricted: &restrictedProfile{Workspace: "work"}, Expires: "2025-01-01T00:00:00Z", Expired: true}}
 	tt := ui.NewTester(s.view, 1024, 800)
-	for _, want := range []string{"guest", T("已过期"), T("不可借道"), "/example"} {
+	for _, want := range []string{"guest", T("已过期"), T("不可借道"), T("受限工作区 %s", "work"), "/example"} {
 		if !tt.HasText(want) {
 			t.Fatalf("access view missing %q", want)
 		}
@@ -112,7 +112,7 @@ func TestNativePairingAndAccess(t *testing.T) {
 	if err := tt.Click(T("重新邀请")); err != nil {
 		t.Fatal(err)
 	}
-	if _, found := tt.Find(T("长期")); found || !tt.HasText(T("生成新邀请")) {
+	if _, found := tt.Find(T("长期")); found || !tt.HasText(T("生成新邀请")) || !tt.HasText(T("受限模式")) {
 		t.Fatal("temporary renewal must not become permanent")
 	}
 	s.addDialog(&Pairing{Name: "peer", Addr: "192.0.2.1:47821", Token: "dummy-secret", Fingerprint: newFP}, "demo")

@@ -59,7 +59,7 @@ fn max_entries() -> usize {
 
 pub fn ls(ctx: &Ctx, body: Value) -> Result<Value> {
     let req: LsReq = parse(body)?;
-    let r = ctx.st.ws.resolve(&req.path)?;
+    let r = ctx.ws.resolve(&req.path)?;
     if !r.abs.is_dir() {
         return Err(AppError::bad_request(format!(
             "{} is not a directory",
@@ -72,7 +72,7 @@ pub fn ls(ctx: &Ctx, body: Value) -> Result<Value> {
         .map_err(|e| AppError::internal(e.to_string()))?
         .len();
     let page_bytes = PAGE_BYTES.saturating_sub(metadata_bytes);
-    let st = Arc::clone(&ctx.st);
+    let view = Arc::clone(&ctx.ws);
     let ws_name = r.ws.clone();
     let root = r.root.clone();
     let walker = ignore::WalkBuilder::new(&r.abs)
@@ -85,7 +85,7 @@ pub fn ls(ctx: &Ctx, body: Value) -> Result<Value> {
         .parents(true)
         .sort_by_file_name(|a, b| a.cmp(b))
         .filter_entry(move |e| {
-            e.file_name() != ".git" && st.ws.denied_by(&ws_name, &root, e.path()).is_none()
+            e.file_name() != ".git" && view.denied_by(&ws_name, &root, e.path()).is_none()
         })
         .build();
     let mut entries = Vec::new();
@@ -161,7 +161,7 @@ pub fn ls(ctx: &Ctx, body: Value) -> Result<Value> {
 /// 与 ls 相同的遍历规则：遵守 .gitignore、跳过 .git 与黑名单路径；
 /// 按文件名排序，保证分页（grep --offset）在多次调用之间结果一致。
 fn walker(ctx: &Ctx, r: &Resolved, globs: &[String]) -> Result<ignore::Walk> {
-    let st = Arc::clone(&ctx.st);
+    let view = Arc::clone(&ctx.ws);
     let ws_name = r.ws.clone();
     let root = r.root.clone();
     let mut builder = ignore::WalkBuilder::new(&r.abs);
@@ -174,7 +174,7 @@ fn walker(ctx: &Ctx, r: &Resolved, globs: &[String]) -> Result<ignore::Walk> {
         .parents(true)
         .sort_by_file_name(|a, b| a.cmp(b))
         .filter_entry(move |e| {
-            e.file_name() != ".git" && st.ws.denied_by(&ws_name, &root, e.path()).is_none()
+            e.file_name() != ".git" && view.denied_by(&ws_name, &root, e.path()).is_none()
         });
     if !globs.is_empty() {
         let mut ob = ignore::overrides::OverrideBuilder::new(&r.abs);
@@ -221,7 +221,7 @@ pub fn find(ctx: &Ctx, body: Value) -> Result<Value> {
     if req.pattern.trim().is_empty() {
         return Err(AppError::bad_request("pattern must not be empty"));
     }
-    let r = ctx.st.ws.resolve(&req.path)?;
+    let r = ctx.ws.resolve(&req.path)?;
     if !r.abs.is_dir() {
         return Err(AppError::bad_request(format!(
             "{} is not a directory",
@@ -498,7 +498,7 @@ pub fn grep(ctx: &Ctx, body: Value) -> Result<Value> {
         .size_limit(8 * 1024 * 1024)
         .build()
         .map_err(|e| AppError::bad_request(format!("invalid regex: {e}")))?;
-    let r = ctx.st.ws.resolve(&req.path)?;
+    let r = ctx.ws.resolve(&req.path)?;
     if !r.exists {
         return Err(AppError::not_found(format!(
             "path not found: {}",
@@ -656,7 +656,7 @@ fn read_line_prefix<R: BufRead>(
 
 pub fn read(ctx: &Ctx, body: Value) -> Result<Value> {
     let req: ReadReq = parse(body)?;
-    let r = ctx.st.ws.resolve(&req.path)?;
+    let r = ctx.ws.resolve(&req.path)?;
     if !r.exists || !r.abs.is_file() {
         return Err(AppError::not_found(format!(
             "file not found: {}",
@@ -820,7 +820,7 @@ pub fn write(ctx: &Ctx, body: Value) -> Result<Value> {
             "content exceeds max_write_kb ({max} bytes)"
         )));
     }
-    let r = ctx.st.ws.resolve_write(&req.path)?;
+    let r = ctx.ws.resolve_write(&req.path)?;
     if r.rel.is_empty() || r.abs.is_dir() {
         return Err(AppError::bad_request(format!(
             "{} is a directory",
@@ -835,7 +835,7 @@ pub fn write(ctx: &Ctx, body: Value) -> Result<Value> {
     let _guard = lock_path(&r.abs);
     let need_mkdir = !parent.is_dir();
     check_expect_sha(&r.abs, &req.expect_sha)?;
-    let mut op = backup::Op::new(&ctx.st.home)?;
+    let mut op = backup::Op::new(ctx)?;
     if need_mkdir {
         // 记录新建的目录，rollback 时一并删除
         op.create_dirs(&r.root, parent, &r.ws)?;
@@ -1066,7 +1066,7 @@ pub fn edit(ctx: &Ctx, body: Value) -> Result<Value> {
         }],
         (None, _, _) => return Err(AppError::bad_request("missing old/new or edits")),
     };
-    let r = ctx.st.ws.resolve_write(&req.path)?;
+    let r = ctx.ws.resolve_write(&req.path)?;
     if !r.exists || !r.abs.is_file() {
         return Err(AppError::not_found(format!(
             "file not found: {}",
@@ -1099,7 +1099,7 @@ pub fn edit(ctx: &Ctx, body: Value) -> Result<Value> {
         data.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
     }
     data.extend_from_slice(out.text.as_bytes());
-    let mut op = backup::Op::new(&ctx.st.home)?;
+    let mut op = backup::Op::new(ctx)?;
     op.add(&r.abs, &r.display())?;
     let op_id = op.id.clone();
     util::atomic_write(&r.abs, &data)?;
@@ -1154,7 +1154,7 @@ enum RmKind {
 /// 符号链接只删除链接本身，不跟随。
 pub fn rm(ctx: &Ctx, body: Value) -> Result<Value> {
     let req: RmReq = parse(body)?;
-    let ws = &ctx.st.ws;
+    let ws = &ctx.ws;
     let r = ws.resolve_entry(&req.path)?;
     if r.rel.is_empty() {
         return Err(AppError::bad_request("cannot delete workspace root"));
@@ -1223,7 +1223,7 @@ pub fn rm(ctx: &Ctx, body: Value) -> Result<Value> {
         "permanent"
     } else {
         let trashed = if ctx.st.cfg.policy.rm_use_trash {
-            let mut op = backup::Op::new(&ctx.st.home)?;
+            let mut op = backup::Op::new(ctx)?;
             match super::recycle::move_to_trash(&r.abs) {
                 Ok(receipt) => {
                     if !receipt.identified() {
@@ -1259,7 +1259,7 @@ pub fn rm(ctx: &Ctx, body: Value) -> Result<Value> {
                     ctx.st.cfg.policy.max_transfer_mb
                 )));
             }
-            let mut op = backup::Op::new(&ctx.st.home)?;
+            let mut op = backup::Op::new(ctx)?;
             for (abs, display, kind) in &items {
                 match kind {
                     RmKind::Dir => op.add_removed_dir(abs, display)?,

@@ -42,7 +42,7 @@ Each host can run the same binary as a client and server. Pairing authorises a c
 | `doctor [--no-peers]` | check config, local service, start at boot, firewall, peers and their versions |
 | `firewall status\|open\|close` | inbound firewall rule for this machine. `serve` checks it once at startup: when the rule is missing it adds it if running as admin/root, otherwise prints one line with the command to run. `open` adds it by hand (Windows: a per-program rule `agent-cli-x`, valid for any port and across restarts and upgrades; asks for UAC in an interactive terminal. Linux: allows the listen port in ufw/firewalld, needs root: `sudo agent-cli-x firewall open --port N`). `close` removes what agent-cli-x added. Set `AGENT_CLI_X_FIREWALL=off` to keep `serve` from touching the firewall |
 | `autostart status\|enable\|disable` | start `serve` at boot (Windows scheduled task, for the current user). `enable` registers or repairs the task and needs one UAC prompt; `--firewall` adds the inbound rule with the same prompt. Without an interactive terminal it prints the command to run instead, unless `--uac` is given. `--hub` manages `hub serve` instead: `enable --hub` also starts it, `disable --hub` stops it. On Linux see [Start at boot](#start-at-boot-recommended) |
-| `token add\|list\|set\|remove\|rotate` | per-caller tokens for this machine (`rotate default` replaces the config token); `add <name> --no-relay` / `set <name> --no-relay\|--allow-relay` stops that caller from hopping to other machines through this one; `add <name> --code [--ttl 8h]` issues an authorization code: a full-access temporary token valid 4h by default (or 8h), rejected with 101 once expired; when every code has expired and no permanent caller token exists (the default token does not count), `serve` stops itself (exit 0); `rotate <name> [--ttl 8h]` renews it |
+| `token add\|list\|set\|remove\|rotate` | per-caller tokens for this machine (`rotate default` replaces the config token); `add <name> --no-relay` / `set <name> --no-relay\|--allow-relay` stops that caller from hopping to other machines through this one; `add <name> --code [--ttl 8h]` issues an authorization code: a temporary token (full access by default, [restricted](#restricted-project-tokens) with `--restricted`) valid 4h by default (or 8h), rejected with 101 once expired; when every code has expired and no permanent caller token exists (the default token does not count), `serve` stops itself (exit 0); `rotate <name> [--ttl 8h]` renews it |
 | `peer add\|set\|list\|remove` | manage peers (`~/.agent-cli-x/peers.toml`); `list` shows the cached OS/arch and shell, refreshed by `peer add`, `info`, `upgrade` and `cp`; `set <name> --addr <ip:port>` / `--token <t>` changes a peer's address or token after checking it against the registered fingerprint; peers with no cached OS (registered by an older version) are looked up automatically (an unreachable one is retried at most once a day) |
 | `hub serve\|invite\|join\|relay\|status\|leave` | self-hosted address discovery and optional encrypted relay, see [Hub](#self-hosted-hub) |
 | `info <peer>` | OS, shell, the user `exec` runs as, installed dev tools (git, rg, python, node, cargo, go, docker ...), Windows POSIX tools and Git Bash, workspaces, deny rules; `info @all` is a one-line-per-peer overview. `--json` adds `reverse`: `{"access":true,"token":"<name>"}` when the peer has this machine registered with a token that still works, `{"access":false}` when it has not (`"registered":true`: its token was revoked or expired); absent when the peer is older than 0.0.28 or this machine has no `init` |
@@ -294,6 +294,38 @@ WantedBy=multi-user.target
 ```
 
 With this unit print the join command with `sudo AGENT_CLI_X_HOME=/var/lib/agent-cli-x-hub agent-cli-x hub invite`. Allow the port from your network only, e.g. `sudo ufw allow from 10.0.0.0/8 to any port 47822 proto tcp`.
+
+### Restricted project tokens
+
+Use this opt-in mode to prevent accidental host inspection by a trusted agent. Run these commands on the controlled machine using an updated CLI and server.
+
+```bash
+agent-cli-x token add build --restricted --workspace proj
+agent-cli-x token add guest --restricted --code --ttl 4h
+agent-cli-x token set build --restricted --workspace proj
+agent-cli-x token set build --unrestricted
+```
+
+The Windows invitation dialog also offers **Restricted mode**. Choose the workspace by name. Omitting it selects the current default, which can be the automatic `home` workspace exposing the user's home directory. Prefer an explicit project workspace. With several workspaces and no default, specify `--workspace`. The default token cannot be restricted. `--no-relay` is independent.
+
+- `info` shows the mode, platform, shell and effective workspace and transfer permissions. It omits host identity, start time, account, real paths and tool inventory.
+- File APIs and the initial execution directory are limited to one workspace. Existing path rules still apply. Sensitive paths such as `.ssh`, `.env`, `localtime` and `timezone` are excluded. Upload and sync push are enabled by default. Download, copying from this peer and sync pull are disabled. Reading and editing files are independent of transfer permissions.
+- Commands still run as the service user. The peer checks command text, `--script`, common interpreter input via `--stdin` and detached jobs for common clock, time zone, identity, environment, network and proxy queries. For example, `date`, `Get-TimeZone` and `cat /etc/localtime` are refused. `ssh target date` queries the downstream machine and remains allowed. Separate local commands are still checked. A policy refusal returns 102. Stop the denied operation.
+- The server denies `proxy`, both `fetch` routes, `forward`, desktop access, remote service and workspace management, upgrades, rollback and purge. Restricted commands receive empty standard HTTP(S) and ALL proxy variables. Direct networking remains available.
+- Restricted callers can list, read and stop only their own restricted jobs in the same workspace. Rotating the token preserves restrictions but starts a new job history. Existing processes and connections continue with their original permissions. Restricted execution audit entries omit command text. Job data and output may still contain sensitive information.
+
+To customize bulk transfers, append a named preset to `config.toml` on the controlled machine.
+
+```toml
+[policy.profiles.review]
+workspace = "proj"
+upload = false
+download = true
+```
+
+Use `agent-cli-x token add reviewer --profile review`. The token stores a snapshot of the workspace name and transfer settings. Apply later edits with `agent-cli-x token set reviewer --profile review`. A missing workspace denies access. Upgrade the local CLI and running server before issuing restricted tokens. Older servers reject the marked credentials.
+
+**Limits.** Command matching is heuristic. It can miss dynamically generated commands and programs on disk or reject harmless text. Shell commands can access other paths with the service user's permissions. Logs, output and project files may reveal dates or host details. Use this mode only with trusted callers. It provides no OS sandbox, egress isolation or data loss prevention.
 
 ### One-way access
 

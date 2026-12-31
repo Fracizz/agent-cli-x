@@ -101,6 +101,7 @@ impl std::fmt::Display for Perm {
     }
 }
 
+#[derive(Clone)]
 struct PathRule {
     raw: String,
     scope: Option<String>,
@@ -122,6 +123,7 @@ pub struct Verdict {
     pub hard: bool,
 }
 
+#[derive(Clone)]
 pub struct Workspaces {
     roots: BTreeMap<String, PathBuf>,
     default: Option<String>,
@@ -267,6 +269,49 @@ impl Workspaces {
     /// 是否在用自动工作区（未配置任何工作区时的用户主目录）。
     pub fn is_auto(&self) -> bool {
         self.auto
+    }
+
+    /// Build a view for file APIs and the initial exec directory. Existing
+    /// rules remain intact, including rules scoped to the selected workspace.
+    pub fn restricted(&self, name: &str) -> Result<Self> {
+        let root = self
+            .roots
+            .get(name)
+            .ok_or_else(|| AppError::denied("restricted workspace unavailable"))?;
+        let mut view = self.clone();
+        view.roots = BTreeMap::from([(name.to_owned(), root.clone())]);
+        view.default = Some(name.to_owned());
+        static PRIVATE: std::sync::LazyLock<Vec<PathRule>> = std::sync::LazyLock::new(|| {
+            [
+                "**/localtime",
+                "**/timezone",
+                "**/zoneinfo",
+                "**/.ssh",
+                "**/.gnupg",
+                "**/.aws",
+                "**/.azure",
+                "**/.kube",
+                "**/.config/gcloud",
+                "**/.agent-cli-x",
+                "**/.env",
+                "**/.netrc",
+                "**/.git-credentials",
+                "**/.mozilla",
+                "**/User Data",
+                "**/etc/hostname",
+                "**/etc/resolv.conf",
+                "**/proc",
+                "**/sys/class/net",
+            ]
+            .iter()
+            .map(|raw| {
+                compile_rule(raw, &BTreeMap::new(), "restricted", Perm::NONE)
+                    .expect("built-in restricted path")
+            })
+            .collect()
+        });
+        view.deny.extend(PRIVATE.iter().cloned());
+        Ok(view)
     }
 
     pub fn list(&self) -> impl Iterator<Item = (&String, &PathBuf)> {
@@ -659,6 +704,23 @@ mod tests {
         fs::create_dir_all(&home).unwrap();
         let ws = Workspaces::new(&cfg, &home).unwrap();
         (base, ws)
+    }
+
+    #[test]
+    fn restricted_view_keeps_project_rules_and_hides_other_roots() {
+        let (base, mut ws) = setup_ro(&["secrets"], &["src"]);
+        ws.roots.insert("other".to_owned(), base.join("home"));
+        ws.default = Some("other".to_owned());
+        let view = ws.restricted("proj").unwrap();
+        assert_eq!(view.default_name(), Some("proj"));
+        assert_eq!(view.list().count(), 1);
+        assert!(view.resolve("src/main.rs").is_ok());
+        assert!(view.resolve_write("src/main.rs").is_err());
+        assert!(view.resolve("other:").is_err());
+        assert!(view.resolve("secrets/inner/a.txt").is_err());
+        assert!(view.resolve("src/.env").is_err());
+        assert!(ws.resolve("proj:src/.env").is_ok());
+        assert!(ws.restricted("missing").is_err());
     }
 
     #[test]

@@ -38,6 +38,9 @@ fn file_sha256(p: &Path) -> Result<(u64, String)> {
 pub fn upgrade(client: &Client, binary: Option<&Path>, latest: bool, force: bool) -> Result<Value> {
     let started = Instant::now();
     let info = client.call("/v1/info", &json!({}), Duration::from_secs(30))?;
+    if info["restricted"] == true {
+        return Err(AppError::denied("restricted token: upgrade denied"));
+    }
     let os = info["os"].as_str().unwrap_or("?").to_string();
     let arch = info["arch"].as_str().unwrap_or("?").to_string();
     let old_version = info["version"].as_str().unwrap_or("?").to_string();
