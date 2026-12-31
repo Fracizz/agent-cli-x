@@ -1,11 +1,13 @@
 ---
 name: agent-cli-x
-description: Run commands, inspect logs, search or edit files, sync code, fetch downloads, forward ports and view Windows desktops on registered peers. Use for remote builds, tests and troubleshooting.
+description: Use only when the user explicitly mentions agent-cli-x or authorizes its use for the current task. Run commands, inspect logs, search or edit files, sync code, fetch downloads, forward ports and view Windows desktops on registered peers.
 metadata:
   version: "0.0.39"
 ---
 
 # agent-cli-x
+
+Use this skill and run `agent-cli-x` only when the user explicitly mentions it or authorizes its use for the current task. A request to work on a remote machine does not by itself authorize `agent-cli-x`.
 
 Skill version 0.0.39; if a flag is rejected, compare `agent-cli-x --version` and refresh via `agent-cli-x skill`.
 
