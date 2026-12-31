@@ -4181,9 +4181,10 @@ fn restricted_project_token() {
     ));
     assert_eq!(issued["restricted"]["workspace"], "proj");
     assert!(issued["expires"].is_string());
+    // Temp paths may use /var symlinks on macOS or short names on Windows.
     assert_eq!(
-        Path::new(issued["workspace_path"].as_str().unwrap()),
-        env.ws
+        fs::canonicalize(issued["workspace_path"].as_str().unwrap()).unwrap(),
+        fs::canonicalize(&env.ws).unwrap()
     );
     let invite = issued["pair_command"].as_str().unwrap();
     assert!(invite.starts_with("agent-cli-x peer add restricted-"));
