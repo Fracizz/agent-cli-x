@@ -1,7 +1,16 @@
 # agent-cli-x Development Conventions
 
 The primary users of agent-cli-x are AI agents. Every line it outputs enters the model context and is billed by token.
-**Saving AI tokens is the core design principle of this project**: when adding or modifying any command, output, prompt, or skill documentation, follow the rules below.
+**Saving AI tokens is the core design principle of this project.** Follow these rules when changing commands, output, prompts, or skill documentation.
+
+## Language and internationalization
+
+Use English as the default language for development in this international project.
+
+- Write identifiers, comments, docstrings, tests, examples, and commit messages in English.
+- Use English for CLI help, prompts, diagnostics, and default documentation.
+- Keep translations in the appropriate locale files and update them alongside the English text. Follow the desktop localization rules below for UI strings.
+- Keep shared instructions in `AGENTS.md`. `CLAUDE.md` imports this file via `@AGENTS.md`.
 
 ## Output must be bounded
 
@@ -16,7 +25,7 @@ The primary users of agent-cli-x are AI agents. Every line it outputs enters the
   | each peer for multi-peer `exec` | first and last 50 lines each, 8KB each | `src/client/output.rs` `PER_PEER` |
   | `read` (no end line given) | 2000 lines / 64KB, 2000 characters per line | `src/cli.rs` `READ_WINDOW_*` |
   | `ls` | 500 entries / 60KB entry JSON (`--max` / `--offset`) | `src/cli.rs` / `src/server/fs.rs` |
-| `find` | 200 entries (`--max`), sorted by modification time descending | `src/server/fs.rs` |
+  | `find` | 200 entries (`--max`), sorted by modification time descending | `src/server/fs.rs` |
   | `grep` | 200 matching entries or files / 60KB entry JSON (including context), 300 characters per line (`--max` / `--offset`) | `src/server/fs.rs` |
   | `sync` change list / conflicts | 30 each (total count given in full) | `src/client/transfer.rs` `SYNC_LIST` |
   | `sync` files left unchanged / files with no permission | 10 filenames each (total count also given) | `src/client/transfer.rs` `SYNC_AHEAD_LIST` |
@@ -30,7 +39,7 @@ The primary users of agent-cli-x are AI agents. Every line it outputs enters the
 An extra round trip requires resending the entire context, which is often more expensive than a few more lines of output.
 
 - Exit codes must be stable and semantically clear (see the exit code table in SKILL.md), so AI can determine the next step without reading error text.
-- Errors and prompts should directly give the executable next command (e.g. `继续读取用 --lines 2001:4000`, `请先执行 agent-cli-x peer add`).
+- Errors and prompts should directly give the executable next command (e.g. `Continue with --lines 2001:4000`, `Run agent-cli-x peer add first`).
 - Cache what can be cached (e.g. `peer list` caches OS/shell); do not split something that can be done in one call into multiple calls (multi-peer parallel, direct `cp` transfer, `exec --script`).
 
 ## Output must be compact
@@ -55,15 +64,11 @@ An extra round trip requires resending the entire context, which is often more e
 
 - Native rendering via MyGo `ui.View`; the artifact is a single portable exe, with no installer. All business logic calls the CLI's `--json`; do not reimplement the protocol in Go; if a capability is missing, add it to the CLI first.
 - Content returned from the remote side is displayed only through native text controls and must not be used as local operations or executable code.
-- UI text is written in Chinese in the Go source and supports English, using `T` / `errf`; add English to `i18n.go`. `TestTranslationsComplete` fails when translations are missing, placeholders are inconsistent, or the dictionary has extra entries.
+- Use `T` or `errf` for UI strings. The existing translation table uses Chinese lookup keys and English values in `desktop/i18n.go`. `TestTranslationsComplete` fails when translations are missing, placeholders are inconsistent, or the dictionary has extra entries.
 - After changes, run `go vet ./... && go test ./...` in `desktop/`; package with `desktop/scripts/build.ps1`.
 
 ## Release
 
 - When changing the version number, synchronize `metadata.version` and the body `Skill version` in `skills/agent-cli-x/SKILL.md` (validated by unit test `skill_version_matches_package`), as well as `version` in `desktop/mygo.json` (validated by `TestVersionMatchesCLI` in `desktop`).
-- Every version must have a corresponding `## <版本号>` entry in both `CHANGELOG.md` (English) and `CHANGELOG.zh-CN.md` (Chinese), with matching content.
-- The release workflow uses `.github/scripts/release_notes.py` to combine Chinese and English release notes; if either language is missing, it fails before the build. Locally, you can preview by first running `python .github/scripts/release_notes.py v<版本号>`.
-
-## Documentation Language
-
-Write documentation in English by default. Code comments and docstrings should be written in English unless a task explicitly requires otherwise.
+- Every version must have a corresponding `## <version>` entry in both `CHANGELOG.md` (English) and `CHANGELOG.zh-CN.md` (Chinese), with matching content.
+- The release workflow uses `.github/scripts/release_notes.py` to combine Chinese and English release notes; if either language is missing, it fails before the build. Locally, you can preview by first running `python .github/scripts/release_notes.py v<version>`.
