@@ -59,6 +59,8 @@ agent-cli-x sync B ./web proj:web --dry-run
 
 ## Network and desktop
 
+Use a trusted regional mirror or registry from the download machine first. Use the upstream source if no suitable mirror is available. Use a faster peer when direct downloads are slow.
+
 ```bash
 agent-cli-x fetch B "$URL" --out file.zip
 agent-cli-x proxy B -- pnpm install

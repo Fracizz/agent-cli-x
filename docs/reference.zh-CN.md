@@ -24,7 +24,7 @@
 
 `serve` 默认在后台运行，监听就绪后返回 PID，关掉终端仍可继续运行。启动时会检查一次入站防火墙：缺规则时，以管理员 / root 运行会自动放行（Windows 按程序放行，长期有效，改端口、升级都无需再改），否则在终端提示一次，按提示执行 `agent-cli-x firewall open` 即可。日志在 `~/.agent-cli-x/serve-logs/`。排查问题或交给服务管理器时用 `serve --foreground`。在本机执行 `agent-cli-x stop` 可停止服务（只能在本机执行，后台任务继续运行；配置了开机自启时下次开机仍会启动）。配置重启后自动启动，可参考 [Linux systemd 与 Windows 任务计划程序示例](reference.md#start-at-boot-recommended)，再运行 `agent-cli-x doctor` 验证。
 
-源码安装需要 Rust 1.88 或更新版本：在仓库中执行 `cargo build --locked --release`，再将 `target/release/` 里的程序加入 PATH。
+源码安装需要 Rust 1.88 或更新版本。下载依赖时，优先通过 Cargo 的源替换配置使用适合构建机器的可信 crates.io 镜像，没有合适镜像时使用 crates.io。然后在仓库中执行 `cargo build --locked --release`，再将 `target/release/` 里的程序加入 PATH。
 
 ## 常用操作
 
@@ -61,7 +61,7 @@
 
 ## 经对端下载（代理）
 
-本机下载慢、某台对端网络好时，命令仍在本机执行，流量经对端出去：
+安装和下载时，优先从实际下载的机器直连可信的当地镜像或包源，没有合适镜像时使用上游源。如果直连仍慢，可以在本机执行命令，让流量走网络更快的对端。
 
 ```bash
 agent-cli-x proxy build-01 -- pnpm install

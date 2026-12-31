@@ -28,7 +28,7 @@
 
 ## 开发
 
-需要 Go 1.27.3 以上。主窗口和升级窗口均由 MyGo 的 `ui.View` 原生绘制，无需 WebView2 或前端构建环境。
+需要 Go 1.27.3 以上。下载 Go 依赖时，优先使用构建机器所在网络的可信 Go 模块代理，通过 `GOPROXY` 配置。没有合适的当地代理时使用 Go 默认的模块下载配置。主窗口和升级窗口均由 MyGo 的 `ui.View` 原生绘制，无需 WebView2 或前端构建环境。
 
 ```powershell
 cd desktop

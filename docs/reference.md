@@ -15,7 +15,7 @@ Every command, limit, configuration field and security rule. For an introduction
 - **Connection attempts.** Before connecting, `peer add` removes duplicates and skips non-loopback IPv4 addresses assigned to the caller. If all addresses point to the caller, it exits with 110 without registering a peer. Explicit loopback addresses still work for port forwarding. Multi-address pairing requires a fingerprint. The caller checks the same fingerprint on every attempt before sending a token. TCP connect and TLS reads each have a three-second timeout per address. The caller tries the next address only on connection failure before the request. A fingerprint mismatch or authorization failure stops pairing. Only the working address is saved. For older CLI versions, remove the trailing `--fallback` option and its value and select the desired primary address. The desktop app can copy a single address directly.
 - **One-off access.** You can skip `init`: `agent-cli-x token add guest --code` initializes the machine with defaults if needed, and warns when `serve` is not running yet.
 - **Background service.** `serve` starts in the background by default and survives closing the terminal. It prints the PID after the listener is ready (`--json`: `{"pid":1234}`). Use `serve --foreground` for troubleshooting or service managers. Logs live in `~/.agent-cli-x/serve-logs/`.
-- **Building from source** requires Rust 1.88 or newer: `cargo build --locked --release`, then put `target/release/agent-cli-x(.exe)` on your `PATH`. On Windows that can be `%USERPROFILE%\bin` added to the user `Path`; on Linux, `install -m 755 target/release/agent-cli-x ~/.local/bin/`. Having it on `PATH` lets agents call it from any working directory.
+- **Building from source** requires Rust 1.88 or newer. For dependencies, prefer a trusted crates.io mirror for the build machine via Cargo's source-replacement configuration. Use crates.io if no suitable mirror is available. Run `cargo build --locked --release` and put `target/release/agent-cli-x(.exe)` on your `PATH`. On Windows that can be `%USERPROFILE%\bin` added to the user `Path`; on Linux, `install -m 755 target/release/agent-cli-x ~/.local/bin/`. Having it on `PATH` lets agents call it from any working directory.
 
 ## How it works
 
@@ -127,7 +127,7 @@ Interactive validation on Windows: `cargo test --test e2e native_desktop_roundtr
 
 ### Network proxy
 
-When this machine downloads slowly and a peer has a better network, run the command here and let its traffic leave through the peer:
+For installs and downloads, first use a trusted regional mirror or registry directly from the machine doing the download. Use the upstream source when no suitable mirror is available. If direct downloads remain slow, run the command here and send its traffic through a peer with a faster route.
 
 ```bash
 agent-cli-x proxy dev -- pnpm install
@@ -140,7 +140,7 @@ agent-cli-x proxy dev -- curl -fLO https://example.com/big.zip
 How it works: while the command runs, this machine listens on a random `127.0.0.1` port with a random password and sets `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, the npm proxy variables and `NODE_USE_ENV_PROXY=1` for the command only. Each connection travels over the usual pinned TLS to the peer, which connects to the target with its own network settings (VPN or TUN included) and resolves the name itself. The peer needs no extra port or firewall rule and stores nothing. The command's exit code is passed through, and one summary line on stderr reports connections and bytes.
 
 - Only programs that honor the proxy variables use it: npm, pnpm, pip, uv, cargo, git over HTTPS, curl, Go, PowerShell 7 web cmdlets. SSH, Java build tools and some download scripts don't; the summary says `no connections` when the proxy was bypassed. A proxy set in a program's own config (git `http.proxy`, pip `proxy`) may take precedence.
-- `NO_PROXY` entries you already have stay direct, and `localhost` is always direct. Mirrors close to this machine can be faster without the proxy.
+- `NO_PROXY` entries you already have stay direct, and `localhost` is always direct.
 - The peer refuses loopback, link-local and its own addresses unless `net_proxy_local = true`. Other LAN addresses the peer can reach **are** reachable.
 - Tokens issued with `--no-relay` are refused. Every target `host:port` is written to the peer's audit log.
 - Limits: 48 simultaneous connections (further ones wait), idle connections close after 5 minutes. Revoking a token doesn't cut connections already open.

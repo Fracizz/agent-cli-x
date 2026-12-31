@@ -59,11 +59,13 @@ These steps assume the machines can connect directly. If they cannot, follow the
 
 **1 · Install** on both machines: the one your agent runs on and the one it should reach.
 
+Prefer a trusted release mirror in the download machine's region. For the Linux and macOS commands below, set `ACX_RELEASES_URL` to the mirror's release base URL without a trailing slash. It must serve the GitHub-style `/latest` redirect and `/download/<tag>/<file>` paths. With no mirror configured, the examples use GitHub Releases.
+
 Linux (x64 or ARM64, static binary):
 
 ```bash
-R=https://github.com/Fracizz/agent-cli-x/releases
-V=$(curl -fsSI $R/latest | tr -d '\r' | sed -n 's#^[Ll]ocation: .*/tag/##p')
+R=${ACX_RELEASES_URL:-https://github.com/Fracizz/agent-cli-x/releases}
+V=$(curl -fsSI "$R/latest" | tr -d '\r' | sed -n 's#^[Ll]ocation: .*/tag/##p')
 mkdir -p ~/.local/bin
 curl -fsSL "$R/download/$V/agent-cli-x-$V-$(uname -m)-linux-musl.tar.gz" | tar xz -C ~/.local/bin
 ```
@@ -71,15 +73,15 @@ curl -fsSL "$R/download/$V/agent-cli-x-$V-$(uname -m)-linux-musl.tar.gz" | tar x
 macOS (Apple silicon or Intel):
 
 ```bash
-R=https://github.com/Fracizz/agent-cli-x/releases
-V=$(curl -fsSI $R/latest | tr -d '\r' | sed -n 's#^[Ll]ocation: .*/tag/##p')
+R=${ACX_RELEASES_URL:-https://github.com/Fracizz/agent-cli-x/releases}
+V=$(curl -fsSI "$R/latest" | tr -d '\r' | sed -n 's#^[Ll]ocation: .*/tag/##p')
 mkdir -p ~/.local/bin
 curl -fsSL "$R/download/$V/agent-cli-x-$V-$(uname -m | sed 's/arm64/aarch64/')-macos.tar.gz" | tar xz -C ~/.local/bin
 ```
 
-Windows (x64): download the zip from the [releases page](https://github.com/Fracizz/agent-cli-x/releases/latest) and put `agent-cli-x.exe` in a folder on your `PATH`.
+Windows (x64): download the zip for the same version from your mirror or from [GitHub Releases](https://github.com/Fracizz/agent-cli-x/releases/latest), then put `agent-cli-x.exe` in a folder on your `PATH`. For mirrors that serve individual assets, use the release page to find the matching filename for any platform.
 
-<sub>Each archive has a `.sha256` file next to it. With Rust 1.88 or newer you can also run `cargo install --git https://github.com/Fracizz/agent-cli-x`. Later, `agent-cli-x self-update` updates this machine.</sub>
+<sub>Check mirrored files against the publisher's `.sha256` on the release page. With Rust 1.88 or newer you can also run `cargo install --git https://github.com/Fracizz/agent-cli-x` with your Cargo registry configuration. Later, `agent-cli-x self-update` updates this machine from GitHub.</sub>
 
 **2 · Share a project.** On the machine that has the project, as the user who runs the builds:
 
@@ -148,7 +150,7 @@ agent-cli-x forward build-01 5173 -- curl -s http://127.0.0.1:5173/   # its dev 
 agent-cli-x proxy build-01 -- pnpm install                            # runs here, downloads through it
 ```
 
-`forward` reaches only the peer's loopback ports. `proxy` is off until the peer's owner enables it.
+`forward` reaches only the peer's loopback ports. For downloads, try a regional mirror directly before using `proxy`. The peer's owner must enable `proxy`.
 
 ### At home on Windows
 
@@ -175,7 +177,7 @@ Join both machines to the same hub. Paired machines try direct connections first
 
 ## Desktop app (Windows)
 
-Prefer a window to a terminal? Download `agent-cli-x-desktop-*-x86_64-windows.exe` from the [releases page](https://github.com/Fracizz/agent-cli-x/releases/latest) and run it: one portable file with the CLI built in, nothing to install. It pairs machines, shows which are online, follows background jobs, undoes file changes callers made here, and fixes start-at-boot and the firewall. The interface is available in English and Chinese. Building it: [desktop/README.md](desktop/README.md).
+Prefer a window to a terminal? Download `agent-cli-x-desktop-*-x86_64-windows.exe` from your release mirror or [GitHub Releases](https://github.com/Fracizz/agent-cli-x/releases/latest) and run it: one portable file with the CLI built in, nothing to install. It pairs machines, shows which are online, follows background jobs, undoes file changes callers made here, and fixes start-at-boot and the firewall. The interface is available in English and Chinese. Building it: [desktop/README.md](desktop/README.md).
 
 ## Start at boot
 

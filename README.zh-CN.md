@@ -63,11 +63,13 @@ $ agent-cli-x exec build-01 --cwd proj: "python test_pager.py"
 
 **1 · 安装**。两台机器都要装：AI 助手所在的机器，和它要操作的机器。
 
+优先使用下载机器访问较快的可信发布镜像。运行下面的 Linux 或 macOS 命令前，将 `ACX_RELEASES_URL` 设为镜像的发布地址，末尾不带斜杠。镜像需支持与 GitHub 相同的 `/latest` 跳转和 `/download/<tag>/<file>` 路径。未配置镜像时，示例使用 GitHub Releases。
+
 Linux（x64 或 ARM64，静态链接）：
 
 ```bash
-R=https://github.com/Fracizz/agent-cli-x/releases
-V=$(curl -fsSI $R/latest | tr -d '\r' | sed -n 's#^[Ll]ocation: .*/tag/##p')
+R=${ACX_RELEASES_URL:-https://github.com/Fracizz/agent-cli-x/releases}
+V=$(curl -fsSI "$R/latest" | tr -d '\r' | sed -n 's#^[Ll]ocation: .*/tag/##p')
 mkdir -p ~/.local/bin
 curl -fsSL "$R/download/$V/agent-cli-x-$V-$(uname -m)-linux-musl.tar.gz" | tar xz -C ~/.local/bin
 ```
@@ -75,15 +77,15 @@ curl -fsSL "$R/download/$V/agent-cli-x-$V-$(uname -m)-linux-musl.tar.gz" | tar x
 macOS（Apple 芯片或 Intel）：
 
 ```bash
-R=https://github.com/Fracizz/agent-cli-x/releases
-V=$(curl -fsSI $R/latest | tr -d '\r' | sed -n 's#^[Ll]ocation: .*/tag/##p')
+R=${ACX_RELEASES_URL:-https://github.com/Fracizz/agent-cli-x/releases}
+V=$(curl -fsSI "$R/latest" | tr -d '\r' | sed -n 's#^[Ll]ocation: .*/tag/##p')
 mkdir -p ~/.local/bin
 curl -fsSL "$R/download/$V/agent-cli-x-$V-$(uname -m | sed 's/arm64/aarch64/')-macos.tar.gz" | tar xz -C ~/.local/bin
 ```
 
-Windows（x64）：从[发布页](https://github.com/Fracizz/agent-cli-x/releases/latest)下载 zip，把 `agent-cli-x.exe` 放进 `PATH` 里的目录。
+Windows（x64）用户可从镜像或 [GitHub Releases](https://github.com/Fracizz/agent-cli-x/releases/latest) 下载相同版本的 zip，再把 `agent-cli-x.exe` 放进 `PATH` 里的目录。镜像只提供单个文件下载时，可在发布页查看各平台对应的文件名。
 
-<sub>每个压缩包旁都有对应的 `.sha256` 校验文件。装有 Rust 1.88 或更新版本时，也可以 `cargo install --git https://github.com/Fracizz/agent-cli-x`。以后用 `agent-cli-x self-update` 更新本机。</sub>
+<sub>镜像下载的文件可用发布页上发布者提供的 `.sha256` 校验。装有 Rust 1.88 或更新版本时，也可以用现有的 Cargo 源配置执行 `cargo install --git https://github.com/Fracizz/agent-cli-x`。以后用 `agent-cli-x self-update` 从 GitHub 更新本机。</sub>
 
 **2 · 开放项目目录**。在项目所在的机器上，用平时跑构建的用户执行：
 
@@ -152,7 +154,7 @@ agent-cli-x forward build-01 5173 -- curl -s http://127.0.0.1:5173/   # 在本�
 agent-cli-x proxy build-01 -- pnpm install                            # 在本机运行，经它下载
 ```
 
-`forward` 只能访问对端回环地址上的端口。`proxy` 默认关闭，由对端的所有者开启。
+`forward` 只能访问对端回环地址上的端口。下载优先直连当地镜像，仍然慢时可用 `proxy`，需由对端所有者开启。
 
 ### 适配 Windows
 
@@ -179,7 +181,7 @@ agent-cli-x hub invite    # 打印加入命令，拿到其他机器上执行
 
 ## 桌面版（Windows）
 
-不想用命令行，可以从[发布页](https://github.com/Fracizz/agent-cli-x/releases/latest)下载 `agent-cli-x-desktop-*-x86_64-windows.exe` 直接运行：一个免安装的文件，内嵌 CLI。它可以配对机器、查看在线状态、跟踪后台任务、撤销其他机器对本机文件的改动，并修好开机自启和防火墙。界面支持中文和英文。构建方法见 [desktop/README.md](desktop/README.md)。
+不想用命令行，可以从发布镜像或 [GitHub Releases](https://github.com/Fracizz/agent-cli-x/releases/latest) 下载 `agent-cli-x-desktop-*-x86_64-windows.exe` 直接运行：一个免安装的文件，内嵌 CLI。它可以配对机器、查看在线状态、跟踪后台任务、撤销其他机器对本机文件的改动，并修好开机自启和防火墙。界面支持中文和英文。构建方法见 [desktop/README.md](desktop/README.md)。
 
 ## 开机自启
 

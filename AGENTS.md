@@ -10,6 +10,7 @@ Use English as the default language for development in this international projec
 - Write identifiers, comments, docstrings, tests, examples, and commit messages in English.
 - Use English for CLI help, prompts, diagnostics, and default documentation.
 - Keep translations in the appropriate locale files and update them alongside the English text. Follow the desktop localization rules below for UI strings.
+- For downloads and dependency installs, prefer a trusted mirror in the download machine's region. Use the upstream source when no suitable mirror is available. Keep examples independent of any particular region, mirror provider, or private peer.
 - Keep shared instructions in `AGENTS.md`. `CLAUDE.md` imports this file via `@AGENTS.md`.
 
 ## Output must be bounded

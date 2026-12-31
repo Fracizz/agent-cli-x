@@ -43,7 +43,7 @@ def main() -> int:
 - `{mac_arm}` — macOS（Apple 芯片）。
 - `{mac_x64}` — macOS（Intel）。
 
-使用命令行版时，解压后把 `agent-cli-x`（Windows 上为 `agent-cli-x.exe`）放到 `PATH` 中。每个下载项均附带 `.sha256` 校验文件。已安装的机器可直接 `agent-cli-x self-update`。
+使用命令行版时，解压后把 `agent-cli-x`（Windows 上为 `agent-cli-x.exe`）放到 `PATH` 中。优先使用当地可信镜像，下载后用本发布页上的 `.sha256` 校验。已安装的机器可用 `agent-cli-x self-update` 从 GitHub 更新。参见[安装说明](https://github.com/Fracizz/agent-cli-x/blob/{tag}/README.zh-CN.md#快速开始)。
 
 ## English
 
@@ -58,7 +58,7 @@ def main() -> int:
 - `{mac_arm}` — macOS, Apple silicon.
 - `{mac_x64}` — macOS, Intel.
 
-For the CLI, unpack the archive and put `agent-cli-x` (`agent-cli-x.exe` on Windows) on your `PATH`. Each download has a `.sha256` checksum file.
+For the CLI, unpack the archive and put `agent-cli-x` (`agent-cli-x.exe` on Windows) on your `PATH`. Prefer a trusted regional mirror and verify the download against the `.sha256` on this release page. Run `agent-cli-x self-update` to update an existing installation from GitHub. See the [installation guide](https://github.com/Fracizz/agent-cli-x/blob/{tag}/README.md#quick-start).
 """
     if len(sys.argv) > 2:
         Path(sys.argv[2]).write_text(notes, encoding="utf-8", newline="\n")
