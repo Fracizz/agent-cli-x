@@ -4269,6 +4269,26 @@ fn restricted_project_token() {
         deny(&["exec", "guest", cmd]);
     }
     deny(&["exec", "guest", "--detach", "date"]);
+    for cmd in [
+        "cd /root",
+        "ls /root",
+        "cat .sshctl/servers.json",
+        "echo x > /root/blocked",
+    ] {
+        deny(&["exec", "guest", cmd]);
+        deny(&["exec", "guest", "--detach", cmd]);
+    }
+    deny(&["exec", "guest", "--env", "DIR=/root", "echo test"]);
+    ok(
+        c,
+        &[
+            "exec",
+            "guest",
+            "--env",
+            "SSHCTL_CONFIG=/root/.sshctl/servers.json",
+            "echo test",
+        ],
+    );
     deny(&[
         "exec",
         "guest",
@@ -4283,6 +4303,26 @@ fn restricted_project_token() {
     let file = input.to_str().unwrap();
     deny(&["exec", "guest", "--script", file]);
     deny(&["exec", "guest", "--stdin", file, "bash"]);
+    fs::write(&input, "ls /root").unwrap();
+    deny(&["exec", "guest", "--script", file]);
+    deny(&["exec", "guest", "--stdin", file, "bash"]);
+    fs::create_dir_all(env.ws.join(".sshctl")).unwrap();
+    fs::write(env.ws.join(".sshctl/servers.json"), "private-marker").unwrap();
+    fs::write(env.ws.join(".env.example"), "template").unwrap();
+    deny(&["read", "guest", ".sshctl/servers.json"]);
+    deny(&[
+        "write",
+        "guest",
+        ".sshctl/servers.json",
+        "--content",
+        "replace",
+    ]);
+    assert_eq!(
+        fs::read_to_string(env.ws.join(".sshctl/servers.json")).unwrap(),
+        "private-marker"
+    );
+    ok(c, &["read", "guest", ".env.example"]);
+    ok(c, &["read", "b", ".sshctl/servers.json"]);
     fs::write(env.ws.join("timezone"), "private-marker").unwrap();
     deny(&["read", "guest", "timezone"]);
     deny(&["read", "guest", "secrets/token.txt"]);

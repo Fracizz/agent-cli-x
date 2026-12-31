@@ -2,6 +2,12 @@
 
 Chinese version: [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md). Every release needs an entry in both files; the release workflow combines them into bilingual release notes.
 
+## 0.0.42
+
+- Restricted commands and detached jobs reject common attempts to inspect the local home directory, read credentials, export the SSH inventory or redirect output to sensitive paths. File operations now protect additional credential files and shell histories.
+- Installed Git and sshctl tools can still use existing credentials. Quoted downstream commands remain separate from local checks. Project templates such as `.env.example` remain accessible.
+- These checks inspect command text and can miss dynamically generated paths or programs on disk. Restricted commands still run as the service user. Use `--sandbox` when operating system isolation is required.
+
 ## 0.0.41
 
 - Linux restricted commands and detached jobs inherit the service time zone and keep development tool paths while dropping unrelated service environment variables. Quoted sshctl commands can query downstream hosts. Checks still cover local substitutions and common host queries.

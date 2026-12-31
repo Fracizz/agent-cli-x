@@ -286,26 +286,20 @@ impl Workspaces {
                 "**/localtime",
                 "**/timezone",
                 "**/zoneinfo",
-                "**/.ssh",
-                "**/.gnupg",
-                "**/.aws",
-                "**/.azure",
-                "**/.kube",
-                "**/.config/gcloud",
-                "**/.agent-cli-x",
-                "**/.env",
-                "**/.netrc",
-                "**/.git-credentials",
-                "**/.mozilla",
-                "**/User Data",
                 "**/etc/hostname",
                 "**/etc/resolv.conf",
                 "**/proc",
                 "**/sys/class/net",
             ]
-            .iter()
+            .into_iter()
+            .map(str::to_owned)
+            .chain(
+                super::restricted::CREDENTIAL_PATHS
+                    .iter()
+                    .map(|p| format!("**/{p}")),
+            )
             .map(|raw| {
-                compile_rule(raw, &BTreeMap::new(), "restricted", Perm::NONE)
+                compile_rule(&raw, &BTreeMap::new(), "restricted", Perm::NONE)
                     .expect("built-in restricted path")
             })
             .collect()

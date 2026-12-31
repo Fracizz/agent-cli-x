@@ -1,8 +1,10 @@
 //! Opt-in guardrails against accidental inspection of this peer. Commands
 //! run as the service user unless a separate sandbox is required.
+mod paths;
 use crate::config::RestrictedProfile;
 use crate::error::{AppError, Result};
 use crate::platform::Shell;
+pub(super) use paths::{environment, CREDENTIAL_PATHS};
 use regex::Regex;
 use std::sync::LazyLock;
 
@@ -104,7 +106,7 @@ static REMOTE: LazyLock<Regex> = LazyLock::new(|| {
 
 // Treat a remote PowerShell script block as one argument, even when it
 // contains pipelines or several statements. Resume local checks after it.
-fn segments(input: &str, shell: Shell) -> impl Iterator<Item = &str> {
+fn segments(input: &str, shell: Shell, redirections: bool) -> impl Iterator<Item = &str> {
     let mut quote = None;
     let mut escaped = false;
     let mut braces = 0;
@@ -132,7 +134,8 @@ fn segments(input: &str, shell: Shell) -> impl Iterator<Item = &str> {
                     '\'' if shell != Shell::Cmd => quote = Some(c),
                     '{' if braces > 0 || remote_block(&input[start..pos]) => braces += 1,
                     '}' if braces > 0 => braces -= 1,
-                    ';' | '\n' | '|' | '&' if braces == 0 => {
+                    '<' | '>' if redirections && braces == 0 => return true,
+                    ';' | '\n' | '|' | '&' if !redirections && braces == 0 => {
                         start = index;
                         return true;
                     }
@@ -175,6 +178,7 @@ fn expansions(s: &str, shell: Shell) -> Result<()> {
             if PROXY.is_match(expr) {
                 return Err(denied("proxy or agent administration"));
             }
+            paths::check(expr)?;
             local_query(expr)?;
         }
         Ok(())
@@ -250,14 +254,18 @@ pub fn command(cmd: &str, stdin: Option<&[u8]>, shell: Shell) -> Result<()> {
     ).unwrap()
     });
     let mut script_input = false;
-    for s in segments(cmd.trim_start_matches('\u{feff}'), shell) {
+    for s in segments(cmd.trim_start_matches('\u{feff}'), shell, false) {
         if s.starts_with('#') {
             continue;
         }
-        if literal_arguments(s, shell)? {
-            continue;
-        }
-        if REMOTE.is_match(s) {
+        let invocation = paths::invocation(s);
+        let s = invocation.as_ref();
+        if let Some(remote) = REMOTE.find(s) {
+            paths::check(remote.as_str())?;
+            // Redirections outside a quoted payload run on the local peer.
+            for redirect in segments(s, shell, true).skip(1) {
+                paths::check(redirect)?;
+            }
             // SSH forwarding acts on this peer. A proxy option in the
             // downstream payload belongs to the downstream peer instead.
             static FORWARD: LazyLock<Regex> = LazyLock::new(|| {
@@ -274,12 +282,17 @@ pub fn command(cmd: &str, stdin: Option<&[u8]>, shell: Shell) -> Result<()> {
                     // -ArgumentList after the block still runs here.
                     expansions(prefix, shell)?;
                     if let Some((_, tail)) = body.rsplit_once('}') {
+                        paths::check(tail)?;
                         local_query(tail)?;
                     }
                     continue;
                 }
             }
             expansions(s, shell)?;
+            continue;
+        }
+        paths::check(s)?;
+        if literal_arguments(s, shell)? {
             continue;
         }
         if PROXY.is_match(s) {
@@ -299,6 +312,73 @@ mod tests {
     use super::Shell;
     fn command(cmd: &str, input: Option<&[u8]>) -> crate::error::Result<()> {
         super::command(cmd, input, Shell::Sh)
+    }
+
+    #[test]
+    fn restricted_private_paths() {
+        for cmd in [
+            "ls -la /root", "cd /root && ls", "cd", "cd ~", "cat ~root/.bashrc",
+            "find /home -type f", "ls /home/alice/.config", "ls /Users/alice/.config",
+            "ls ../../root", "cat //root/.bashrc", "ls /./root",
+            "rg x /root", "head -c 1 /root/.bashrc", "test -w /root",
+            "chmod 700 /root", "cp /root/.cargo/bin/sshctl .",
+            "cat '$HOME/.sshctl/servers.json'", "ls ${HOME}", "ls ~/",
+            "cat .sshctl/servers.json",
+            "cat $SSHCTL_CONFIG",
+            "rg 'needle' /root",
+            "rg 'needle' .sshctl/servers.json",
+            "sshctl backup --output inventory.json",
+            "sshctl --secure import config.json",
+            "sshctl add --host example",
+            "cat .cargo/bin/sshctl", "rg -l x .docker/config.json",
+            "cat .env.local", "cat .config/nempanel/smoke.env", "cat .codex/auth.json",
+            "git credential fill", "git config --global --list", "cat /proc/1/environ",
+            "python3 -c 'import pathlib; print(pathlib.Path.home())'",
+            "node -p 'require(\"fs\").readdirSync(\"/root\")'",
+            "sshctl exec target -- 'echo ok' > /root/log",
+            "sshctl exec target -- 'echo ok' < .env",
+            "sshctl exec target -- \"echo $(ls /root)\"",
+            "sshctl exec target -- 'echo ok'; ls /root",
+            "cat /root/.codex/skills/sshctl/bin/sshctl",
+            "sshctl --secure -c /root/.sshctl/servers.json exec host -- 'echo ok' && cat .sshctl/servers.json",
+        ] {
+            assert!(command(cmd, None).is_err(), "{cmd}");
+        }
+        assert!(command("python3 -", Some(b"open('/root/example')")).is_err());
+        assert!(super::command(
+            r"Get-Content C:\Users\alice\.sshctl\servers.json",
+            None,
+            Shell::Pwsh
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn restricted_development_tools() {
+        for cmd in [
+            "sshctl search -s server",
+            "ls /home/code",
+            r#"cd "$d" && go test smoke_test.go"#,
+            "cd 'folder with spaces' && git status",
+            "cd \"/work/project\" && cargo test",
+            "rg '/root' src",
+            "git grep '/root/.cargo/bin/sshctl' src",
+            "sshctl scp bundle.tar target:/tmp/bundle.tar",
+            "sshctl exec target -- 'git config --global user.name'",
+            "cat .env.example", "rg root src/root.rs", "ls /work/root",
+            "cd /home/code/project && python3 -B update_env.py plan test",
+            "git fetch gitlab test", "git config --local user.name",
+            "/root/.cargo/bin/cargo test", "cargo test", "go test ./...",
+            "python3 -B scripts/deploy.py plan --target staging --env test",
+            "sshctl --secure exec target -- 'ls /root && echo ok > /root/log'",
+            "env -u SSHCTL_MASTER_PASSWORD /root/.codex/skills/sshctl/bin/sshctl --secure exec target -- 'echo ok'",
+            "/root/.cargo/bin/sshctl --secure -c /root/.sshctl/servers.json exec target -- 'date'",
+            "SSHCTL_CONFIG=/root/.sshctl/servers.json SSHCTL_SECURE=1 python3 scripts/deploy.py plan",
+            "sshctl --secure exec host -- 'echo ok' > deploy.log",
+            "rg 'process.env' src", "cat docs/root.md", "cat .env.sample",
+        ] {
+            assert!(command(cmd, None).is_ok(), "{cmd}");
+        }
     }
 
     #[test]

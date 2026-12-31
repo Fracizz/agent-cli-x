@@ -335,6 +335,9 @@ pub(super) fn prepare(
     };
     if ctx.restricted.is_some() {
         super::restricted::command(&req.cmd, stdin.as_deref(), shell)?;
+        for (key, value) in &req.env {
+            super::restricted::environment(key, value)?;
+        }
         if req
             .env
             .keys()
