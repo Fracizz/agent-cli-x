@@ -214,8 +214,8 @@ func TestResolveLanguage(t *testing.T) {
 		system  []string
 		want    string
 	}{
-		{"system", []string{"en-US", "zh-Hans-CN"}, "zh"}, {"system", []string{"en-US", "de"}, "en"}, {"system", nil, "en"},
-		{"en", []string{"zh-Hans-CN"}, "en"}, {"zh", []string{"en-US"}, "zh"},
+		{"system", []string{"en-US", "zh-Hans"}, "zh"}, {"system", []string{"en-US", "de"}, "en"}, {"system", nil, "en"},
+		{"en", []string{"zh-Hans"}, "en"}, {"zh", []string{"en-US"}, "zh"},
 	} {
 		if got := resolveLanguage(c.setting, c.system); got != c.want {
 			t.Errorf("%s %v → %s", c.setting, c.system, got)

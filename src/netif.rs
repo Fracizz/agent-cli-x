@@ -1,6 +1,6 @@
-//! 本机网卡 IPv4 枚举：为配对命令挑选其他机器最可能访问到的地址。
-//! 系统路由选出的出口常被 VPN / 代理的 TUN 网卡（sing-box、Clash、WireGuard 等）接管，
-//! 直接用它会给出调用方访问不到的地址，所以按网卡类型和名称打分后再选。
+//! Rank local IPv4 addresses for pairing invitations.
+//! The default route may use a VPN or proxy tunnel that the caller cannot reach.
+//! Consider adapter names and types as well as the route.
 
 use std::net::Ipv4Addr;
 
@@ -337,7 +337,7 @@ mod tests {
         assert!(!looks_virtual("vEthernet (外部网络)"));
         assert!(looks_virtual("veth12ab"));
         assert!(looks_virtual("vEthernet (Default Switch)"));
-        assert!(windows_tunnel(6, "iNode VPN Virtual NIC", 24));
+        assert!(windows_tunnel(6, "Example VPN Virtual NIC", 24));
         assert!(windows_tunnel(6, "TrustAgent VNIC", 24));
         assert!(windows_tunnel(6, "Ethernet", 32));
         assert!(!windows_tunnel(
@@ -350,13 +350,13 @@ mod tests {
                 "以太网 2",
                 "172.16.5.40",
                 false,
-                windows_tunnel(6, "TrustAgent VNIC", 32),
+                windows_tunnel(6, "Virtual NIC", 32),
             ),
             i(
                 "以太网 3",
                 "192.168.60.30",
                 true,
-                windows_tunnel(6, "iNode VPN Virtual NIC", 32),
+                windows_tunnel(6, "Example VPN Virtual NIC", 32),
             ),
             i("vEthernet (外部网络)", "192.168.50.20", true, false),
             i("vEthernet (Default Switch)", "172.20.0.1", false, false),
@@ -397,7 +397,7 @@ mod tests {
     fn invitations_exclude_proxy_adapters_even_when_they_own_the_route() {
         let proxies = vec![
             i("singbox_tun", "172.18.0.1", true, true),
-            i("Clash Verge", "10.1.0.1", true, true),
+            i("Clash Adapter", "10.1.0.1", true, true),
             i("Mihomo", "10.2.0.1", true, true),
         ];
         let route = Some(proxies[0].ip);
@@ -422,7 +422,7 @@ mod tests {
 
     #[test]
     fn tun_route_is_not_preferred() {
-        // sing-box TUN 接管默认路由，真实网卡是 Hyper-V 外部交换机
+        // The proxy owns the default route, but the LAN uses an external Hyper-V switch.
         let list = vec![
             i("singbox_tun", "172.18.0.1", true, true),
             i("vEthernet (VM-Bridge)", "192.168.10.87", true, false),

@@ -4,7 +4,7 @@ Chinese version: [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md). Every release needs a
 
 ## 0.0.37
 
-- Automatic pairing invitations skip recognized proxy adapters such as sing-box, Clash and Mihomo. VPNs and external Hyper-V switches remain eligible.
+- Automatic pairing invitations skip recognized proxy adapters. VPNs and external Hyper-V switches remain eligible.
 - Pairing skips duplicate addresses and non-loopback IPv4 addresses assigned to the caller before connecting. The CLI and desktop app explain how to use a reachable IP or the Hub relay when no usable address remains. Fingerprint verification is unchanged.
 
 ## 0.0.36
@@ -132,7 +132,7 @@ Chinese version: [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md). Every release needs a
 
 ## 0.0.17
 
-- Pairing commands (`init`, `whoami --pair`, `token add/rotate`) no longer pick a VPN/proxy TUN address (sing-box, Clash, WireGuard, etc.) when the system route goes through it: local interfaces are ranked by gateway, adapter type and name. Other candidate IPs are printed on stderr (JSON: `other_ips`).
+- Pairing commands (`init`, `whoami --pair`, `token add/rotate`) no longer pick a VPN/proxy TUN address when the system route goes through it: local interfaces are ranked by gateway, adapter type and name. Other candidate IPs are printed on stderr (JSON: `other_ips`).
 
 ## 0.0.16
 

@@ -4,7 +4,7 @@
 
 ## 0.0.37
 
-- 自动生成配对邀请时排除可识别的 sing-box、Clash、Mihomo 等代理网卡，保留 VPN 和 Hyper-V 外部交换机地址。
+- 自动生成配对邀请时排除可识别的代理网卡，保留 VPN 和 Hyper-V 外部交换机地址。
 - 配对前跳过重复地址和调用端本机的非回环 IPv4。没有可用地址时，CLI 和桌面版会提示改用可达 IP 或 Hub 中继。证书指纹校验保持不变。
 
 ## 0.0.36
@@ -132,7 +132,7 @@
 
 ## 0.0.17
 
-- 配对相关命令（`init`、`whoami --pair`、`token add/rotate`）在系统路由经过 VPN/代理 TUN（sing-box、Clash、WireGuard 等）时不再选中其地址：本地网卡按网关、适配器类型和名称排序。其他候选 IP 打印在 stderr（JSON：`other_ips`）。
+- 配对相关命令（`init`、`whoami --pair`、`token add/rotate`）在系统路由经过 VPN/代理 TUN 时不再选中其地址：本地网卡按网关、适配器类型和名称排序。其他候选 IP 打印在 stderr（JSON：`other_ips`）。
 
 ## 0.0.16
 

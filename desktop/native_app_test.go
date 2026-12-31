@@ -50,9 +50,9 @@ func TestNativeDesktop(t *testing.T) {
 	s := &nativeApp{ctx: t.Context(), ready: true, page: "machines", d: &Desk{}}
 	s.overview = Overview{Initialized: true, AppVersion: appVersion(), CLIVersion: appVersion(), Hostname: "home-pc", Settings: Settings{Theme: "light", Language: "zh", Notify: true}}
 	s.machines = []Machine{
-		{Name: "office", Addr: "10.89.0.2:47821", State: "online", Version: appVersion(), Jobs: 2, OS: "windows", Remark: "公司电脑"},
-		{Name: "nas", Addr: "10.89.0.3:47821", State: "online", Version: appVersion(), OS: "linux", Remark: "NAS 网关"},
-		{Name: "laptop", Addr: "10.89.0.4:47821", State: "offline", OS: "macos", Remark: "笔记本"},
+		{Name: "office", Addr: "10.89.0.2:47821", State: "online", Version: appVersion(), Jobs: 2, OS: "windows", Remark: "Workstation"},
+		{Name: "nas", Addr: "10.89.0.3:47821", State: "online", Version: appVersion(), OS: "linux", Remark: "Storage gateway"},
+		{Name: "laptop", Addr: "10.89.0.4:47821", State: "offline", OS: "macos", Remark: "Laptop"},
 	}
 	s.health = []map[string]any{{"check": "local serve", "status": "ok", "detail": "127.0.0.1:47821"}}
 	s.relations = RelationMap{Machines: []Relation{{Machine: "office", Kind: relationBoth}, {Machine: "nas", Kind: relationOut}}, Incoming: []Visitor{{Token: "guest", IP: "10.89.0.5"}}}
