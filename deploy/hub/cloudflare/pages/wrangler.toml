@@ -1,0 +1,8 @@
+name = "agent-cli-x-hub"
+pages_build_output_dir = "./public"
+compatibility_date = "2026-04-07"
+
+[[durable_objects.bindings]]
+name = "HUB"
+class_name = "Hub"
+script_name = "agent-cli-x-hub"

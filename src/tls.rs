@@ -153,6 +153,24 @@ pub struct Identity {
     key: PrivateKeyDer<'static>,
 }
 
+impl Identity {
+    pub(crate) fn sign_hub_challenge(&self, challenge: &[u8]) -> Result<(&[u8], Vec<u8>)> {
+        use ring::{rand::SystemRandom, signature};
+
+        let rng = SystemRandom::new();
+        let key = signature::EcdsaKeyPair::from_pkcs8(
+            &signature::ECDSA_P256_SHA256_FIXED_SIGNING,
+            self.key.secret_der(),
+            &rng,
+        )
+        .map_err(|e| AppError::config(format!("invalid machine identity: {e}")))?;
+        let proof = key
+            .sign(&rng, challenge)
+            .map_err(|_| AppError::internal("failed to sign Hub challenge"))?;
+        Ok((self.cert.as_ref(), proof.as_ref().to_vec()))
+    }
+}
+
 pub fn identity(home: &Path) -> Result<Identity> {
     let read = |name: &str| {
         fs::read(home.join(name)).map_err(|e| {

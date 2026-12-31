@@ -1,7 +1,7 @@
 //! 单端口反向中继。listen 是带心跳的控制连接，每次 dial 分配一次性票据。
 //! serve 用同一证书回连 accept。两侧确认切换后丢弃 Hub TLS 状态，
 //! 在同一对 TCP 连接上开始独立的端到端 TLS 握手，Hub 只搬运密文。
-use super::{load, request, HubConfig, REPLY_TIMEOUT};
+use super::{load, request, websocket, HubConfig, REPLY_TIMEOUT};
 use crate::error::{AppError, Result};
 use crate::{client, http, tls, util};
 use rustls::{ServerConnection, StreamOwned};
@@ -18,6 +18,7 @@ pub const ADDR: &str = "hub://";
 const HEARTBEAT: Duration = Duration::from_secs(5);
 const PING: [u8; 32] = [0; 32];
 pub(super) const CLAIM: Duration = Duration::from_secs(10);
+pub(super) const IDLE: Duration = Duration::from_secs(1800);
 const MAX_LISTENERS: usize = 32;
 type Control = StreamOwned<ServerConnection, TcpStream>;
 
@@ -155,7 +156,7 @@ fn bridge(a: &TcpStream, b: &TcpStream) {
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 Err(e)
                     if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
-                        && last.lock().unwrap().elapsed() < Duration::from_secs(1800) =>
+                        && last.lock().unwrap().elapsed() < IDLE =>
                 {
                     continue
                 }
@@ -176,30 +177,50 @@ fn bridge(a: &TcpStream, b: &TcpStream) {
 }
 
 pub fn dial(cfg: &HubConfig, fp: &str, timeout: Duration) -> Result<client::Stream> {
-    let s = request(cfg, "/v1/hub/dial", &json!({"fingerprint": fp}), None)?;
-    let tcp = s.into_inner().sock;
+    let path = "/v1/hub/dial";
+    let body = json!({"fingerprint": fp});
+    let tcp = if websocket::is_url(&cfg.addr) {
+        websocket::relay(cfg, path, &body, None)?.0
+    } else {
+        request(cfg, path, &body, None)?.into_inner().sock
+    };
     let (s, _) = client::handshake(tcp, ADDR, Some(fp), None, REPLY_TIMEOUT)?;
     s.sock.set_read_timeout(Some(timeout))?;
     Ok(s)
 }
 
-pub fn accept(home: &Path, cfg: &HubConfig, ticket: &str) -> Result<TcpStream> {
-    let mut s = request(
-        cfg,
-        "/v1/hub/accept",
-        &json!({"ticket": ticket}),
-        Some(tls::identity(home)?),
-    )?
-    .into_inner();
+pub fn accept(home: &Path, cfg: &HubConfig, ticket: &str) -> Result<(TcpStream, String)> {
+    let path = "/v1/hub/accept";
+    let body = json!({"ticket": ticket});
+    let identity = Some(tls::identity(home)?);
+    if websocket::is_url(&cfg.addr) {
+        let relay = websocket::relay(cfg, path, &body, identity)?;
+        verify_config(home, cfg)?;
+        return Ok(relay);
+    }
+    let mut s = request(cfg, path, &body, identity)?.into_inner();
+    verify_config(home, cfg)?;
+    s.write_all(&[1])?;
+    s.flush()?;
+    let source = s
+        .sock
+        .peer_addr()
+        .map(|a| a.ip().to_string())
+        .unwrap_or_default();
+    Ok((s.sock, source))
+}
+
+fn verify_config(home: &Path, cfg: &HubConfig) -> Result<()> {
     if load(home)?.as_ref() != Some(cfg) {
         return Err(AppError::connect("hub configuration changed"));
     }
-    s.write_all(&[1])?;
-    s.flush()?;
-    Ok(s.sock)
+    Ok(())
 }
 
 fn listen(home: &Path, cfg: &HubConfig, incoming: &impl Fn(HubConfig, String)) -> Result<()> {
+    if websocket::is_url(&cfg.addr) {
+        return websocket::listen(home, cfg, incoming);
+    }
     let mut s = request(
         cfg,
         "/v1/hub/listen",

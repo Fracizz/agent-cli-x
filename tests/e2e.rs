@@ -4043,6 +4043,123 @@ fn hub_relay_without_direct_route() {
 }
 
 #[test]
+#[ignore = "requires a deployed WebSocket Hub and its join key file"]
+fn hosted_websocket_hub_relay() {
+    let url = std::env::var("ACX_TEST_HUB_URL").expect("set ACX_TEST_HUB_URL to wss://host");
+    let key_file = std::env::var_os("ACX_TEST_HUB_KEY_FILE").expect("set ACX_TEST_HUB_KEY_FILE");
+    let env = setup();
+    let (server, caller) = (&env.server_home, &env.client_home);
+    let join = |home: &Path, key: Stdio, options: &[&str]| {
+        Command::new(BIN)
+            .args(["hub", "join", &url, "--key", "-"])
+            .args(options)
+            .env("AGENT_CLI_X_HOME", home)
+            .env("AGENT_CLI_X_NO_UPDATE_CHECK", "1")
+            .stdin(key)
+            .output()
+            .unwrap()
+    };
+    let wrong_key = caller.join("wrong-hub-key");
+    fs::write(&wrong_key, "incorrect-cloud-hub-key\n").unwrap();
+    let bad = join(caller, fs::File::open(wrong_key).unwrap().into(), &[]);
+    assert_eq!(bad.status.code(), Some(101), "{}", text(&bad));
+    assert!(!caller.join("hub.toml").exists());
+    for (home, options) in [
+        (caller, &[][..]),
+        (server, &["--relay", "--advertise", &env.listen][..]),
+    ] {
+        let o = join(home, fs::File::open(&key_file).unwrap().into(), options);
+        assert!(o.status.success(), "{}", text(&o));
+    }
+    let deadline = Instant::now() + Duration::from_secs(40);
+    loop {
+        let status = json_of(&run(server, &["hub", "status", "--json"]));
+        if status["relay_online"] == true && status["registered"] == true {
+            assert_eq!(status["addrs"][0], env.listen);
+            break;
+        }
+        assert!(Instant::now() < deadline, "{status} {}", serve_log(server));
+        std::thread::sleep(Duration::from_millis(500));
+    }
+
+    let pair = |token: &str| {
+        run(
+            caller,
+            &[
+                "peer",
+                "add",
+                "via",
+                "hub://",
+                "--token",
+                token,
+                "--fingerprint",
+                &env.fp,
+            ],
+        )
+    };
+    let bad = pair("wrong-peer-token");
+    assert_eq!(bad.status.code(), Some(101), "{}", text(&bad));
+    let paired = pair(&cfg_token(&server.join("config.toml")));
+    assert!(paired.status.success(), "{}", text(&paired));
+    let info = json_of(&run(caller, &["info", "via", "--json"]));
+    assert_eq!(info["via_hub"], true);
+    let o = run(caller, &["exec", "via", "echo websocket-relay-ok"]);
+    assert!(o.status.success(), "{}", text(&o));
+    assert_eq!(
+        String::from_utf8_lossy(&o.stdout).trim(),
+        "websocket-relay-ok"
+    );
+
+    let data: Vec<u8> = (0..2 * 1024 * 1024).map(|n| (n % 251) as u8).collect();
+    let src = caller.join("payload.bin");
+    let dst = caller.join("copied.bin");
+    fs::write(&src, &data).unwrap();
+    for args in [
+        ["put", "via", src.to_str().unwrap(), "proj:relay.bin"],
+        ["get", "via", "proj:relay.bin", dst.to_str().unwrap()],
+    ] {
+        let o = run(caller, &args);
+        assert!(o.status.success(), "{}", text(&o));
+    }
+    assert!(fs::read(&dst).unwrap() == data);
+
+    let (origin, _) = origin_server();
+    let local = free_port();
+    let spec = format!("{local}:{origin}");
+    let forwarded = format!("http://127.0.0.1:{local}/");
+    let o = run(
+        caller,
+        &[
+            "forward",
+            "via",
+            &spec,
+            "--",
+            "curl",
+            "-sS",
+            "--max-time",
+            "10",
+            &forwarded,
+        ],
+    );
+    assert!(o.status.success(), "{}", text(&o));
+    assert_eq!(o.stdout, b"small");
+
+    let off = run(server, &["hub", "relay", "off"]);
+    assert!(off.status.success(), "{}", text(&off));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let status = json_of(&run(server, &["hub", "status", "--json"]));
+        if status["relay_online"] == false {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{status} {}", serve_log(server));
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    let o = run(caller, &["info", "via"]);
+    assert_eq!(o.status.code(), Some(100), "{}", text(&o));
+}
+
+#[test]
 fn restricted_project_token() {
     let env = setup_options(false, &[
         ("net_proxy = false", "net_proxy = true"),

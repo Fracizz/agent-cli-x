@@ -305,6 +305,13 @@ func TestParseHubJoin(t *testing.T) {
 	if _, ok := parsePairing(cmd); ok {
 		t.Error("Hub 命令不应当成配对命令")
 	}
+	web := "agent-cli-x hub join wss://hub.example.org --key abc123"
+	if j, ok := parseHubJoin(web); !ok || *j != (HubJoin{Addr: "wss://hub.example.org", Key: "abc123"}) {
+		t.Fatalf("WebSocket Hub invitation: %+v", j)
+	}
+	if j, ok := parseHubJoin(web + " --fingerprint " + fp); ok {
+		t.Fatalf("WebSocket Hub invitation with a fingerprint was accepted: %+v", j)
+	}
 }
 
 func TestReadHubNodes(t *testing.T) {

@@ -14,6 +14,7 @@ Skill version 0.0.38; if a flag is rejected, compare `agent-cli-x --version` and
 `agent-cli-x peer list [query]` shows cached OS and shell. Check `agent-cli-x info B` for workspaces, permissions (`rcud` = read/create/update/delete), tools and policies. `info @all` gives an overview.
 
 Keep an invitation’s `--fallback` IPv4 list for direct pairing. Pass the token via `--token -` on stdin. For `hub://` or an older CLI, omit `--fallback` and its value. Never bypass a fingerprint mismatch.
+For a `wss://` Hub, join with `hub join wss://host --key -` and the Hub key on stdin. Add `--relay` on a machine that should accept inbound relay.
 
 Use `proj:src/a.rs` under workspace `proj:` or omit the prefix for the default workspace. Remote file paths cannot be absolute or contain `..`. For authorized registration, `workspace add B NAME DIR` restarts the peer service. Never hand-edit peer config.
 

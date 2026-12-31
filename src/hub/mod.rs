@@ -2,6 +2,7 @@
 
 pub mod relay;
 pub mod server;
+pub mod websocket;
 
 use crate::error::{AppError, Result};
 use crate::{client, config, http, netif, tls, util};
@@ -32,6 +33,7 @@ pub const MAX_ADDRS: usize = 8;
 pub struct HubConfig {
     pub addr: String,
     pub key: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub fingerprint: String,
     /// 固定上报这些地址，代替自动探测（端口映射、NAT 时使用）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -148,6 +150,9 @@ fn call(
     body: &Value,
     identity: Option<tls::Identity>,
 ) -> Result<Value> {
+    if websocket::is_url(&cfg.addr) {
+        return websocket::call(cfg, path, body, identity);
+    }
     reply(cfg, request(cfg, path, body, identity)?)
 }
 

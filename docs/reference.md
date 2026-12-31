@@ -243,6 +243,28 @@ docker compose exec hub agent-cli-x hub invite --host hub.example.org
 
 Keep the named `hub-data` volume across upgrades for the certificate, join key and address records. To use a different external port, e.g. 16003, set `export HUB_PORT=16003` before starting Compose and add `--port 16003` to the invite command. Any reverse proxy must pass raw TCP through unchanged.
 
+#### Cloudflare Pages Hub
+
+The [Cloudflare deployment](../deploy/hub/cloudflare) runs on Workers Free with a SQLite-backed Durable Object. Pages provides a `pages.dev` HTTPS hostname for the WebSocket endpoint. The hosted Hub uses the hostname's HTTPS certificate, and paired peers verify each other's pinned certificate over the relay.
+
+With Wrangler authenticated to the target account, run from the repository root. Keep the join key file across deployments and share it only with the machines joining the Hub.
+
+```bash
+umask 077
+mkdir -p "$HOME/.config/agent-cli-x-cloudflare"
+key="$HOME/.config/agent-cli-x-cloudflare/hub-join-key"
+test -s "$key" || openssl rand -hex 24 > "$key"
+(cd deploy/hub/cloudflare && npx wrangler deploy && npx wrangler secret put HUB_JOIN_KEY < "$key")
+(cd deploy/hub/cloudflare/pages && npx wrangler pages project create agent-cli-x-hub --production-branch main --force)
+(cd deploy/hub/cloudflare/pages && npx wrangler pages deploy public --branch main)
+```
+
+Create the Pages project once. On each machine, use the hostname printed by the Pages deployment and the join key from the Hub operator. Add `--relay` on machines that accept inbound relay calls.
+
+```bash
+agent-cli-x hub join wss://hub-example.pages.dev --key - < /path/to/hub-join-key
+```
+
 **Connect A to B**
 
 1. Run the printed `agent-cli-x hub join …` on A and B. Share the join key only with trusted machines.
@@ -266,7 +288,7 @@ agent-cli-x peer set B --addr 10.0.0.3:47821
 - **Windows.** `agent-cli-x autostart enable --hub --firewall` runs the hub now and at every boot as a scheduled task (`agent-cli-x-hub`), with one UAC prompt; `autostart disable --hub` stops and removes it.
 - **More machines.** Any joined machine can print the join command with `hub invite`.
 - **Callers only.** A machine that only calls others doesn't need `init`: `hub join` is enough.
-- **Security.** The hub knows fingerprints, machine names and addresses, never peer tokens. Reports are authenticated by the machine's own TLS certificate, so holding the join key is not enough to register an address for someone else. A compromised hub can reveal the address list or return wrong addresses (the call then fails), but can't impersonate a peer. The join key is in `~/.agent-cli-x/hub.toml` on each machine and `~/.agent-cli-x/hub/join-key` on the hub. To replace it, delete `join-key`, restart the hub and join again everywhere.
+- **Security.** The hub knows fingerprints, machine names and addresses, never peer tokens. The reporting machine proves possession of its certificate key, so holding the join key is not enough to register an address for someone else. A compromised hub can reveal the address list or return wrong addresses (the call then fails), but can't impersonate a peer. The join key is in `~/.agent-cli-x/hub.toml` on each machine and `~/.agent-cli-x/hub/join-key` on a native Hub host. To replace it on a native Hub, delete `join-key`, restart the hub and join again everywhere. On Cloudflare update `HUB_JOIN_KEY` and join again everywhere.
 - **If the hub is down**, peers whose address hasn't changed work as before. Relay sessions drop and listeners reconnect automatically. Address records survive a restart (`~/.agent-cli-x/hub/nodes.json`).
 - **Versions.** Address discovery requires 0.0.26 or newer. Relay requires support on all three machines. Existing configurations keep inbound relay off.
 

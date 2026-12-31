@@ -129,6 +129,28 @@ docker compose exec hub agent-cli-x hub invite --host hub.example.org
 
 容器的证书、接入密钥和地址记录保存在命名卷 `hub-data`。保留该卷以便升级。自定义外部端口时，例如在启动前设置 `export HUB_PORT=16003`，生成邀请时也加上 `--port 16003`。反向代理需透传原始 TCP。systemd 单元和密钥更换见[英文参考](reference.md#self-hosted-hub)。
 
+#### Cloudflare Pages Hub
+
+[Cloudflare 部署配置](../deploy/hub/cloudflare)使用免费 Workers 和 SQLite Durable Object，Pages 提供客户端使用的 `pages.dev` 域名。客户端验证该域名的 HTTPS 证书，配对端之间仍经中继验证已登记的证书指纹。
+
+先让 Wrangler 使用目标账号登录，再在仓库根目录运行。保留密钥文件供后续部署使用，只把密钥交给需要加入的机器。
+
+```bash
+umask 077
+mkdir -p "$HOME/.config/agent-cli-x-cloudflare"
+key="$HOME/.config/agent-cli-x-cloudflare/hub-join-key"
+test -s "$key" || openssl rand -hex 24 > "$key"
+(cd deploy/hub/cloudflare && npx wrangler deploy && npx wrangler secret put HUB_JOIN_KEY < "$key")
+(cd deploy/hub/cloudflare/pages && npx wrangler pages project create agent-cli-x-hub --production-branch main --force)
+(cd deploy/hub/cloudflare/pages && npx wrangler pages deploy public --branch main)
+```
+
+Pages 项目只创建一次。各机器使用部署输出的域名加入，需要接受入站中继的机器加 `--relay`。
+
+```bash
+agent-cli-x hub join wss://hub-example.pages.dev --key - < /path/to/hub-join-key
+```
+
 **让 A 访问 B**
 
 1. 在 A、B 分别执行邀请中打印的 `agent-cli-x hub join …`。这条命令包含共享密钥，只发给可信机器。A 只发起访问时无需 `init`。

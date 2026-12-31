@@ -583,12 +583,12 @@ enum HubCmd {
     },
     /// Use a hub: this machine's serve reports its address there, and unreachable peers are looked up there
     Join {
-        /// IP[:port] (default port 47822)
+        /// IP[:port] (default port 47822) or wss://host[:port]
         addr: String,
         /// `-` reads it from stdin, keeping it out of the process list
         #[arg(long)]
         key: String,
-        /// Hub fingerprint; without it the command only shows the fingerprint for verification
+        /// Native Hub fingerprint; wss:// verifies the HTTPS certificate for the hostname
         #[arg(long)]
         fingerprint: Option<String>,
         /// Report this address instead of the detected ones (port mapping / NAT), repeatable
@@ -2504,18 +2504,29 @@ fn hub_command(cmd: HubCmd, json: bool) -> Result<i32> {
             advertise,
             relay,
         } => {
-            let addr = hub::with_default_port(&addr, hub::DEFAULT_PORT);
             let key = secret_arg(key, "--key")?;
-            let Some(fingerprint) = fingerprint else {
-                let seen = client::discover_fingerprint(&addr)?;
-                return Err(AppError::fingerprint(format!(
-                    "{addr} cert fingerprint is {seen}\nVerify it matches `agent-cli-x hub invite` on the hub machine, then join again with:\n  --fingerprint {seen}"
-                )));
+            let (addr, fingerprint) = if addr.contains("://") {
+                let addr = hub::websocket::validate_url(&addr)?;
+                if fingerprint.is_some() {
+                    return Err(AppError::bad_request(
+                        "wss:// uses the HTTPS certificate for the hostname; omit --fingerprint",
+                    ));
+                }
+                (addr, String::new())
+            } else {
+                let addr = hub::with_default_port(&addr, hub::DEFAULT_PORT);
+                let Some(fingerprint) = fingerprint else {
+                    let seen = client::discover_fingerprint(&addr)?;
+                    return Err(AppError::fingerprint(format!(
+                        "{addr} cert fingerprint is {seen}\nVerify it matches `agent-cli-x hub invite` on the hub machine, then join again with:\n  --fingerprint {seen}"
+                    )));
+                };
+                (addr, fingerprint.trim().to_string())
             };
             let cfg = hub::HubConfig {
                 addr,
                 key,
-                fingerprint: fingerprint.trim().to_string(),
+                fingerprint,
                 advertise,
                 relay,
             };

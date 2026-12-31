@@ -96,11 +96,13 @@ fn invite_host(host: &str) -> Result<String> {
 pub fn invite(home: &Path, host: Option<&str>, port: u16) -> Result<(String, Vec<String>)> {
     if !dir(home).join("join-key").exists() {
         if let Some(c) = super::load(home)? {
+            let pin = if super::websocket::is_url(&c.addr) {
+                String::new()
+            } else {
+                format!(" --fingerprint {}", c.fingerprint)
+            };
             return Ok((
-                format!(
-                    "agent-cli-x hub join {} --key {} --fingerprint {}",
-                    c.addr, c.key, c.fingerprint
-                ),
+                format!("agent-cli-x hub join {} --key {}{pin}", c.addr, c.key),
                 Vec::new(),
             ));
         }
@@ -466,7 +468,7 @@ mod tests {
             relay::accept(&b, &cfg, ticket).unwrap_err().code,
             "policy_denied"
         );
-        let mut tcp = relay::accept(&a, &cfg, ticket).unwrap();
+        let (mut tcp, _) = relay::accept(&a, &cfg, ticket).unwrap();
         assert_eq!(
             relay::accept(&a, &cfg, ticket).unwrap_err().code,
             "policy_denied"

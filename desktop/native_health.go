@@ -198,7 +198,10 @@ func (s *nativeApp) joinHubDialog(found *HubJoin) {
 	}
 	var input, prev string
 	if found != nil {
-		input = "agent-cli-x hub join " + found.Addr + " --key " + found.Key + " --fingerprint " + found.Fingerprint
+		input = "agent-cli-x hub join " + found.Addr + " --key " + found.Key
+		if found.Fingerprint != "" {
+			input += " --fingerprint " + found.Fingerprint
+		}
 	}
 	var join *HubJoin
 	s.dialog(T("加入 Hub"), func(c *ui.Context) {
@@ -210,8 +213,10 @@ func (s *nativeApp) joinHubDialog(found *HubJoin) {
 		if join != nil {
 			muted(c, T("地址"))
 			body(c, join.Addr)
-			muted(c, T("指纹"))
-			body(c, join.Fingerprint)
+			if join.Fingerprint != "" {
+				muted(c, T("指纹"))
+				body(c, join.Fingerprint)
+			}
 		} else if strings.TrimSpace(input) != "" {
 			note(c, T("没有认出加入命令。请完整复制以 agent-cli-x hub join 开头的那一行。"))
 		}

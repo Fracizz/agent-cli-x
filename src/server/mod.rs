@@ -338,8 +338,8 @@ fn serve_inner(home: &Path, wait_port_secs: u64, background_child: bool) -> Resu
             let st = Arc::clone(&target);
             let _ = thread::Builder::new().spawn(move || {
                 let _permit = permit;
-                if let Ok(tcp) = hub::relay::accept(&st.home, &cfg, &ticket) {
-                    handle_conn(st, tcp, true);
+                if let Ok((tcp, source)) = hub::relay::accept(&st.home, &cfg, &ticket) {
+                    handle_conn(st, tcp, Some(source));
                 }
             });
         });
@@ -422,13 +422,13 @@ fn spawn_connection(st: &Arc<State>, tcp: TcpStream) {
     // spawn 失败会销毁闭包，释放 permit 与 socket；不会 panic 中止整个服务。
     if let Err(e) = thread::Builder::new().spawn(move || {
         let _permit = permit;
-        handle_conn(st, tcp, false);
+        handle_conn(st, tcp, None);
     }) {
         crate::slog!("failed to start connection worker: {e}");
     }
 }
 
-fn handle_conn(st: Arc<State>, tcp: TcpStream, relayed: bool) {
+fn handle_conn(st: Arc<State>, tcp: TcpStream, relay_source: Option<String>) {
     let ip = tcp
         .peer_addr()
         .map(|a| a.ip().to_string())
@@ -439,8 +439,9 @@ fn handle_conn(st: Arc<State>, tcp: TcpStream, relayed: bool) {
         _ => false,
     };
     // 即使 Hub 与 serve 同机，中继连接也不能 stop 或确认新监听端口。
-    let (ip, local_port, same_host) = if relayed {
-        (format!("hub:{ip}"), 0, false)
+    let relayed = relay_source.is_some();
+    let (ip, local_port, same_host) = if let Some(source) = relay_source {
+        (format!("hub:{source}"), 0, false)
     } else {
         (ip, local_port, same_host)
     };

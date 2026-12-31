@@ -59,8 +59,13 @@ func parseHubJoin(text string) (*HubJoin, bool) {
 		return nil, false
 	}
 	head, key, fp := hubHead.FindStringSubmatch(text), hubKey.FindStringSubmatch(text), pairFP.FindStringSubmatch(text)
-	// 指纹是必需的：没有它就无法确认连到的是对方说的那个 Hub
-	if head == nil || key == nil || fp == nil || strings.HasPrefix(head[1], "-") || strings.HasPrefix(key[1], "-") {
+	if head == nil || key == nil || strings.HasPrefix(head[1], "-") || strings.HasPrefix(key[1], "-") {
+		return nil, false
+	}
+	if strings.HasPrefix(head[1], "wss://") && fp == nil {
+		return &HubJoin{Addr: head[1], Key: key[1]}, true
+	}
+	if fp == nil || strings.HasPrefix(head[1], "wss://") {
 		return nil, false
 	}
 	return &HubJoin{Addr: head[1], Key: key[1], Fingerprint: strings.ToLower(fp[1])}, true
@@ -126,10 +131,17 @@ func (d *Desk) ParseHub(text string) *HubJoin {
 func (d *Desk) ClipboardHub() *HubJoin { return d.ParseHub(mygo.Clipboard.ReadText()) }
 
 func (d *Desk) JoinHub(ctx context.Context, j HubJoin) error {
-	if err := errors.Join(checkArg("Hub 地址", j.Addr), checkArg("接入密钥", j.Key), checkArg("指纹", j.Fingerprint)); err != nil {
+	if err := errors.Join(checkArg("Hub 地址", j.Addr), checkArg("接入密钥", j.Key)); err != nil {
 		return err
 	}
-	_, err := d.cli.run(ctx, callTimeout, j.Key, "--json", "hub", "join", j.Addr, "--key", "-", "--fingerprint", j.Fingerprint)
+	args := []string{"--json", "hub", "join", j.Addr, "--key", "-"}
+	if j.Fingerprint != "" || !strings.HasPrefix(j.Addr, "wss://") {
+		if err := checkArg("指纹", j.Fingerprint); err != nil {
+			return err
+		}
+		args = append(args, "--fingerprint", j.Fingerprint)
+	}
+	_, err := d.cli.run(ctx, callTimeout, j.Key, args...)
 	return err
 }
 
