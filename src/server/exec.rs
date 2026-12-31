@@ -159,8 +159,14 @@ impl Execution {
             // Never copy the entire login or service environment into a job.
             let login = ctx.st.execenv.vars();
             let mut vars = BTreeMap::new();
+            let service_path = std::env::var("PATH").ok();
+            if let Some(path) = super::execenv::restricted_path(
+                login.get("PATH").map(String::as_str),
+                service_path.as_deref(),
+            ) {
+                vars.insert("PATH".into(), path);
+            }
             for k in [
-                "PATH",
                 "HOME",
                 "CARGO_HOME",
                 "RUSTUP_HOME",

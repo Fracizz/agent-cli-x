@@ -188,6 +188,30 @@ fn mode_name(m: PosixMode) -> &'static str {
     }
 }
 
+// Ordinary restricted Linux jobs share the login shell's tool order, but
+// /etc/profile can replace PATH and hide tools installed by the service owner.
+// Never add the working directory through an empty or relative component.
+pub(super) fn restricted_path(login: Option<&str>, service: Option<&str>) -> Option<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut dirs = Vec::new();
+    for source in [login, service].into_iter().flatten() {
+        for dir in std::env::split_paths(source) {
+            if dir.is_absolute()
+                && !dir
+                    .components()
+                    .any(|c| c == std::path::Component::ParentDir)
+                && seen.insert(dir.clone())
+            {
+                dirs.push(dir);
+            }
+        }
+    }
+    if dirs.is_empty() {
+        return None;
+    }
+    std::env::join_paths(dirs).ok()?.into_string().ok()
+}
+
 fn path_key(p: &Path) -> String {
     let s = p.to_string_lossy();
     let s = s.trim_end_matches(['\\', '/']);
@@ -418,6 +442,26 @@ fn diff_env(raw: &[u8], current: impl Fn(&str) -> Option<String>) -> BTreeMap<St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn restricted_path_preserves_login_order_without_cwd() {
+        assert_eq!(
+            restricted_path(
+                Some("/profile/bin:/usr/bin::."),
+                Some("/tools/bin:/usr/bin/:bin:/a/../b:/tools/bin")
+            )
+            .as_deref(),
+            Some("/profile/bin:/usr/bin:/tools/bin")
+        );
+        assert_eq!(restricted_path(None, Some("/bin")).as_deref(), Some("/bin"));
+        assert_eq!(restricted_path(Some("/bin"), None).as_deref(), Some("/bin"));
+        assert_eq!(
+            restricted_path(Some(""), Some("/bin")).as_deref(),
+            Some("/bin")
+        );
+        assert_eq!(restricted_path(Some(".::bin"), None), None);
+    }
 
     #[test]
     fn login_env_keeps_only_changed_useful_vars() {

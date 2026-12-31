@@ -4480,6 +4480,76 @@ fn check_project_jobs(env: &Env, cmd: &str) {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn restricted_login_path_keeps_service_tools() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = std::env::temp_dir().join(format!("acx-path-test-{}", std::process::id()));
+    let tools = home.join("service-tools");
+    fs::create_dir_all(&tools).unwrap();
+    let tool = tools.join("acx-test-tool");
+    fs::write(&tool, "#!/bin/sh\necho workflow-ok\n").unwrap();
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(
+        home.join(".bash_profile"),
+        "export PATH=/usr/bin:/bin\nexport ACX_CAPTURE_READY=yes\n",
+    )
+    .unwrap();
+    let path = format!("{}:/usr/bin:/bin", tools.display());
+    let env = setup_full(
+        false,
+        &[],
+        &[
+            ("HOME", home.to_str().unwrap()),
+            ("SHELL", "/bin/bash"),
+            ("PATH", &path),
+        ],
+    );
+    pair_project(&env, "--restricted");
+    // Wait for the asynchronous login capture to replace the service PATH.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let normal = run(
+            &env.client_home,
+            &[
+                "exec",
+                "b",
+                r#"test "$ACX_CAPTURE_READY" = yes && ! command -v acx-test-tool"#,
+            ],
+        );
+        if normal.status.success() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "login PATH never became active");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    check_project_jobs(&env, "acx-test-tool");
+    for shell in ["sh", "bash"] {
+        let o = run(
+            &env.client_home,
+            &["exec", "worker", "--shell", shell, "acx-test-tool"],
+        );
+        assert!(
+            o.status.success() && text(&o).contains("workflow-ok"),
+            "{}",
+            text(&o)
+        );
+    }
+    let o = run(
+        &env.client_home,
+        &[
+            "exec",
+            "worker",
+            "--env",
+            "PATH=/usr/bin:/bin",
+            "! command -v acx-test-tool",
+        ],
+    );
+    assert!(o.status.success(), "{}", text(&o));
+    drop(env);
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn restricted_linux_development_environment() {
     use std::os::unix::fs::PermissionsExt;
     let env = setup_full(

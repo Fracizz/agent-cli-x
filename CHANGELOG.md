@@ -2,6 +2,11 @@
 
 Chinese version: [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md). Every release needs an entry in both files; the release workflow combines them into bilingual release notes.
 
+## 0.0.43
+
+- Restricted Linux commands and detached jobs can find installed tools such as `sshctl` even when a login profile replaces `PATH`. Login directories take precedence. The agent appends missing absolute directories from the service path and skips duplicates, empty entries, relative paths and paths containing `..` components.
+- Explicit `PATH` overrides and the fixed sandbox path keep their existing behavior.
+
 ## 0.0.42
 
 - Restricted commands and detached jobs reject common attempts to inspect the local home directory, read credentials, export the SSH inventory or redirect output to sensitive paths. File operations now protect additional credential files and shell histories.
