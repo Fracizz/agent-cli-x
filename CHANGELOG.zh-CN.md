@@ -2,6 +2,12 @@
 
 英文版见 [CHANGELOG.md](CHANGELOG.md)。每个版本两份都要写，发布工作流会合成中英文发布说明。
 
+## 0.0.39
+
+- CLI 和 Windows 桌面版支持通过安全 WebSocket（`wss://`）加入 Hub。CLI 使用 `hub join` 和 Hub 接入密钥，桌面版可以粘贴邀请命令。
+- Hub 可部署在免费 Cloudflare Workers 上，使用 SQLite Durable Object 和 `pages.dev` 域名。参见 [Cloudflare Pages Hub 部署说明](https://github.com/Fracizz/agent-cli-x/blob/v0.0.39/docs/reference.zh-CN.md#cloudflare-pages-hub)。
+- 客户端仍优先直连。直连失败且对端开启入站中继时，可自动回退到 Hub 中继。中继连接继续校验配对时登记的证书指纹和令牌。
+
 ## 0.0.38
 
 - 在 `token add` 或 `token set` 中加 `--restricted`，或在 Windows 桌面版邀请窗口勾选“受限模式”，即可为具名令牌启用限制。已有令牌权限不变，可用命名模板分别设置上传和下载权限。

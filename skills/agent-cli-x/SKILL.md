@@ -2,12 +2,12 @@
 name: agent-cli-x
 description: Run commands, inspect logs, search or edit files, sync code, fetch downloads, forward ports and view Windows desktops on registered peers. Use for remote builds, tests and troubleshooting.
 metadata:
-  version: "0.0.38"
+  version: "0.0.39"
 ---
 
 # agent-cli-x
 
-Skill version 0.0.38; if a flag is rejected, compare `agent-cli-x --version` and refresh via `agent-cli-x skill`.
+Skill version 0.0.39; if a flag is rejected, compare `agent-cli-x --version` and refresh via `agent-cli-x skill`.
 
 ## Choose the peer
 

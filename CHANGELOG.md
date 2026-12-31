@@ -2,6 +2,12 @@
 
 Chinese version: [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md). Every release needs an entry in both files; the release workflow combines them into bilingual release notes.
 
+## 0.0.39
+
+- The CLI and Windows desktop can join Hubs over secure WebSockets (`wss://`). Use `hub join` with the Hub join key, or paste the invitation into the desktop app.
+- Deploy a Hub with Cloudflare Workers Free, a SQLite Durable Object and a `pages.dev` endpoint. See the [Cloudflare Pages Hub setup](https://github.com/Fracizz/agent-cli-x/blob/v0.0.39/docs/reference.md#cloudflare-pages-hub).
+- Clients still prefer direct peer connections and can fall back to the Hub relay when the peer is unreachable and inbound relay is enabled. Peers continue to verify pinned certificates and pairing tokens across the relay.
+
 ## 0.0.38
 
 - Enable restricted mode for a named token with `token add` or `token set` and `--restricted`, or select it in the Windows invitation dialog. Existing tokens keep their permissions. Named profiles can customize uploads and downloads.
