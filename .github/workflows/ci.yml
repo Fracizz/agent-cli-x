@@ -5,6 +5,12 @@ on:
   pull_request:
 
 jobs:
+  guidance:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -B -m unittest discover -s scripts/checks
+
   test:
     strategy:
       fail-fast: false
@@ -28,6 +34,11 @@ jobs:
         with:
           go-version-file: desktop/go.mod
           cache-dependency-path: desktop/go.sum
+      - run: go mod tidy -diff
+        working-directory: desktop
+      - run: go run ./tools/genicon
+        working-directory: desktop
+      - run: git diff --exit-code -- desktop/resources/icon.png desktop/resources/tray.png
       - run: go vet ./... && go test ./...
         working-directory: desktop
 

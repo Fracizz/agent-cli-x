@@ -1,0 +1,16 @@
+{
+  "context": { "fileName": ["AGENTS.md", "GEMINI.md"] },
+  "hooks": {
+    "BeforeTool": [
+      {
+        "matcher": "^(run_shell_command|write_file|replace)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I \"$GEMINI_PROJECT_DIR/scripts/checks/agent_guard.py\""
+          }
+        ]
+      }
+    ]
+  }
+}

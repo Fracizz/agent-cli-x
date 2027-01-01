@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "^(Bash|apply_patch)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I \"$(git rev-parse --show-toplevel)/scripts/checks/agent_guard.py\"",
+            "commandWindows": "python -I \"$(git rev-parse --show-toplevel)/scripts/checks/agent_guard.py\""
+          }
+        ]
+      }
+    ]
+  }
+}
