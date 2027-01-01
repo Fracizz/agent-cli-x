@@ -131,7 +131,13 @@ pub fn start(ctx: &Ctx, body: Value) -> Result<Value> {
             ),
         ));
     }
-    let p = exec::prepare(ctx, body, policy.job_timeout_secs, policy.job_timeout_secs)?;
+    let p = exec::prepare(
+        ctx,
+        body,
+        policy.job_timeout_secs,
+        policy.job_timeout_secs,
+        false,
+    )?;
     if p.stdin.is_some() {
         return Err(AppError::bad_request(
             "--stdin can't be combined with --detach; write the data to a file first (agent-cli-x write/put) and redirect it in the command",

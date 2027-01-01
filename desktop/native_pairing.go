@@ -346,16 +346,14 @@ func (s *nativeApp) inviteDialog(who string, renewal *tokenInfo) {
 	}
 	heading, action, kind := T("邀请访问本机"), T("生成邀请"), "primary"
 	name, noRelay := "", true
-	restricted, workspace := false, ""
+	options := inviteOptions{renew: renewal != nil}
 	permanent := renewal != nil && renewal.Expires == ""
 	period := 0
 	periods := []string{T("4 小时"), T("8 小时")}
 	if renewal != nil {
 		heading, action, kind = T("重新邀请 %s", pairInviteName(*renewal)), T("生成新邀请"), "destroy"
 		name, noRelay = renewal.Name, renewal.NoRelay
-		if renewal.Restricted != nil {
-			restricted, workspace = true, renewal.Restricted.Workspace
-		}
+		options.restricted = renewal.Restricted != nil
 	} else {
 		periods = append(periods, T("长期"))
 	}
@@ -379,20 +377,13 @@ func (s *nativeApp) inviteDialog(who string, renewal *tokenInfo) {
 			muted(c, T("到期自动失效。如果没有其他长期访问者，本机服务届时也会一起停止。"))
 		}
 		s.toggle(c, "invite-relay", T("不允许借道本机访问其他机器"), T("对方在本机执行命令时，不能使用本机保存的其他机器的令牌"), noRelay, renewal != nil, func(on bool) { noRelay = on })
-		s.toggle(c, "invite-restricted", T("受限模式"), T("防止误查本机时间、时区和身份，禁用代理、桌面和远程管理。命令仍可自由执行。"), restricted, renewal != nil, func(on bool) { restricted = on })
-		if restricted {
+		s.toggle(c, "invite-restricted", T("受限模式"), T("防止误查本机时间、时区和身份，禁用代理、桌面和远程管理。命令仍可自由执行。"), options.restricted, renewal != nil, func(on bool) { options.restricted = on })
+		if options.restricted {
 			if renewal != nil {
-				muted(c, T("受限工作区 %s", workspace))
+				muted(c, renewal.Restricted.summary())
+				muted(c, T("续签保留签发时的权限，不会重新加载现场配置。"))
 			} else {
-				s.field(c, "invite-workspace", T("工作区名称"), T("留空使用默认工作区"), &workspace, false)
-				folders := asMap(asMap(s.overview.Self)["workspaces"])
-				if len(folders) == 0 {
-					muted(c, T("没有指定目录，默认开放你的用户目录"))
-				} else if path := str(folders[strings.TrimSpace(workspace)]); path != "" {
-					muted(c, path)
-				} else {
-					muted(c, T("建议指定项目工作区。默认允许上传，禁止批量下载。"))
-				}
+				s.inviteRestrictions(c, &options)
 			}
 		}
 		note(c, T("对方可以用你的身份在本机执行命令，请只邀请信任的人。"))
@@ -401,7 +392,8 @@ func (s *nativeApp) inviteDialog(who string, renewal *tokenInfo) {
 			s.btn(c, "invite-cancel", T("取消"), "quiet", s.closeDialog)
 			s.btn(c, "invite-create", action, kind, func() {
 				alias := strings.TrimSpace(name)
-				opts := inviteOptions{noRelay: noRelay, renew: renewal != nil, restricted: restricted, workspace: workspace}
+				opts := options
+				opts.noRelay = noRelay
 				var result any
 				s.run(func() error {
 					var err error
@@ -413,6 +405,31 @@ func (s *nativeApp) inviteDialog(who string, renewal *tokenInfo) {
 			})
 		})
 	})
+}
+
+func (s *nativeApp) inviteRestrictions(c *ui.Context, opts *inviteOptions) {
+	s.preferenceOptions(c, "invite-preset", T("受限预设"), opts.preset,
+		[]string{"", "strict", "developer", "custom"},
+		[]string{T("默认"), T("严格"), T("开发"), T("自定义")},
+		func(value string) { opts.preset = value })
+	if opts.preset == "custom" {
+		s.field(c, "invite-profile", T("配置名称"), T("填写本机配置中的名称"), &opts.profile, false)
+		muted(c, T("工作区和权限取自 config.toml 的 [policy.profiles.名称]。分享前请核对签发结果。"))
+		return
+	}
+	s.field(c, "invite-workspace", T("工作区名称"), T("留空使用默认工作区"), &opts.workspace, false)
+	folders := asMap(asMap(s.overview.Self)["workspaces"])
+	if len(folders) == 0 {
+		muted(c, T("没有指定目录，默认开放你的用户目录"))
+	} else if path := str(folders[strings.TrimSpace(opts.workspace)]); path != "" {
+		muted(c, path)
+	}
+	if opts.preset == "" {
+		muted(c, T("默认使用该工作区的现场配置。未指定默认配置时使用严格预设。"))
+	} else {
+		muted(c, T("内置预设允许上传，禁止批量下载。"))
+	}
+	muted(c, T("Windows 上开发预设也禁止读取项目 .env。系统沙箱仅限 Linux。"))
 }
 
 func (s *nativeApp) copyInvite(cmd string) bool {
@@ -431,13 +448,31 @@ func restrictedPreview(result map[string]any) string {
 	if p == nil {
 		return ""
 	}
-	right := func(v any) string {
-		if v == true {
+	return restrictedProfile{
+		Workspace:      str(p["workspace"]),
+		Preset:         str(p["preset"]),
+		Upload:         p["upload"] == true,
+		Download:       p["download"] == true,
+		ReadProjectEnv: p["read_project_env"] == true,
+		Sandbox:        p["sandbox"] == true,
+	}.summary()
+}
+
+func (p restrictedProfile) summary() string {
+	right := func(v bool) string {
+		if v {
 			return T("允许")
 		}
 		return T("禁止")
 	}
-	return T("受限工作区 %s · 上传%s · 批量下载%s", str(p["workspace"]), right(p["upload"]), right(p["download"]))
+	access := T("受限工作区 %s · 上传%s · 批量下载%s", p.Workspace, right(p.Upload), right(p.Download))
+	if p.Sandbox {
+		p.Preset = "sandbox"
+	}
+	if p.Preset == "" {
+		return access
+	}
+	return access + "\n" + T("预设 %s · 项目 .env 读取%s（仅 Unix，仍受路径规则限制）", p.Preset, right(p.ReadProjectEnv))
 }
 
 // Keep the one-time command in the open dialog if clipboard access or

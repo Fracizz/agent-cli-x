@@ -103,6 +103,9 @@ enum Cmd {
         /// Workspace, repeatable: --workspace proj=D:/code/proj
         #[arg(long = "workspace", value_name = "NAME=PATH")]
         workspaces: Vec<String>,
+        /// Dedicated Unix development container: default restricted tokens to developer and allow project .env reads
+        #[arg(long)]
+        development: bool,
         /// Overwrite existing config (replaces token, cert and machine ID; peers must re-run peer add)
         #[arg(long)]
         force: bool,
@@ -704,13 +707,16 @@ enum AutostartCmd {
 
 #[derive(clap::Args)]
 struct RestrictionArgs {
-    /// Guard against accidental host queries and disable proxy, desktop and admin access
+    /// Use the workspace default restricted profile (strict unless configured)
     #[arg(long, conflicts_with = "profile")]
     restricted: bool,
     /// Require a Linux sandbox from [policy.sandboxes.WORKSPACE] (implies restricted)
     #[arg(long, requires = "workspace", conflicts_with_all = ["restricted", "profile"])]
     sandbox: bool,
-    /// Project for --restricted or --sandbox (required for --sandbox)
+    /// Select a built-in restricted preset instead of the workspace default
+    #[arg(long, value_enum, conflicts_with_all = ["sandbox", "profile"])]
+    preset: Option<config::RestrictionPreset>,
+    /// Project for --restricted, --preset or --sandbox (required for --sandbox)
     #[arg(long, conflicts_with = "profile")]
     workspace: Option<String>,
     /// Issue a restricted token from [policy.profiles.NAME]
@@ -729,9 +735,11 @@ fn profile_path(cfg: &config::Config, p: &config::RestrictedProfile) -> Option<S
 fn profile_summary(cfg: &config::Config, p: &config::RestrictedProfile) -> String {
     let path = profile_path(cfg, p).unwrap_or_else(|| "unavailable".into());
     format!(
-        "restricted({}) {} upload={} download={} ({})",
+        "restricted({}) {} preset={} read_project_env={} upload={} download={} ({})",
         p.workspace,
         path.replace(['\r', '\n'], " "),
+        p.preset.name(),
+        p.read_project_env,
         p.upload,
         p.download,
         if p.sandbox {
@@ -748,32 +756,47 @@ impl RestrictionArgs {
         cfg: &config::Config,
         home: &std::path::Path,
     ) -> Result<Option<config::RestrictedProfile>> {
-        if !self.restricted && !self.sandbox && self.profile.is_none() {
+        if !self.restricted && !self.sandbox && self.profile.is_none() && self.preset.is_none() {
             if self.workspace.is_some() {
                 return Err(AppError::bad_request(
-                    "--workspace requires --restricted or --sandbox",
+                    "--workspace requires --restricted, --preset or --sandbox",
                 ));
             }
             return Ok(None);
         }
         let ws = server::workspace::Workspaces::new(cfg, home)?;
         let profile = if let Some(name) = &self.profile {
-            cfg.policy.profiles.get(name).cloned().ok_or_else(|| {
-                AppError::bad_request(format!("unknown restricted profile {name}"))
-            })?
+            cfg.policy
+                .profiles
+                .get(name)
+                .ok_or_else(|| AppError::bad_request(format!("unknown restricted profile {name}")))?
+                .snapshot()?
         } else {
             let workspace = self
                 .workspace
                 .as_deref()
                 .or(ws.default_name())
                 .ok_or_else(|| AppError::bad_request("choose --restricted --workspace NAME"))?;
-            config::RestrictedProfile {
-                workspace: workspace.to_string(),
-                upload: true,
-                download: false,
-                sandbox: self.sandbox,
+            if self.sandbox {
+                config::RestrictionPreset::Sandbox.builtin(workspace)
+            } else if let Some(preset) = self.preset {
+                preset.builtin(workspace)
+            } else if let Some(spec) = cfg
+                .policy
+                .profiles
+                .values()
+                .find(|p| p.default && p.workspace == workspace)
+            {
+                spec.snapshot()?
+            } else {
+                config::RestrictionPreset::Strict.builtin(workspace)
             }
         };
+        if profile.preset == config::RestrictionPreset::Developer && ws.is_auto() {
+            return Err(AppError::bad_request(
+                "developer requires an explicit project workspace",
+            ));
+        }
         if !ws.list().any(|(n, _)| n == &profile.workspace) {
             return Err(AppError::bad_request(format!(
                 "unknown workspace {}",
@@ -808,7 +831,7 @@ enum TokenCmd {
     Set {
         name: String,
         /// No relay
-        #[arg(long, required_unless_present_any = ["allow_relay", "restricted", "sandbox", "profile", "unrestricted"])]
+        #[arg(long, required_unless_present_any = ["allow_relay", "restricted", "sandbox", "profile", "preset", "unrestricted"])]
         no_relay: bool,
         /// Allow relay again
         #[arg(long, conflicts_with = "no_relay")]
@@ -816,7 +839,7 @@ enum TokenCmd {
         #[command(flatten)]
         access: RestrictionArgs,
         /// Remove the restricted profile without changing the relay flag
-        #[arg(long, conflicts_with_all = ["restricted", "profile", "sandbox"])]
+        #[arg(long, conflicts_with_all = ["restricted", "profile", "sandbox", "preset"])]
         unrestricted: bool,
     },
     /// List issued tokens (name, creation time, restrictions)
@@ -1039,8 +1062,9 @@ pub fn run() -> Result<i32> {
             name,
             listen,
             workspaces,
+            development,
             force,
-        } => init(name, &listen, &workspaces, force, json),
+        } => init(name, &listen, &workspaces, development, force, json),
         Cmd::JobRun { dir } => server::job_run(&dir),
         Cmd::Serve { check: true, .. } => {
             let listen = server::check(&config::home_dir())?;
@@ -1578,11 +1602,21 @@ struct Initialized {
 }
 
 /// 生成 config.toml、证书与机器 ID（不检查是否已存在、不输出）。
-fn init_files(name: Option<String>, listen: &str, workspaces: &[String]) -> Result<Initialized> {
+fn init_files(
+    name: Option<String>,
+    listen: &str,
+    workspaces: &[String],
+    development: bool,
+) -> Result<Initialized> {
     let home = config::home_dir();
     let cfg_path = config::config_path(&home);
     let node_name = name.unwrap_or_else(config::default_node_name);
     config::validate_name(&node_name, "machine")?;
+    if development && (!cfg!(unix) || workspaces.len() != 1) {
+        return Err(AppError::bad_request(
+            "--development requires Unix and one explicit --workspace NAME=PATH",
+        ));
+    }
     let mut ws = Vec::new();
     for item in workspaces {
         let (name, path) = item.split_once('=').ok_or_else(|| {
@@ -1591,16 +1625,29 @@ fn init_files(name: Option<String>, listen: &str, workspaces: &[String]) -> Resu
         config::validate_name(name, "workspace")?;
         let canon = dunce::canonicalize(path)
             .map_err(|e| AppError::bad_request(format!("Invalid workspace path `{path}`: {e}")))?;
+        if development
+            && (!canon.is_dir()
+                || canon.parent().is_none()
+                || canon.starts_with("/root")
+                || config::user_home()
+                    .and_then(|path| dunce::canonicalize(path).ok())
+                    .is_some_and(|path| canon.starts_with(path)))
+        {
+            return Err(AppError::bad_request(
+                "--development needs a dedicated project directory outside the service user's home",
+            ));
+        }
         ws.push((name.to_string(), canon.to_string_lossy().replace('\\', "/")));
     }
     std::fs::create_dir_all(&home)?;
     let token = util::random_hex(24);
     let node_id = util::short_id();
+    let template = config::template(&node_name, &node_id, listen, &token, &ws, development);
+    if development {
+        config::parse_config(&template, &cfg_path)?;
+    }
     let fp = tls::generate(&home)?;
-    util::atomic_write(
-        &cfg_path,
-        config::template(&node_name, &node_id, listen, &token, &ws).as_bytes(),
-    )?;
+    util::atomic_write(&cfg_path, template.as_bytes())?;
     util::restrict_permissions(&cfg_path);
     Ok(Initialized {
         node_name,
@@ -1615,6 +1662,7 @@ fn init(
     name: Option<String>,
     listen: &str,
     workspaces: &[String],
+    development: bool,
     force: bool,
     json: bool,
 ) -> Result<i32> {
@@ -1632,7 +1680,7 @@ fn init(
         token,
         fingerprint: fp,
         workspaces: ws,
-    } = init_files(name, listen, workspaces)?;
+    } = init_files(name, listen, workspaces, development)?;
     let port = listen.rsplit(':').next().unwrap_or("47821");
     if json {
         let ws_map: serde_json::Map<String, Value> =
@@ -1653,23 +1701,36 @@ fn init(
         return Ok(0);
     }
     println!("Initialized {}", home.display());
+    if development {
+        println!("Restricted default: developer (project .env readable).");
+    }
     println!("  Node:   {node_name} ({node_id})");
     println!("  Config: {}", cfg_path.display());
     println!("  Listen: {listen}");
-    println!("  token:  {token}");
+    if !development {
+        println!("  token:  {token}");
+    }
     println!("  Fingerprint: {fp}");
     println!();
     println!("Next steps:");
-    if ws.is_empty() {
+    if development {
+        println!(
+            "  1. Review the project .env rule before sharing access or adding more workspaces."
+        );
+    } else if ws.is_empty() {
         println!("  1. Workspace: none given, so peers get your home dir as workspace `home`. More dirs: agent-cli-x workspace add <name> <dir> (callers can also run `workspace add <this-peer> ...`)");
     } else {
         println!("  1. Review the rules in the config (deny_paths / [[policy.paths]] / deny_commands); more dirs: agent-cli-x workspace add <name> <dir>");
     }
     println!("  2. Run `agent-cli-x serve`");
-    println!("  3. On the machine that will access this one (per-caller token: `agent-cli-x token add <name>`):");
-    let (cmd, others) = pair_command(&node_name, listen, &token, &fp);
-    println!("     {cmd}");
-    print_other_ips(&others);
+    if development {
+        println!("  3. Run `agent-cli-x token add <name> --restricted` and share only its pairing command.");
+    } else {
+        println!("  3. On the machine that will access this one (per-caller token: `agent-cli-x token add <name>`):");
+        let (cmd, others) = pair_command(&node_name, listen, &token, &fp);
+        println!("     {cmd}");
+        print_other_ips(&others);
+    }
     println!("  4. Set up autostart (see README 'Start at boot'), then run `agent-cli-x doctor`");
     println!(
         "  Firewall: serve opens it itself when run as admin/root, otherwise prints this once: {}",
@@ -2189,7 +2250,7 @@ fn token(cmd: TokenCmd, json: bool) -> Result<i32> {
     // 一次性授权场景（如 `token add guest --code`）：本机尚未 init 时用默认值自动初始化
     let auto_init = matches!(cmd, TokenCmd::Add { .. }) && !config::config_path(&home).exists();
     if auto_init {
-        let i = init_files(None, DEFAULT_LISTEN, &[])?;
+        let i = init_files(None, DEFAULT_LISTEN, &[], false)?;
         if !json {
             eprintln!(
                 "Not initialized yet; ran `agent-cli-x init` with defaults: {} (node {}, listen {DEFAULT_LISTEN}, workspace `home` = home dir)",
@@ -2430,9 +2491,12 @@ fn token(cmd: TokenCmd, json: bool) -> Result<i32> {
                         .as_ref()
                         .map(|p| {
                             format!(
-                                "\trestricted({}){}",
+                                "\trestricted({}) {} read_project_env={} upload={} download={}",
                                 p.workspace,
-                                if p.sandbox { " sandbox" } else { "" }
+                                p.preset.name(),
+                                p.read_project_env,
+                                p.upload,
+                                p.download
                             )
                         })
                         .unwrap_or_default();
@@ -3678,6 +3742,12 @@ fn print_info(name: &str, v: &Value) {
             v["upload"],
             v["download"]
         );
+        if let Some(preset) = v["preset"].as_str() {
+            println!(
+                "Preset: {preset}  read_project_env: {}",
+                v["read_project_env"]
+            );
+        }
         if v["sandbox"] == true {
             println!(
                 "Linux sandbox required. Network: {}. Project mounted at /work.",

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -94,7 +95,7 @@ func TestNativePairingAndAccess(t *testing.T) {
 	oldFP := "sha256:" + strings.Repeat("1", 64)
 	newFP := "sha256:" + strings.Repeat("2", 64)
 	s := &nativeApp{ctx: t.Context(), d: &Desk{}, ready: true, page: "access", overview: Overview{Initialized: true, Self: map[string]any{"workspaces": map[string]any{"work": "/example"}}}, machines: []Machine{{Name: "demo", Fingerprint: oldFP}}}
-	s.pair.tokens = []tokenInfo{{Name: defaultToken}, {Name: "guest", NoRelay: true, Restricted: &restrictedProfile{Workspace: "work"}, Expires: "2025-01-01T00:00:00Z", Expired: true}}
+	s.pair.tokens = []tokenInfo{{Name: defaultToken}, {Name: "guest", NoRelay: true, Restricted: &restrictedProfile{Workspace: "work", Preset: "developer", Upload: true}, Expires: "2025-01-01T00:00:00Z", Expired: true}}
 	tt := ui.NewTester(s.view, 1024, 800)
 	for _, want := range []string{"guest", T("已过期"), T("不可借道"), T("受限工作区 %s", "work"), "/example"} {
 		if !tt.HasText(want) {
@@ -114,6 +115,9 @@ func TestNativePairingAndAccess(t *testing.T) {
 	}
 	if _, found := tt.Find(T("长期")); found || !tt.HasText(T("生成新邀请")) || !tt.HasText(T("受限模式")) {
 		t.Fatal("temporary renewal must not become permanent")
+	}
+	if !tt.HasText("developer") || !tt.HasText(T("续签保留签发时的权限，不会重新加载现场配置。")) || tt.HasText(T("受限预设")) {
+		t.Fatal("renewal must show the stored policy without editing it")
 	}
 	s.addDialog(&Pairing{Name: "peer", Addr: "192.0.2.1:47821", Token: "dummy-secret", Fingerprint: newFP}, "demo")
 	tt.Frame()
@@ -175,6 +179,53 @@ func TestNativeVerifySwitch(t *testing.T) {
 	tt.ClickAt(280, label.Y+label.H/2)
 	if !checked {
 		t.Fatal("switch did not update")
+	}
+}
+
+func TestNativeInviteRestrictionChoices(t *testing.T) {
+	old := useEnglish.Load()
+	defer useEnglish.Store(old)
+	for _, english := range []bool{false, true} {
+		useEnglish.Store(english)
+		s := &nativeApp{}
+		opts := inviteOptions{restricted: true}
+		tt := ui.NewTester(func(c *ui.Context) {
+			ui.Column(c).FillWidth().Children(func() { s.inviteRestrictions(c, &opts) })
+		}, 496, 400)
+		for _, tc := range []struct{ label, preset string }{
+			{T("严格"), "strict"}, {T("开发"), "developer"}, {T("自定义"), "custom"}, {T("默认"), ""},
+		} {
+			if err := tt.Click(tc.label); err != nil {
+				t.Fatal(err)
+			}
+			tt.Frame()
+			custom := tc.preset == "custom"
+			if opts.preset != tc.preset || tt.HasText(T("工作区名称")) == custom || tt.HasText(T("配置名称")) != custom {
+				t.Fatalf("inconsistent fields for %s: %+v", tc.label, opts)
+			}
+		}
+	}
+}
+
+func TestRestrictedSnapshotSummary(t *testing.T) {
+	for _, tc := range []struct {
+		input, preset, env string
+	}{
+		{`{"restricted":{"workspace":"app","preset":"developer","read_project_env":true,"upload":false,"download":true}}`, "developer", T("允许")},
+		{`{"restricted":{"workspace":"app","preset":"developer","read_project_env":false,"upload":false,"download":true}}`, "developer", T("禁止")},
+		{`{"restricted":{"workspace":"app","preset":"strict","upload":false,"download":true}}`, "strict", T("禁止")},
+		{`{"restricted":{"workspace":"app","sandbox":true,"upload":false,"download":true}}`, "sandbox", T("禁止")},
+	} {
+		var result map[string]any
+		var token tokenInfo
+		if json.Unmarshal([]byte(tc.input), &result) != nil || json.Unmarshal([]byte(tc.input), &token) != nil || token.Restricted == nil {
+			t.Fatal("invalid snapshot")
+		}
+		want := T("受限工作区 %s · 上传%s · 批量下载%s", "app", T("禁止"), T("允许")) + "\n" +
+			T("预设 %s · 项目 .env 读取%s（仅 Unix，仍受路径规则限制）", tc.preset, tc.env)
+		if restrictedPreview(result) != want || token.Restricted.summary() != want {
+			t.Fatalf("preview and renewal must match the issued policy: %s", tc.input)
+		}
 	}
 }
 

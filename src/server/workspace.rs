@@ -104,6 +104,8 @@ impl std::fmt::Display for Perm {
 #[derive(Clone)]
 struct PathRule {
     raw: String,
+    // The restricted view adds this separately from any identical owner rule.
+    restricted_env: bool,
     scope: Option<String>,
     absolute: bool,
     matcher: GlobMatcher,
@@ -337,6 +339,41 @@ impl Workspaces {
         let r = self.resolve_unchecked(spec)?;
         self.check(&r, Access::Read)?;
         Ok(r)
+    }
+
+    /// Exclusive to direct restricted reads. Keep normal resolution (including
+    /// transfer, traversal and mutation) subject to the full denylist.
+    pub(super) fn open_project_env(&self, spec: &str) -> Result<(Resolved, std::fs::File)> {
+        let (ws, raw) = self.split_spec(spec)?;
+        let root = self.roots[&ws].clone();
+        let rel = parse_rel(raw)?.join("/");
+        let abs = root.join(&rel);
+        let user_home = crate::config::user_home().map(|p| dunce::canonicalize(&p).unwrap_or(p));
+        if self.auto
+            || raw.rsplit(['/', '\\']).next() != Some(".env")
+            || abs.starts_with("/root")
+            || user_home.is_some_and(|home| abs.starts_with(home))
+            || abs.ancestors().skip(1).any(|dir| {
+                dir.file_name()
+                    .is_some_and(|name| name.as_encoded_bytes().starts_with(b"."))
+            })
+        {
+            return Err(AppError::denied("expected a project .env file"));
+        }
+        let r = Resolved {
+            ws,
+            root,
+            abs,
+            rel,
+            exists: true,
+        };
+        // Discard only the built-in rule for the one exact filename. A
+        // configured **/.env deny or any other owner rule still applies.
+        let mut read = self.clone();
+        read.deny.retain(|rule| !rule.restricted_env);
+        read.check(&r, Access::Read)?;
+        let file = open_regular_no_links(&r.abs)?;
+        Ok((r, file))
     }
 
     /// 解析将要写入的文件路径：已存在要求修改权限，不存在要求新建权限。
@@ -587,6 +624,7 @@ fn compile_rule(
         if let Some(ws) = scope {
             return Ok(PathRule {
                 raw: raw.to_string(),
+                restricted_env: false,
                 scope: Some(ws),
                 absolute: false,
                 literal: true,
@@ -610,6 +648,7 @@ fn compile_rule(
         .compile_matcher();
     Ok(PathRule {
         raw: raw.to_string(),
+        restricted_env: field == "restricted" && raw == "**/.env",
         scope,
         absolute,
         literal: !s.contains(['*', '?', '[', '{']),
@@ -617,6 +656,54 @@ fn compile_rule(
         matcher,
         allow,
     })
+}
+
+// Open each component relative to its already-open parent, including the
+// canonical workspace root. A concurrent symlink swap must never redirect a read.
+#[cfg(unix)]
+fn open_regular_no_links(path: &Path) -> Result<std::fs::File> {
+    use std::ffi::CString;
+    use std::fs::File;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+
+    let denied = || AppError::denied("expected a regular project file without links");
+    let mut file = File::open("/")?;
+    let mut parts = path
+        .strip_prefix("/")
+        .map_err(|_| denied())?
+        .iter()
+        .peekable();
+    while let Some(part) = parts.next() {
+        let name = CString::new(part.as_bytes()).map_err(|_| denied())?;
+        let mut flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
+        if parts.peek().is_some() {
+            flags |= libc::O_DIRECTORY;
+        }
+        // SAFETY: the parent and NUL-terminated name stay alive through openat.
+        let fd = unsafe { libc::openat(file.as_raw_fd(), name.as_ptr(), flags) };
+        if fd < 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(if err.kind() == std::io::ErrorKind::NotFound {
+                AppError::not_found("project .env not found")
+            } else {
+                denied()
+            });
+        }
+        // SAFETY: openat returned a new descriptor owned only by this File.
+        file = unsafe { File::from_raw_fd(fd) };
+    }
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.nlink() != 1 {
+        return Err(denied());
+    }
+    Ok(file)
+}
+
+#[cfg(not(unix))]
+fn open_regular_no_links(_: &Path) -> Result<std::fs::File> {
+    Err(AppError::denied("restricted .env reads require Unix"))
 }
 
 /// 对最近的已存在祖先做 canonicalize 并校验仍在 root 内，再拼回不存在的尾部。
@@ -715,6 +802,68 @@ mod tests {
         assert!(view.resolve("src/.env").is_err());
         assert!(ws.resolve("proj:src/.env").is_ok());
         assert!(ws.restricted("missing").is_err());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn project_env_is_an_explicit_read_only_exception() {
+        use std::io::Read;
+        let (base, ws) = setup_ro(&["secrets"], &["src"]);
+        let view = ws.restricted("proj").unwrap();
+        fs::write(base.join("proj/.env"), "root=1").unwrap();
+        assert!(view.open_project_env("proj:.env").is_ok());
+        let (r, mut file) = view.open_project_env("proj:./src/.env").unwrap();
+        assert_eq!(r.rel, "src/.env");
+        let mut text = String::new();
+        file.read_to_string(&mut text).unwrap();
+        assert_eq!(text, "K=V");
+        for access in [Access::Read, Access::Create, Access::Update, Access::Delete] {
+            assert!(view.check(&r, access).is_err());
+        }
+        assert!(view.resolve_write("src/.env").is_err());
+        for dir in ["secrets", ".ssh", ".config", "src/.git"] {
+            let path = base.join("proj").join(dir);
+            fs::create_dir_all(&path).unwrap();
+            fs::write(path.join(".env"), "private").unwrap();
+            assert!(view.open_project_env(&format!("{dir}/.env")).is_err());
+        }
+        for name in [".env.prod", ".env.local", ".ENV", "config"] {
+            fs::write(base.join("proj/src").join(name), "private").unwrap();
+            assert!(view.open_project_env(&format!("src/{name}")).is_err());
+        }
+        for spec in ["other:src/.env", "../.env", "/root/.env", "src/.env/"] {
+            assert!(view.open_project_env(spec).is_err(), "{spec}");
+        }
+        let (_, denied) = setup(&["**/.env"]);
+        let (_, no_read) = setup_full(&[], &[], &[("src", "cu")]);
+        for ws in [denied, no_read] {
+            let view = ws.restricted("proj").unwrap();
+            assert!(view.open_project_env("src/.env").is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_env_rejects_links_and_agent_data() {
+        use std::os::unix::fs::symlink;
+        let (base, mut ws) = setup(&[]);
+        let root = base.join("proj");
+        let outside = base.join("home");
+        fs::write(outside.join(".env"), "private").unwrap();
+        symlink(&outside, root.join("redirect")).unwrap();
+        symlink(root.join("src"), root.join("alias")).unwrap();
+        symlink(outside.join(".env"), root.join(".env")).unwrap();
+        fs::hard_link(outside.join(".env"), root.join("src/deep/.env")).unwrap();
+        let view = ws.restricted("proj").unwrap();
+        for spec in ["redirect/.env", "alias/.env", ".env", "src/deep/.env"] {
+            assert!(view.open_project_env(spec).is_err(), "{spec}");
+        }
+        ws.home = dunce::canonicalize(root.join("src")).unwrap();
+        assert!(ws
+            .restricted("proj")
+            .unwrap()
+            .open_project_env("src/.env")
+            .is_err());
     }
 
     #[test]

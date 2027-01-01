@@ -78,7 +78,7 @@ pub struct PathRule {
 pub struct Policy {
     /// Optional named presets for restricted project tokens.
     #[serde(default)]
-    pub profiles: BTreeMap<String, RestrictedProfile>,
+    pub profiles: BTreeMap<String, ProfileConfig>,
     /// Linux execution policy keyed by explicit project workspace.
     #[serde(default)]
     pub sandboxes: BTreeMap<String, SandboxPolicy>,
@@ -278,12 +278,27 @@ pub fn parse_config(text: &str, p: &Path) -> Result<Config> {
         }
         sandbox.validate()?;
     }
-    for (name, profile) in &cfg.policy.profiles {
+    let mut defaults = std::collections::BTreeSet::new();
+    for (name, spec) in &cfg.policy.profiles {
+        validate_name(name, "profile")?;
+        validate_name(&spec.workspace, "workspace")?;
+        let profile = spec.snapshot()?;
+        if (spec.default || profile.preset != RestrictionPreset::Strict)
+            && !cfg.workspaces.contains_key(&spec.workspace)
+        {
+            return Err(AppError::config(format!(
+                "profile {name} needs an explicit workspace"
+            )));
+        }
+        if spec.default && !defaults.insert(&spec.workspace) {
+            return Err(AppError::config(format!(
+                "multiple default profiles for {}",
+                spec.workspace
+            )));
+        }
         if profile.sandbox && !cfg.policy.sandboxes.contains_key(&profile.workspace) {
             return Err(AppError::config("sandbox profile has no workspace policy"));
         }
-        validate_name(name, "profile")?;
-        validate_name(&profile.workspace, "workspace")?;
     }
     for name in cfg.workspaces.keys() {
         validate_name(name, "workspace")?;
@@ -362,6 +377,7 @@ pub fn template(
     listen: &str,
     token: &str,
     workspaces: &[(String, String)],
+    development: bool,
 ) -> String {
     let mut ws = String::new();
     if workspaces.is_empty() {
@@ -371,9 +387,48 @@ pub fn template(
         ws.push_str("# proj = \"D:/code/proj\"\n");
     }
     for (n, p) in workspaces {
-        ws.push_str(&format!("{n} = {}\n", toml_str(p)));
+        let key = if n.contains('.') {
+            toml_str(n)
+        } else {
+            n.clone()
+        };
+        ws.push_str(&format!("{key} = {}\n", toml_str(p)));
     }
     let preset = policy_preset();
+    let mut deny_paths = preset.deny_paths.to_vec();
+    let site_profile = if let (true, [(workspace, _)]) = (development, workspaces) {
+        // Only for a new, dedicated single-workspace config. Never edit an existing denylist.
+        deny_paths.retain(|path| *path != "**/.env");
+        format!(
+            r#"
+# Single development workspace. Review .env rules before adding other projects.
+[[policy.paths]]
+path = "{workspace}:**/.env"
+allow = "r"
+
+[policy.profiles.development]
+workspace = "{workspace}"
+preset = "developer"
+default = true
+read_project_env = true
+upload = true
+download = false
+"#
+        )
+    } else {
+        r#"
+# Optional site profile for token add/set --restricted (default: strict).
+# Configure at most one default per explicit workspace. Owner deny_paths still apply.
+# [policy.profiles.team]
+# workspace = "proj"
+# preset = "strict"  # strict, developer or sandbox (requires a Linux sandbox policy)
+# default = true
+# read_project_env = false  # true only for developer on Unix
+# upload = true
+# download = false
+"#
+        .to_owned()
+    };
     format!(
         r#"# agent-cli-x server config (TOML). Restart `agent-cli-x serve` after editing.
 # This file contains the token; do not commit or share it.
@@ -493,13 +548,13 @@ port_forward = true
 # create/modify/delete allowed under C:/Users/me/code, rest of C: read-only; several matches at one level are intersected.
 # A workspace under a read-only directory is read-only as a whole; to write, add a more specific rule (see example below) or remove the preset.
 # Note: keep this section at the end of [policy] (plain keys after [[policy.paths]] in TOML belong to the last rule).
-{path_rules}"#,
+{path_rules}{site_profile}"#,
         node_name = toml_str(node_name),
         node_id = toml_str(node_id),
         listen = toml_str(listen),
         token = toml_str(token),
         os_label = preset.label,
-        deny_paths = toml_list(preset.deny_paths),
+        deny_paths = toml_list(&deny_paths),
         path_rules = path_rules_toml(&preset),
         deny_commands = toml_list(preset.deny_commands),
     )
@@ -854,18 +909,102 @@ pub struct Tokens {
     pub tokens: BTreeMap<String, TokenEntry>,
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum RestrictionPreset {
+    #[default]
+    Strict,
+    Developer,
+    Sandbox,
+}
+
+impl RestrictionPreset {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Strict => "strict",
+            Self::Developer => "developer",
+            Self::Sandbox => "sandbox",
+        }
+    }
+
+    pub fn builtin(self, workspace: &str) -> RestrictedProfile {
+        RestrictedProfile {
+            workspace: workspace.to_string(),
+            upload: true,
+            download: false,
+            preset: self,
+            sandbox: self == Self::Sandbox,
+            read_project_env: cfg!(unix) && self == Self::Developer,
+        }
+    }
+}
+
+/// Site settings apply only when issuing or explicitly changing a token.
+#[derive(Deserialize, Clone, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileConfig {
+    pub workspace: String,
+    #[serde(default)]
+    pub default: bool,
+    preset: Option<RestrictionPreset>,
+    upload: Option<bool>,
+    download: Option<bool>,
+    read_project_env: Option<bool>,
+    // Accepted for older named profiles and token snapshots.
+    sandbox: Option<bool>,
+}
+
+impl ProfileConfig {
+    pub fn snapshot(&self) -> Result<RestrictedProfile> {
+        use RestrictionPreset::*;
+        let preset = self.preset.unwrap_or(if self.sandbox == Some(true) {
+            Sandbox
+        } else {
+            Strict
+        });
+        let mut profile = preset.builtin(&self.workspace);
+        if self.sandbox.is_some_and(|value| value != profile.sandbox) {
+            return Err(AppError::config("sandbox flag conflicts with preset"));
+        }
+        if self.read_project_env == Some(true) && !profile.read_project_env {
+            return Err(AppError::config(
+                "read_project_env requires the developer preset on Unix",
+            ));
+        }
+        profile.read_project_env = self.read_project_env.unwrap_or(profile.read_project_env);
+        profile.upload = self.upload.unwrap_or(profile.upload);
+        profile.download = self.download.unwrap_or(profile.download);
+        Ok(profile)
+    }
+}
+
 /// Snapshot at issuance, so moving the default workspace or editing a
 /// preset cannot silently expand an existing caller's access.
 #[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "ProfileConfig")]
 pub struct RestrictedProfile {
     pub workspace: String,
-    #[serde(default = "default_upload")]
     pub upload: bool,
-    #[serde(default)]
     pub download: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub preset: RestrictionPreset,
+    pub read_project_env: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub sandbox: bool,
+}
+
+impl TryFrom<ProfileConfig> for RestrictedProfile {
+    type Error = AppError;
+
+    fn try_from(mut spec: ProfileConfig) -> Result<Self> {
+        if spec.default {
+            return Err(AppError::config(
+                "token snapshots cannot set workspace defaults",
+            ));
+        }
+        // Never infer a new permission from a missing field on disk.
+        spec.read_project_env.get_or_insert(false);
+        spec.snapshot()
+    }
 }
 
 impl RestrictedProfile {
@@ -911,10 +1050,6 @@ impl SandboxPolicy {
         }
         Ok(())
     }
-}
-
-fn default_upload() -> bool {
-    true
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -1078,6 +1213,70 @@ pub fn normalize_addr(addr: &str) -> String {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn restricted_profiles_validate_site_defaults() {
+        let parse = |fields: &str| {
+            parse_config(&format!(
+                "token = 'abcdefghijklmnop'\n[workspaces]\nproj = '/srv/proj'\nother = '/srv/other'\n[policy.profiles.site]\nworkspace = 'proj'\n{fields}"
+            ), Path::new("config.toml"))
+        };
+        let cfg = parse("preset='developer'\ndefault=true\nread_project_env=false\nupload=false\ndownload=true\n[policy.profiles.review]\nworkspace='other'\ndefault=true").unwrap();
+        let site = cfg.policy.profiles["site"].snapshot().unwrap();
+        assert_eq!(site.preset, RestrictionPreset::Developer);
+        assert!(!site.read_project_env && !site.upload && site.download);
+        assert_eq!(
+            cfg.policy.profiles["review"].snapshot().unwrap().preset,
+            RestrictionPreset::Strict
+        );
+        for fields in [
+            "default=true\n[policy.profiles.second]\nworkspace='proj'\ndefault=true",
+            "preset='unknown'",
+            "preset='sandbox'",
+            "sandbox=true",
+            "preset='sandbox'\nsandbox=false",
+            "preset='developer'\nsandbox=true",
+            "read_project_env=true",
+            "preset='strict'\nread_project_env=true",
+            "preset='sandbox'\nread_project_env=true",
+            "read_project_environment=true",
+            "[policy.profiles.missing]\nworkspace='missing'\ndefault=true",
+        ] {
+            assert!(parse(fields).is_err(), "{fields}");
+        }
+    }
+
+    #[test]
+    fn legacy_snapshots_preserve_sandbox_and_do_not_gain_env_access() {
+        for (fields, expected) in [
+            ("", RestrictionPreset::Strict),
+            ("sandbox=false", RestrictionPreset::Strict),
+            ("sandbox=true", RestrictionPreset::Sandbox),
+            ("preset='developer'", RestrictionPreset::Developer),
+        ] {
+            let profile: RestrictedProfile =
+                toml::from_str(&format!("workspace='proj'\n{fields}")).unwrap();
+            assert_eq!(profile.preset, expected);
+            assert_eq!(profile.sandbox, expected == RestrictionPreset::Sandbox);
+            assert!(profile.upload && !profile.download && !profile.read_project_env);
+            let round_trip: RestrictedProfile =
+                toml::from_str(&toml::to_string(&profile).unwrap()).unwrap();
+            assert_eq!(round_trip.marker(), profile.marker());
+            assert_eq!(round_trip.preset, expected);
+            assert!(!round_trip.read_project_env);
+        }
+        for fields in [
+            "sandbox=true\npreset='strict'",
+            "preset='sandbox'\nsandbox=false",
+            "read_project_env=true",
+            "default=true",
+        ] {
+            assert!(
+                toml::from_str::<RestrictedProfile>(&format!("workspace='proj'\n{fields}"))
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
     #[cfg(target_os = "linux")]
     fn sandbox_requires_explicit_valid_policy() {
         let parse = |fields: &str| {
@@ -1178,6 +1377,7 @@ mod tests {
             "0.0.0.0:47821",
             "0123456789abcdef0123",
             &[("proj".into(), r"D:\code\x".into())],
+            false,
         );
         let cfg: Config = toml::from_str(&t).unwrap();
         assert_eq!(cfg.workspaces["proj"], r"D:\code\x");
@@ -1204,7 +1404,14 @@ mod tests {
             o,
             "token = \"t\"\nlisten = \"a:3\"\n\n[policy]\nlisten = \"keep\"\n"
         );
-        let cfg = template("n", "id", "0.0.0.0:47821", "0123456789abcdef0123", &[]);
+        let cfg = template(
+            "n",
+            "id",
+            "0.0.0.0:47821",
+            "0123456789abcdef0123",
+            &[],
+            false,
+        );
         let o = set_top_level_text(&cfg, "listen", &toml_str("0.0.0.0:48000"));
         assert_eq!(
             toml::from_str::<Config>(&o).unwrap().listen,

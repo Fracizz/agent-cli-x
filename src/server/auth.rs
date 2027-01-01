@@ -163,8 +163,14 @@ impl Auth {
                         no_relay: token.no_relay,
                         restricted: token.restricted.clone(),
                         job_owner: token.restricted.as_ref().map(|p| {
-                            // A sandbox token must not inherit logs from earlier service-user jobs.
-                            let scope = if p.sandbox { "sandbox-job" } else { "job" };
+                            // Keep logs separate across changes to execution and secret access.
+                            let scope = if p.sandbox {
+                                "sandbox-job"
+                            } else if p.read_project_env {
+                                "developer-job"
+                            } else {
+                                "job"
+                            };
                             util::sha256_hex(format!("{scope}:{h}:{}", p.workspace).as_bytes())
                         }),
                     });

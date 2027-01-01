@@ -49,7 +49,12 @@ type RelationMap struct {
 }
 
 type restrictedProfile struct {
-	Workspace string `json:"workspace"`
+	Workspace      string `json:"workspace"`
+	Preset         string `json:"preset"`
+	Upload         bool   `json:"upload"`
+	Download       bool   `json:"download"`
+	ReadProjectEnv bool   `json:"read_project_env"`
+	Sandbox        bool   `json:"sandbox"`
 }
 
 type tokenInfo struct {

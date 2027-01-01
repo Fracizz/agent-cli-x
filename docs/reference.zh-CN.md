@@ -191,31 +191,52 @@ agent-cli-x token set build --restricted --workspace proj
 agent-cli-x token set build --unrestricted
 ```
 
-Windows 桌面端的邀请窗口也可勾选“受限模式”。建议指定项目工作区。省略时绑定当前默认工作区，未设置工作区时会使用自动开放的用户主目录 `home`。有多个工作区且无默认值时必须指定名称。默认令牌不支持受限模式。原有 `--no-relay` 独立生效。
+现场管理员可以按工作区指定受限预设。仅 `token add/set --restricted` 使用工作区默认值。直接 `token add NAME` 仍签发完整权限令牌。受限调用者不能自行切换预设。
+
+| 预设 | 适用场景 | 项目 `.env` 直接读取 |
+| --- | --- | --- |
+| `strict` | 未指定现场默认值时的受限预设，命令以服务账号运行 | 拒绝 |
+| `developer` | 可信 AI 开发，要求显式项目工作区 | Unix 默认允许，可关闭，仍受路径策略限制 |
+| `sandbox` | Linux 独立 UID 和命名空间，需要配置工作区沙箱 | 拒绝，沙箱不可用时不降级 |
+
+`--preset strict|developer|sandbox` 直接选择内置预设，忽略工作区默认模板。`--profile NAME` 使用现场模板中的工作区和权限。Windows 邀请窗口可选择“默认”“严格”“开发”或“自定义”。Windows 的开发预设也禁止直接读取 `.env`。建议指定项目工作区。省略时绑定当前默认工作区，未设置工作区时会使用自动开放的用户主目录 `home`。有多个工作区且无默认值时必须指定名称。默认令牌不支持受限模式。原有 `--no-relay` 独立生效。
 
 - 分享前核对签发端显示的工作区路径和批量传输权限。受限邀请使用随机别名，仍包含连接所需的地址和证书指纹。只分享配对命令，不要分享完整的签发 JSON。
 - `peer list` 缓存 `restricted(工作区)`。权限变更后用 `info B` 刷新。切换到受限模式后，刷新会清除旧节点名、ID 和 POSIX 工具模式，保留自定义别名和备注。
 - 可以使用 `git grep 'new Date('` 等命令搜索代码。常见的本机时间查询如 JavaScript 的 `Date()` 和 Python 的 `time.asctime()` 会被拒绝。下游命令和远程 PowerShell 脚本块单独判定，本机展开的表达式和后续本机命令仍会检查。
 - 需要恢复文件时，将操作 ID 交给机主。受限写操作有备份时，JSON 返回 `can_rollback: false`。
 - `info` 显示受限状态、系统平台、Shell、工作区名称和传输权限，隐藏主机身份、启动时间、执行账号、真实目录和工具清单。
-- 文件接口和命令初始目录限于一个工作区，保留原有路径规则，额外排除 `.ssh`、`.env`、`localtime`、`timezone` 等敏感路径。默认允许上传和推送同步，拒绝下载、从本机复制到其他机器和拉取同步。读写文件与批量传输的权限分开处理。
+- 文件接口和命令初始目录限于一个工作区，保留原有路径规则，额外排除 `.ssh`、`.env.prod`、`localtime`、`timezone` 等敏感路径。默认允许上传和推送同步，拒绝下载、从本机复制到其他机器和拉取同步。读写文件与批量传输的权限分开处理。
 - 前台命令、`--script`、常见解释器的 `--stdin` 和后台任务都会检查常见的时间、时区、身份、环境、网络和代理查询。`date`、`Get-TimeZone`、`cat /etc/localtime` 会被拒绝。`ssh target date` 查询下游机器，允许执行。同一行另起的本机命令仍会检查。策略拒绝时返回 102，应停止该操作。
 - 受限命令会检查直接访问本机主目录和凭据的操作，包括 `ls /root`、`cd ~`、`cat .sshctl/servers.json`、备份主机清单、导出凭据和本机重定向。文件接口也会保护相同的凭据路径及常见的本地环境配置。项目中可保留 `.env.example` 等模板。请通过已安装的 Git 和 sshctl 使用已有鉴权。可执行 `sshctl --secure exec target -- 'echo ok'`，直接读取包装脚本或复制清单会被拒绝。请将私人文件放在共享工作区之外。
+- 在服务端路径策略允许时，启用了 `read_project_env` 的 Unix 开发令牌可用 `read peer proj:web/.env` 读取项目中名为 `.env` 的单个文件。Linux 的 sh 和 Bash 还支持前台独立执行 `cat web/.env`，不能附带重定向、管道、标准输入或环境覆盖。服务端检查文件后将已打开的文件描述符交给系统 cat。此项读取权限不适用于自动主目录工作区、服务用户主目录、隐藏目录、链接、沙箱令牌、后台命令、传输或写入。`.env.local` 和 `.env.prod` 等文件仍受保护。调用者可以看到其中的敏感值。默认 `deny_paths` 中的 `**/.env` 仍会阻止读取，启用前请核对工作区范围和服务端规则。
+- 在 sh 和 Bash 中，将项目内的固定排除项放在文件参数之前，例如 `tar --exclude=web/.env -cf bundle.tar web`、`rsync -a --exclude=web/.env src/ dst/`、`grep -r --exclude=.env needle web` 和 `rg -g '!web/.env' needle .`。命令检查只识别部分前置选项，其他文件参数及重定向仍会接受凭据检查。
 - 服务端拒绝 `proxy`、`fetch` 两种下载路径、`forward`、桌面访问、远程服务和工作区管理、升级、回滚和清理备份。受限命令的常见 HTTP(S) 和 ALL 代理变量置空，仍能直接联网。
 - 受限调用方只能列出、读取和终止该令牌在同一工作区创建的受限任务。轮换令牌保留权限，新令牌看不到旧任务。已经运行的进程和连接沿用原权限。受限命令的执行审计省略命令正文，任务数据和输出仍可能包含敏感信息。
 
-需要调整批量传输时，可在被控机 `config.toml` 末尾追加模板。
+**现场配置**　新建专用 Unix 开发容器可用 `agent-cli-x init --development --workspace proj=/work`，只允许一个显式项目目录。该选项采用下方开发模板，用项目只读规则替代模板中全局的 `**/.env` 禁止项。添加其他工作区前需复核它们的路径策略。普通 `init` 保留严格默认值和全局禁止项。程序不会根据容器名称或 IP 猜测权限。
+
+已有实例请先更新被控端 CLI 和服务，在原 `config.toml` 中编辑或追加以下配置。不要用 `init --force` 迁移。每个工作区最多一个 `default = true`。关闭读取时改为 `read_project_env = false`。切换至严格预设时也要关闭或删除该项。
 
 ```toml
-[policy.profiles.review]
+[policy.profiles.development]
 workspace = "proj"
-upload = false
-download = true
+preset = "developer"
+default = true
+read_project_env = true
+upload = true
+download = false
+
+[[policy.paths]]
+path = "proj:**/.env"
+allow = "r"
 ```
 
-使用 `agent-cli-x token add reviewer --profile review` 签发。令牌保存签发时的工作区名称和传输权限，修改模板后用 `agent-cli-x token set reviewer --profile review` 重新应用。工作区不存在时拒绝访问。请先更新被控机的 CLI 和运行中的服务，旧服务无法使用带受限标记的凭据。
+如果 `deny_paths` 中还有 `**/.env`，上面的只读规则无法覆盖它。需要读取时先核对其他工作区，为仍需保护的每个工作区保留明确的禁止项，例如 `other:**/.env`，再调整全局禁止项。路径规则也会影响完整权限令牌的文件接口。`info B` 中的 `read_project_env` 仅代表令牌授权，具体文件仍需通过路径检查。
 
-**适用边界**　命令匹配可能误判或漏判，无法检查磁盘上已有程序的内部行为。Shell 仍以服务账号权限运行，可以访问工作区以外的路径，项目文件、日志和程序输出也可能包含日期和主机信息。此模式不提供系统级隔离、断网或防泄漏保证。
+修改后运行 `agent-cli-x serve --check`，路径或沙箱配置变更需重启服务。用 `agent-cli-x token add build --restricted --workspace proj` 签发，或用 `agent-cli-x token set build --profile development` 将新配置应用到已有令牌。用 `agent-cli-x token set build --preset strict --workspace proj` 单独收紧。工作区、预设和各项开关在签发时保存，编辑模板和续签不会更改这些值。旧普通受限令牌按严格预设处理，旧沙箱令牌保留沙箱要求。切换沙箱或项目环境文件读取权限会隔开相应的任务记录。
+
+**严格与开发预设的边界**　命令匹配可能误判或漏判，无法检查磁盘上已有程序的内部行为。Shell 仍以服务账号权限运行，可以访问工作区以外的路径，项目文件、日志和程序输出也可能包含日期和主机信息。此模式不提供系统级隔离、断网或防泄漏保证。
 
 **Linux 发布与排障**　Linux 普通受限任务优先使用登录环境 PATH 中的绝对目录，再按顺序补上服务启动时 PATH 中缺失的绝对目录。合并时去重并跳过空项、相对路径和包含上级目录引用的路径。显式指定的 `--env PATH=...` 仍然优先，沙箱继续使用固定 PATH。普通 `--restricted` 保留服务账号的 HOME、PATH、工具和配置路径，便于 Git、Python 和用户级 sshctl 继续工作。进程从空环境开始，不自动传入其他服务密钥、Agent 状态变量或 SSH 代理套接字。普通受限模式和沙箱模式均继承服务进程的 TZ 和 TZDIR。未设置 TZ 时使用所在容器或系统的时区。沙箱在 /etc/localtime 存在时将其只读挂载，挂载范围外的自定义时区文件仍不可用。升级前请检查脚本是否依赖自定义环境变量。禁止用 `--env` 覆盖 TZ 或 TZDIR。查询下游时可用 `"$sshctl" exec target -- 'date; hostname'`，本机展开和后续本机命令仍受检查。程序仍能读取真实时间，应用输出和下游日志的时间戳保持原样，方便排障。
 

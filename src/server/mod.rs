@@ -484,6 +484,9 @@ fn handle_conn(st: Arc<State>, tcp: TcpStream, relay_source: Option<String>) {
         let ws = if let Some(profile) = &caller.restricted {
             let check = restricted::authorize(profile, &req.path)
                 .and_then(|_| {
+                    if profile.preset == config::RestrictionPreset::Developer && st.ws.is_auto() {
+                        return Err(AppError::denied("developer workspace unavailable"));
+                    }
                     if profile.sandbox {
                         if st.config_error.is_some() {
                             return Err(AppError::denied(
@@ -710,6 +713,7 @@ fn info(ctx: &Ctx, body: &Value) -> Value {
     if let Some(p) = &ctx.restricted {
         return json!({
             "restricted": true, "version": http::VERSION,
+            "preset": p.preset, "read_project_env": p.read_project_env,
             "sandbox": p.sandbox,
             "sandbox_network": ctx.st.cfg.policy.sandboxes.get(&p.workspace).filter(|_| p.sandbox).map(|s| &s.network),
             "os": std::env::consts::OS, "arch": std::env::consts::ARCH,

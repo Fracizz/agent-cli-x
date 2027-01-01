@@ -1,6 +1,6 @@
 //! Heuristics for direct local path operands. The OS sandbox is still required
 //! to isolate arbitrary programs, generated paths and pre-existing scripts.
-use super::{denied, Result};
+use super::{denied, Result, Shell};
 use regex::Regex;
 use std::{borrow::Cow, sync::LazyLock};
 
@@ -87,6 +87,59 @@ pub(super) fn invocation(s: &str) -> Cow<'_, str> {
         return Cow::Owned(CONFIG.replace(&name, "sshctl $1").into_owned());
     }
     TOOL.replace(s, "$1 ")
+}
+
+// Only recognize literal project exclusions in a known option prefix. An
+// unknown flag could consume the next word as a filename or a command. Leave
+// the original command intact for every other guard and for execution.
+pub(super) fn check_command(s: &str, shell: Shell) -> Result<()> {
+    if !matches!(shell, Shell::Sh | Shell::Bash) || !s.contains(".env") {
+        return check(s);
+    }
+    static TAR: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"^-(?:[cvzjJ]+|(?:[cvzjJ]*f|C)[ \t]+(?:-|[a-zA-Z0-9_./][a-zA-Z0-9_./-]*))(?:[ \t]+|$)",
+        )
+        .unwrap()
+    });
+    static RSYNC: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^(?:-[avzrhlnqP]+|--dry-run|--delete)(?:[ \t]+|$)").unwrap());
+    static GREP: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^-[rRniclIF]+(?:[ \t]+|$)").unwrap());
+    static RG: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^-(?:[nilFu]+|-files|-hidden)(?:[ \t]+|$)").unwrap());
+    static EXCLUDE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"^--exclude=(?:'[\w./-]+'|"[\w./-]+"|[\w./-]+)(?:[ \t]+|$)"#).unwrap()
+    });
+    static GLOB: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^(?:-g[ \t]+|--glob=)'![\w./-]+'(?:[ \t]+|$)").unwrap());
+    static PROJECT_ENV: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"[=!]['"]?(?:\./)?(?:[a-zA-Z0-9_][a-zA-Z0-9_.-]*/)*\.env['"]?[ \t]*$"#)
+            .unwrap()
+    });
+    let Some((tool, mut rest)) = s.split_once([' ', '\t']) else {
+        return check(s);
+    };
+    let (flag, exclusion) = match tool {
+        "tar" => (&TAR, &EXCLUDE),
+        "rsync" => (&RSYNC, &EXCLUDE),
+        "grep" => (&GREP, &EXCLUDE),
+        "rg" => (&RG, &GLOB),
+        _ => return check(s),
+    };
+    rest = rest.trim_start_matches([' ', '\t']);
+    let mut filtered = String::from(tool);
+    filtered.push(' ');
+    while let Some(m) = flag.find(rest).or_else(|| exclusion.find(rest)) {
+        if PROJECT_ENV.is_match(m.as_str()) {
+            filtered.push_str("excluded ");
+        } else {
+            filtered.push_str(m.as_str());
+        }
+        rest = &rest[m.end()..];
+    }
+    filtered.push_str(rest);
+    check(&filtered)
 }
 
 pub(super) fn check(s: &str) -> Result<()> {

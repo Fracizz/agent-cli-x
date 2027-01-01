@@ -2,6 +2,13 @@
 
 Chinese version: [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md). Every release needs an entry in both files; the release workflow combines them into bilingual release notes.
 
+## 0.0.44
+
+- Choose strict, developer or Linux sandbox access when issuing restricted tokens. Site owners can set a default per workspace and customize transfers and project environment access. Windows invitations show the selected preset and permissions.
+- Use `init --development` for a new dedicated Unix development container. Developer tokens can read individual project `.env` files when owner rules permit. Linux also supports a standalone foreground `cat` in sh or Bash. Keep secrets outside shared workspaces. Only the Linux sandbox provides OS isolation.
+- Restricted shell checks recognize common literal project exclusions for tar, rsync, grep and rg. Other file operands, redirects and service credentials remain protected.
+- Upgrade the issuing CLI and server before using new profiles. Existing restricted tokens remain strict unless they require a sandbox. Apply a site profile with `token set NAME --profile PROFILE`. Renewal preserves the existing permissions.
+
 ## 0.0.43
 
 - Restricted Linux commands and detached jobs can find installed tools such as `sshctl` even when a login profile replaces `PATH`. Login directories take precedence. The agent appends missing absolute directories from the service path and skips duplicates, empty entries, relative paths and paths containing `..` components.

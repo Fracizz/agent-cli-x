@@ -380,7 +380,7 @@ func resultError(out []byte, err error) error {
 
 type inviteOptions struct {
 	noRelay, renew, restricted bool
-	workspace                  string
+	workspace, preset, profile string
 }
 
 func inviteArgs(name string, hours int, opts inviteOptions) ([]string, error) {
@@ -412,8 +412,23 @@ func inviteArgs(name string, hours int, opts inviteOptions) ([]string, error) {
 		return nil, errf("有效期只能是长期、4 小时或 8 小时")
 	}
 	if opts.restricted && !opts.renew {
-		args = append(args, "--restricted")
-		if ws := strings.TrimSpace(opts.workspace); ws != "" {
+		switch opts.preset {
+		case "":
+			args = append(args, "--restricted")
+		case "strict", "developer":
+			args = append(args, "--preset", opts.preset)
+		case "custom":
+			profile := strings.TrimSpace(opts.profile)
+			if err := checkArg("配置名称", profile); err != nil {
+				return nil, err
+			}
+			args = append(args, "--profile", profile)
+		default:
+			return nil, errf("不支持此受限预设")
+		}
+		// A named profile selects its own workspace. A value from a
+		// previously selected preset must never override that choice.
+		if ws := strings.TrimSpace(opts.workspace); opts.preset != "custom" && ws != "" {
 			if err := checkPeer(ws); err != nil {
 				return nil, err
 			}

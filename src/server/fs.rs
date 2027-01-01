@@ -656,13 +656,21 @@ fn read_line_prefix<R: BufRead>(
 
 pub fn read(ctx: &Ctx, body: Value) -> Result<Value> {
     let req: ReadReq = parse(body)?;
-    let r = ctx.ws.resolve(&req.path)?;
-    if !r.exists || !r.abs.is_file() {
-        return Err(AppError::not_found(format!(
-            "file not found: {}",
-            r.display()
-        )));
-    }
+    let (r, mut file) = if ctx.restricted.as_ref().is_some_and(|p| p.read_project_env)
+        && req.path.rsplit([':', '/', '\\']).next() == Some(".env")
+    {
+        ctx.ws.open_project_env(&req.path)?
+    } else {
+        let r = ctx.ws.resolve(&req.path)?;
+        if !r.exists || !r.abs.is_file() {
+            return Err(AppError::not_found(format!(
+                "file not found: {}",
+                r.display()
+            )));
+        }
+        let file = fs::File::open(&r.abs)?;
+        (r, file)
+    };
     let windowed = req.windowed || req.end.is_none();
     let policy_kb = ctx.st.cfg.policy.max_read_kb.max(1);
     let default_kb = if windowed {
@@ -672,8 +680,7 @@ pub fn read(ctx: &Ctx, body: Value) -> Result<Value> {
     };
     let max_kb = req.max_kb.unwrap_or(default_kb).clamp(1, default_kb);
     let max_bytes = max_kb.saturating_mul(1024).min(usize::MAX as u64) as usize;
-    let size = fs::metadata(&r.abs)?.len();
-    let mut file = fs::File::open(&r.abs)?;
+    let size = file.metadata()?.len();
     let mut head = vec![0u8; 8192.min(size as usize)];
     file.read_exact(&mut head)?;
     if looks_binary(&head) {
@@ -683,14 +690,14 @@ pub fn read(ctx: &Ctx, body: Value) -> Result<Value> {
             r.display()
         )));
     }
-    drop(file);
     let start = req.start.unwrap_or(1).max(1);
     let end = req
         .end
         .unwrap_or_else(|| start.saturating_add(1999))
         .max(start);
     let full_scan = size <= FULL_SCAN_LIMIT;
-    let mut reader = BufReader::new(fs::File::open(&r.abs)?);
+    // Replay the binary probe without reopening a path that could have changed.
+    let mut reader = BufReader::new(head.as_slice().chain(file));
     let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
     let mut content = String::new();
     let mut line_no = 0usize;

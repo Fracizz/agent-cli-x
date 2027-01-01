@@ -291,7 +291,7 @@ pub fn command(cmd: &str, stdin: Option<&[u8]>, shell: Shell) -> Result<()> {
             expansions(s, shell)?;
             continue;
         }
-        paths::check(s)?;
+        paths::check_command(s, shell)?;
         if literal_arguments(s, shell)? {
             continue;
         }
@@ -351,6 +351,51 @@ mod tests {
             Shell::Pwsh
         )
         .is_err());
+    }
+
+    #[test]
+    fn restricted_literal_env_exclusions() {
+        for cmd in [
+            "tar --exclude=signer.pem --exclude=web/.env -cf bundle.tar web",
+            "tar -czf /tmp/bundle.tgz --exclude='web/.env' --exclude=.env .",
+            r#"rsync -av --exclude="web/.env" src/ dst/"#,
+            "grep -rn --exclude=.env needle web",
+            "rg -g '!web/.env' needle .",
+            "rg --glob='!web/.env' needle .",
+        ] {
+            for shell in [Shell::Sh, Shell::Bash] {
+                assert!(super::command(cmd, None, shell).is_ok(), "{cmd}");
+            }
+        }
+        for cmd in [
+            "tar --exclude=web/.env -cf out.tar web/.env",
+            "tar -cf web/.env --exclude=.env .",
+            "tar -cf --exclude=web/.env .",
+            "tar --exclude=web/.env . >web/.env",
+            "tar --exclude=web/.env . > /root/out.tar",
+            "tar --exclude=web/.env .; cat .env",
+            "tar --exclude=web/.env . $(cat .env)",
+            "tar --exclude=$(cat web/.env) .",
+            "tar --exclude=web/.env . < /root/.cargo/bin/sshctl",
+            "tar --exclude=web/.env . && cp /root/.cargo/bin/sshctl .",
+            "tar --exclude=web/.env . --exclude=/root/.sshctl/servers.json",
+            "tar --exclude=web/.env . --checkpoint-action=exec='cat .env'",
+            "tar --exclude=/root/.env .",
+            "tar --exclude=../.env .",
+            "tar --exclude=.ssh/id_rsa .",
+            "tar --exclude-from=web/.env .",
+            "tar -- --exclude=web/.env",
+            "rsync -e --exclude=web/.env src/ dst/",
+            "rsync --exclude=web/.env --files-from=web/.env src/ dst/",
+            "rg --glob='web/.env' needle .",
+            "rg --glob='!web/.env' needle web/.env",
+            "grep -f --exclude=web/.env needle",
+            "printf '%s' --exclude=web/.env",
+            "python3 -c 'print(1)' --exclude=web/.env",
+        ] {
+            assert!(command(cmd, None).is_err(), "{cmd}");
+        }
+        assert!(super::command("tar --exclude=web/.env .", None, Shell::Pwsh).is_err());
     }
 
     #[test]

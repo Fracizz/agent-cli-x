@@ -328,31 +328,52 @@ agent-cli-x token set build --restricted --workspace proj
 agent-cli-x token set build --unrestricted
 ```
 
-The Windows invitation dialog also offers **Restricted mode**. Choose the workspace by name. Omitting it selects the current default, which can be the automatic `home` workspace exposing the user's home directory. Prefer an explicit project workspace. With several workspaces and no default, specify `--workspace`. The default token cannot be restricted. `--no-relay` is independent.
+The owner chooses a restricted default per workspace. Only `token add/set --restricted` uses that default. Plain `token add NAME` still grants full access. Restricted callers cannot change presets.
+
+| Preset | Execution | Direct project `.env` reads |
+| --- | --- | --- |
+| `strict` | Default for restricted tokens without a site default. Runs as the service user. | Denied |
+| `developer` | Trusted AI development in an explicit project workspace. Runs as the service user. | Enabled by default on Unix, subject to owner rules. Can be disabled. |
+| `sandbox` | Linux namespaces and a separate UID. Requires a workspace sandbox policy. | Denied. No fallback on launch failure. |
+
+`--preset strict|developer|sandbox` selects a built-in preset independently of the workspace default. `--profile NAME` takes its workspace and permissions from the site profile. Windows invitations offer Default, Strict, Developer and Custom. Direct project `.env` reads remain disabled on Windows. Choose the workspace by name. Omitting it selects the current default, which can be the automatic `home` workspace exposing the user's home directory. Prefer an explicit project workspace. With several workspaces and no default, specify `--workspace`. The default token cannot be restricted. `--no-relay` is independent.
 
 - Review the local workspace path and bulk transfer permissions before sharing the pairing command. Restricted invitations use a random alias. The connection address and certificate fingerprint are still required. Share only the pairing command, never the full issuance JSON.
 - `peer list` caches `restricted(workspace)`. Use `info B` after changing access. Refreshing a restricted entry removes its cached node name, ID and POSIX tool mode. User-chosen aliases and remarks stay intact.
 - Searching for literals such as `git grep 'new Date('` is allowed. Common host queries such as JavaScript `Date()` and Python `time.asctime()` are denied. A quoted downstream payload, including an `Invoke-Command` script block, is separate from local substitutions and subsequent commands.
 - Save the operation ID for the owner if recovery is needed. Restricted writes with a backup report `can_rollback: false` in JSON.
 - `info` shows the mode, platform, shell and effective workspace and transfer permissions. It omits host identity, start time, account, real paths and tool inventory.
-- File APIs and the initial execution directory are limited to one workspace. Existing path rules still apply. Sensitive paths such as `.ssh`, `.env`, `localtime` and `timezone` are excluded. Upload and sync push are enabled by default. Download, copying from this peer and sync pull are disabled. Reading and editing files are independent of transfer permissions.
-- Commands still run as the service user. The peer checks command text, `--script`, common interpreter input via `--stdin` and detached jobs for common clock, time zone, identity, environment, network and proxy queries. For example, `date`, `Get-TimeZone` and `cat /etc/localtime` are refused. `ssh target date` queries the downstream machine and remains allowed. Separate local commands are still checked. A policy refusal returns 102. Stop the denied operation.
+- File APIs and the initial execution directory are limited to one workspace. Existing path rules still apply. Sensitive paths such as `.ssh`, `.env.prod`, `localtime` and `timezone` are excluded. Upload and sync push are enabled by default. Download, copying from this peer and sync pull are disabled. Reading and editing files are independent of transfer permissions.
+- Outside the Linux sandbox, commands run as the service user. The peer checks command text, `--script`, common interpreter input via `--stdin` and detached jobs for common clock, time zone, identity, environment, network and proxy queries. For example, `date`, `Get-TimeZone` and `cat /etc/localtime` are refused. `ssh target date` queries the downstream machine and remains allowed. Separate local commands are still checked. A policy refusal returns 102. Stop the denied operation.
 - Restricted commands also check direct local home and credential access, including `ls /root`, `cd ~`, `cat .sshctl/servers.json`, inventory backups, credential exports and local redirections. File APIs protect the same credential paths, including common local environment files. Keep templates such as `.env.example` in the project. Use installed Git and sshctl commands for authentication. For example, `sshctl --secure exec target -- 'echo ok'` can use the existing inventory. Reading its wrapper or copying the inventory is denied. Keep personal files outside the shared workspace.
+- Where the service owner's path policy permits it, Unix developer tokens with `read_project_env = true` can use `read peer proj:web/.env` to open a single project file named `.env`. Linux also accepts a standalone foreground `cat web/.env` in sh or Bash, with no redirection, pipeline, stdin or environment overrides. The server checks the file and passes its open descriptor to the system cat. The exception excludes automatic home workspaces, the service home, hidden directories, links, sandbox tokens, detached commands, transfers and writes. Files such as `.env.local` and `.env.prod` remain protected. Contents may include secrets visible to the caller. The default `**/.env` in `deny_paths` still blocks the read. Review workspace scope and owner rules before enabling access.
+- In sh and Bash, put literal project exclusions before file operands. Examples include `tar --exclude=web/.env -cf bundle.tar web`, `rsync -a --exclude=web/.env src/ dst/`, `grep -r --exclude=.env needle web` and `rg -g '!web/.env' needle .`. The command check recognizes a limited set of leading options. Other file operands and redirections remain subject to the credential checks.
 - The server denies `proxy`, both `fetch` routes, `forward`, desktop access, remote service and workspace management, upgrades, rollback and purge. Restricted commands receive empty standard HTTP(S) and ALL proxy variables. Direct networking remains available.
 - Restricted callers can list, read and stop only their own restricted jobs in the same workspace. Rotating the token preserves restrictions but starts a new job history. Existing processes and connections continue with their original permissions. Restricted execution audit entries omit command text. Job data and output may still contain sensitive information.
 
-To customize bulk transfers, append a named preset to `config.toml` on the controlled machine.
+**Site configuration.** For a new dedicated Unix development container, use `agent-cli-x init --development --workspace proj=/work` with one explicit project directory. This generates the example below and replaces the global `**/.env` deny in the template with a read-only project rule. Review path rules before adding more workspaces. Ordinary `init` keeps strict defaults and the global deny. Container names and addresses never determine access.
+
+On an existing instance, upgrade both the issuing CLI and server first. Edit or append these sections in the existing `config.toml`. Avoid `init --force` for migrations. Only one profile per workspace can set `default = true`. Set `read_project_env = false` to disable access. Set it to false or remove it when switching to strict.
 
 ```toml
-[policy.profiles.review]
+[policy.profiles.development]
 workspace = "proj"
-upload = false
-download = true
+preset = "developer"
+default = true
+read_project_env = true
+upload = true
+download = false
+
+[[policy.paths]]
+path = "proj:**/.env"
+allow = "r"
 ```
 
-Use `agent-cli-x token add reviewer --profile review`. The token stores a snapshot of the workspace name and transfer settings. Apply later edits with `agent-cli-x token set reviewer --profile review`. A missing workspace denies access. Upgrade the local CLI and running server before issuing restricted tokens. Older servers reject the marked credentials.
+An existing `**/.env` in `deny_paths` overrides the read-only rule. Before changing that global deny, review all workspaces and keep scoped denies such as `other:**/.env` for every protected workspace. Path rules also affect full-access file APIs. The `read_project_env` flag in `info B` describes the token grant. Each file still undergoes path checks.
 
-**Limits.** Command matching is heuristic. It can miss dynamically generated commands and programs on disk or reject harmless text. Shell commands can access other paths with the service user's permissions. Logs, output and project files may reveal dates or host details. Use this mode only with trusted callers. It provides no OS sandbox, egress isolation or data loss prevention.
+Run `agent-cli-x serve --check` after edits. Restart the service for path or sandbox changes. Issue with `agent-cli-x token add build --restricted --workspace proj`, apply edits to an existing token with `agent-cli-x token set build --profile development`, or narrow it with `agent-cli-x token set build --preset strict --workspace proj`. Tokens store the workspace, preset and permission flags at issuance. Editing a profile or rotating a token preserves the snapshot. Legacy ordinary restricted tokens load as strict. Legacy sandbox tokens retain the sandbox requirement. Changing sandbox or project environment access separates job histories.
+
+**Limits of strict and developer.** Command matching is heuristic. It can miss dynamically generated commands and programs on disk or reject harmless text. Shell commands can access other paths with the service user's permissions. Logs, output and project files may reveal dates or host details. Use this mode only with trusted callers. It provides no OS sandbox, egress isolation or data loss prevention.
 
 **Linux deployment and diagnostics.** For restricted Linux jobs, absolute login PATH entries take precedence. Missing absolute directories from the service PATH follow in order. The merge skips empty, relative and parent traversal entries. An explicit `--env PATH=...` still overrides the result. Sandbox jobs use their own fixed PATH. Ordinary `--restricted` commands keep the service account's HOME, PATH, tool and configuration paths for Git, Python and user-installed sshctl. They start with a clean environment and omit arbitrary service secrets, agent state variables and the SSH agent socket. Both restricted and sandboxed commands inherit the service's TZ and TZDIR settings. When TZ is unset they use the system time zone. The sandbox makes /etc/localtime available read-only when present. Custom zone files outside the sandbox mounts remain inaccessible. Check dependencies on custom environment variables before updating. Local `--env TZ` and `TZDIR` overrides are refused. To inspect a downstream machine, quote the payload for that machine, e.g. `"$sshctl" exec target -- 'date; hostname'`. Local substitutions and subsequent local commands remain subject to checks. Programs still see real time. Application output and downstream timestamps are preserved for diagnosis.
 

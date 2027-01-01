@@ -123,6 +123,40 @@ func TestPairTarget(t *testing.T) {
 	}
 }
 
+func TestInviteRestrictionChoices(t *testing.T) {
+	for _, tc := range []struct {
+		preset, profile, workspace, want string
+	}{
+		{"", "", "", "--restricted"},
+		{"strict", "", "docs", "--preset strict --workspace docs"},
+		{"developer", "stale-profile", "", "--preset developer"},
+		{"developer", "", "work", "--preset developer --workspace work"},
+		{"custom", " review ", "stale-workspace", "--profile review"},
+	} {
+		opts := inviteOptions{restricted: true, noRelay: true, preset: tc.preset, profile: tc.profile, workspace: tc.workspace}
+		args, err := inviteArgs("guest", 4, opts)
+		if err != nil || strings.Join(args, " ") != "token add guest --code --ttl 4h "+tc.want+" --no-relay" {
+			t.Fatalf("invite %+v: %v %v", tc, args, err)
+		}
+		opts.renew = true
+		args, err = inviteArgs("guest", 4, opts)
+		if err != nil || strings.Join(args, " ") != "token rotate guest --ttl 4h" {
+			t.Fatalf("renewal must preserve the stored snapshot: %v %v", args, err)
+		}
+	}
+	for _, opts := range []inviteOptions{
+		{restricted: true, preset: "custom", profile: " "},
+		{restricted: true, preset: "custom", profile: "--workspace"},
+		{restricted: true, preset: "custom", profile: "site\nextra"},
+		{restricted: true, preset: "sandbox"},
+		{restricted: true, preset: "unknown"},
+	} {
+		if args, err := inviteArgs("guest", 0, opts); err == nil {
+			t.Fatalf("unexpected invitation for %+v: %v", opts, args)
+		}
+	}
+}
+
 func TestInviteArgs(t *testing.T) {
 	opts := inviteOptions{restricted: true, workspace: "proj"}
 	args, err := inviteArgs("guest", 4, opts)

@@ -283,12 +283,48 @@ pub(super) fn spawn(ctx: &Ctx, p: &mut Prepared) -> std::io::Result<(Child, bool
     p.command.spawn().map(|c| (c, false))
 }
 
+// Recognize one literal file argument only. Never hand an exempted command
+// to a shell, a PATH-selected utility or the detached job log.
+fn project_env_arg(command: &str) -> Option<&str> {
+    if command.contains(['\n', '\r']) {
+        return None;
+    }
+    let mut words = command.split_ascii_whitespace();
+    if words.next()? != "cat" {
+        return None;
+    }
+    let mut path = words.next()?;
+    if path == "--" {
+        path = words.next()?;
+    }
+    if words.next().is_some() {
+        return None;
+    }
+    for q in ['\'', '"'] {
+        if let Some(inner) = path.strip_prefix(q).and_then(|s| s.strip_suffix(q)) {
+            path = inner;
+            break;
+        }
+    }
+    let path = path.strip_prefix("./").unwrap_or(path);
+    let mut parts = path.rsplit('/');
+    (parts.next()? == ".env"
+        && parts.all(|p| {
+            !p.is_empty()
+                && !p.starts_with(['.', '-'])
+                && p.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        }))
+    .then_some(path)
+}
+
 /// 校验并构造命令。前台 exec 与后台任务共用，超时默认值与上限由调用方给出。
 pub(super) fn prepare(
     ctx: &Ctx,
     body: Value,
     default_timeout: u64,
     max_timeout: u64,
+    foreground: bool,
 ) -> Result<Prepared> {
     let req: ExecReq = serde_json::from_value(body)
         .map_err(|e| AppError::bad_request(format!("bad params: {e}")))?;
@@ -339,8 +375,20 @@ pub(super) fn prepare(
             Some(data)
         }
     };
-    if ctx.restricted.is_some() {
-        super::restricted::command(&req.cmd, stdin.as_deref(), shell)?;
+    let mut project_env = None;
+    if let Some(profile) = &ctx.restricted {
+        if cfg!(target_os = "linux")
+            && foreground
+            && profile.read_project_env
+            && matches!(shell, Shell::Sh | Shell::Bash)
+            && stdin.is_none()
+            && req.env.is_empty()
+        {
+            project_env = project_env_arg(&req.cmd);
+        }
+        if project_env.is_none() {
+            super::restricted::command(&req.cmd, stdin.as_deref(), shell)?;
+        }
         for (key, value) in &req.env {
             super::restricted::environment(key, value)?;
         }
@@ -371,6 +419,24 @@ pub(super) fn prepare(
     };
     let execution = Execution::resolve(ctx, &cwd.root)?;
     let env = execution.environment(ctx, req.env)?;
+    #[cfg(target_os = "linux")]
+    let command = if let Some(path) = project_env {
+        let rel = if cwd.rel.is_empty() {
+            path.to_owned()
+        } else {
+            format!("{}/{path}", cwd.rel)
+        };
+        let (_, file) = ctx.ws.open_project_env(&format!("{}:{rel}", cwd.ws))?;
+        let mut cat = Command::new("/bin/cat");
+        cat.env_clear()
+            .stdin(file)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        cat
+    } else {
+        execution.command(shell, &req.cmd, &prelude, &cwd.abs, &env)?
+    };
+    #[cfg(not(target_os = "linux"))]
     let command = execution.command(shell, &req.cmd, &prelude, &cwd.abs, &env)?;
     Ok(Prepared {
         execution,
@@ -436,6 +502,7 @@ pub fn run<W: Write>(ctx: &Ctx, body: Value, w: &mut W) {
         body,
         policy.default_timeout_secs,
         policy.max_timeout_secs,
+        true,
     ) {
         Ok(p) => p,
         Err(e) => {

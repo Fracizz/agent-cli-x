@@ -97,6 +97,15 @@ static NEXT_DIR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::ne
 
 /// `serve_env` 为 serve 进程额外设置的环境变量。
 fn setup_full(copy_bin: bool, replacements: &[(&str, &str)], serve_env: &[(&str, &str)]) -> Env {
+    setup_instance(copy_bin, replacements, serve_env, false)
+}
+
+fn setup_instance(
+    copy_bin: bool,
+    replacements: &[(&str, &str)],
+    serve_env: &[(&str, &str)],
+    development: bool,
+) -> Env {
     let base = std::env::temp_dir().join(format!(
         "agent-cli-x-e2e-{}-{}-{}",
         std::process::id(),
@@ -127,11 +136,16 @@ fn setup_full(copy_bin: bool, replacements: &[(&str, &str)], serve_env: &[(&str,
     let port = free_port();
     let listen = format!("127.0.0.1:{port}");
     let ws_arg = format!("proj={}", ws.display());
-    let o = run(
-        &server_home,
-        &["init", "--listen", &listen, "--workspace", &ws_arg],
-    );
+    let mut args = vec!["init", "--listen", &listen, "--workspace", &ws_arg];
+    if development {
+        args.push("--development");
+    }
+    let o = run(&server_home, &args);
     assert!(o.status.success(), "init 失败: {}", text(&o));
+    if development {
+        assert!(!text(&o).contains("peer add"));
+        assert!(!text(&o).contains(&cfg_token(&server_home.join("config.toml"))));
+    }
 
     // 追加目录黑名单
     let cfg_path = server_home.join("config.toml");
@@ -1455,10 +1469,18 @@ fn token_add_auto_init() {
         free_port()
     ));
     let _ = fs::remove_dir_all(&home);
+    assert!(!run(&home, &["init", "--development"]).status.success());
+    assert!(!home.join("config.toml").exists());
     let o = run(&home, &["token", "add", "guest", "--code", "--json"]);
     assert!(o.status.success(), "{}", text(&o));
     let v = json_of(&o);
     assert_eq!(v["initialized"], true, "{v}");
+    assert!(v.get("restricted").is_none());
+    assert!(
+        !run(&home, &["token", "add", "auto", "--preset", "developer"])
+            .status
+            .success()
+    );
     assert!(
         v["pair_command"].as_str().unwrap().contains(":47821 "),
         "{v}"
@@ -4180,6 +4202,8 @@ fn restricted_project_token() {
         &["token", "add", "guest", "--restricted", "--code", "--json"],
     ));
     assert_eq!(issued["restricted"]["workspace"], "proj");
+    assert_eq!(issued["restricted"]["preset"], "strict");
+    assert_eq!(issued["restricted"]["read_project_env"], false);
     assert!(issued["expires"].is_string());
     // Temp paths may use /var symlinks on macOS or short names on Windows.
     assert_eq!(
@@ -4214,6 +4238,8 @@ fn restricted_project_token() {
     assert!(text(&ok(c, &["peer", "list", "restricted"])).contains("restricted(proj)"));
     let info = json_of(&ok(c, &["info", "guest", "--json"]));
     assert_eq!(info["restricted"], true);
+    assert_eq!(info["preset"], "strict");
+    assert_eq!(info["read_project_env"], false);
     assert_eq!(info["net_proxy"], false);
     assert_eq!(info["port_forward"], false);
     for k in [
@@ -4255,6 +4281,9 @@ fn restricted_project_token() {
         deny(&["exec", "guest", "echo \"$(date)\""]);
     }
     ok(c, &["read", "guest", "src/main.rs"]);
+    // A hard deny in the service configuration still wins.
+    deny(&["read", "guest", ".env"]);
+    deny(&["exec", "guest", "cat .env"]);
     for cmd in [
         "date",
         "node -p 'Date()'",
@@ -4552,13 +4581,14 @@ fn restricted_login_path_keeps_service_tools() {
 #[test]
 fn restricted_linux_development_environment() {
     use std::os::unix::fs::PermissionsExt;
-    let env = setup_full(
+    let env = setup_instance(
         false,
         &[],
         &[
             ("TZ", "Pacific/Honolulu"),
             ("TEST_SERVICE_SECRET", "canary"),
         ],
+        true,
     );
     let (s, c) = (&env.server_home, &env.client_home);
     let missing = run(
@@ -4568,6 +4598,9 @@ fn restricted_linux_development_environment() {
     assert_eq!(missing.status.code(), Some(102), "{}", text(&missing));
     assert!(!text(&run(s, &["token", "list"])).contains("bad"));
     pair_project(&env, "--restricted");
+    let info = json_of(&run(c, &["info", "worker", "--json"]));
+    assert_eq!(info["preset"], "developer");
+    assert_eq!(info["read_project_env"], true);
     fs::write(
         env.ws.join("src/update_env.py"),
         r#"import os, sys, time
@@ -4579,6 +4612,54 @@ print('workflow-ok')"#,
     )
     .unwrap();
     check_project_jobs(&env, "python3 update_env.py submit prod --wait");
+    let web = env.ws.join("src/web");
+    fs::create_dir_all(&web).unwrap();
+    fs::write(web.join(".env"), "canary").unwrap();
+    fs::write(web.join("index.html"), "ok").unwrap();
+    let read = run(c, &["read", "worker", "proj:src/web/.env"]);
+    assert!(
+        read.status.success() && text(&read).contains("canary"),
+        "{}",
+        text(&read)
+    );
+    for shell in ["sh", "bash"] {
+        for (cwd, cmd) in [
+            ("proj:src", "cat web/.env"),
+            ("proj:src/web", "cat .env"),
+            ("proj:src/web", "cat -- './.env'"),
+        ] {
+            let out = run(c, &["exec", "worker", "--cwd", cwd, "--shell", shell, cmd]);
+            assert!(out.status.success(), "{}", text(&out));
+            assert_eq!(out.stdout, b"canary");
+        }
+    }
+    for args in [
+        &["exec", "worker", "--detach", "cat src/web/.env"][..],
+        &["write", "worker", "src/web/.env", "--content", "bad"],
+        &["exec", "worker", "cat src/web/.env > copied"],
+        &["exec", "worker", "cat src/web/.env; printenv"],
+        &["exec", "worker", "cat src/web/.env.prod"],
+        &["exec", "worker", "cat ../.env"],
+        &["exec", "worker", "cat /root/.env"],
+        &["exec", "worker", "cat /proc/self/environ"],
+        &["exec", "worker", "cat secrets/.env"],
+    ] {
+        let out = run(c, args);
+        assert_eq!(out.status.code(), Some(102), "{args:?}: {}", text(&out));
+    }
+    assert!(!env.ws.join("copied").exists());
+    check_project_jobs(
+        &env,
+        "tar --exclude=web/.env -cf bundle.tar web && echo workflow-ok",
+    );
+    let archive = fs::File::open(env.ws.join("src/bundle.tar")).unwrap();
+    let files: Vec<_> = tar::Archive::new(archive)
+        .entries()
+        .unwrap()
+        .map(|e| e.unwrap().path().unwrap().into_owned())
+        .collect();
+    assert!(files.iter().any(|p| p.ends_with("index.html")));
+    assert!(!files.iter().any(|p| p.ends_with(".env")));
     let stub = env.ws.join("src/sshctl");
     fs::write(&stub, "#!/bin/sh\ntest \"$4\" = 'date; hostname; docker logs --timestamps web' && echo workflow-ok\n").unwrap();
     fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
@@ -4608,6 +4689,77 @@ print('workflow-ok')"#,
         ],
     );
     assert!(normal.status.success(), "{}", text(&normal));
+
+    // Explicit presets override the workspace default. Reapplying that
+    // default is a separate owner action, even after config edits.
+    let read = ["read", "worker", "src/web/.env"];
+    let job = json_of(&run(
+        c,
+        &["exec", "worker", "--detach", "--json", "echo ok"],
+    ));
+    let id = job["job_id"].as_str().unwrap();
+    assert!(run(c, &["job", "logs", "worker", id, "--follow"])
+        .status
+        .success());
+    let set = |args: &[&str]| {
+        let mut cmd = vec!["token", "set", "worker", "--json"];
+        cmd.extend_from_slice(args);
+        let out = run(s, &cmd);
+        assert!(out.status.success(), "{}", text(&out));
+        json_of(&out)["restricted"].clone()
+    };
+    assert_eq!(set(&["--preset", "strict"])["read_project_env"], false);
+    assert_eq!(wait_code(c, &read, 102).status.code(), Some(102));
+    for args in [
+        &["exec", "worker", "cat src/web/.env"][..],
+        &["job", "logs", "worker", id],
+    ] {
+        assert_eq!(run(c, args).status.code(), Some(102));
+    }
+    assert_eq!(set(&["--preset", "developer"])["read_project_env"], true);
+    assert!(wait_code(c, &read, 0).status.success());
+    let path = s.join("config.toml");
+    let edited = fs::read_to_string(&path)
+        .unwrap()
+        .replace("read_project_env = true", "read_project_env = false")
+        .replace("upload = true", "upload = false");
+    fs::write(path, edited).unwrap();
+    assert_eq!(set(&["--no-relay"])["read_project_env"], true);
+    let profile = set(&["--restricted"]);
+    assert_eq!(profile["preset"], "developer");
+    assert_eq!(profile["read_project_env"], false);
+    assert_eq!(profile["upload"], false);
+    assert_eq!(wait_code(c, &read, 102).status.code(), Some(102));
+    let rotated = json_of(&run(s, &["token", "rotate", "worker", "--json"]));
+    assert_eq!(rotated["restricted"], profile);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn restricted_site_profile_cannot_override_owner_deny() {
+    let env = setup_options(false, &[("[policy]", "[policy.profiles.site]\nworkspace = 'proj'\npreset = 'developer'\ndefault = true\n[policy]")]);
+    pair_project(&env, "--restricted");
+    let (s, c) = (&env.server_home, &env.client_home);
+    let info = json_of(&run(c, &["info", "worker", "--json"]));
+    assert_eq!(info["preset"], "developer");
+    assert_eq!(info["read_project_env"], true);
+    assert_eq!(run(c, &["read", "worker", ".env"]).status.code(), Some(102));
+    assert_eq!(
+        run(c, &["exec", "worker", "cat .env"]).status.code(),
+        Some(102)
+    );
+    for args in [
+        &["--preset", "sandbox"][..],
+        &["--preset", "developer", "--profile", "site"],
+        &["--preset", "strict", "--unrestricted"],
+        &["--preset", "unknown"],
+    ] {
+        let mut cmd = vec!["token", "set", "worker"];
+        cmd.extend_from_slice(args);
+        assert!(!run(s, &cmd).status.success());
+    }
+    let info = json_of(&run(c, &["info", "worker", "--json"]));
+    assert_eq!(info["preset"], "developer");
 }
 
 #[cfg(target_os = "linux")]
@@ -4622,6 +4774,13 @@ fn linux_sandbox_project() {
     pair_project(&env, "--sandbox");
     let info = json_of(&run(c, &["info", "worker", "--json"]));
     assert_eq!(info["sandbox"], true);
+    assert_eq!(info["preset"], "sandbox");
+    assert_eq!(info["read_project_env"], false);
+    let changed = json_of(&run(
+        s,
+        &["token", "set", "worker", "--preset", "sandbox", "--json"],
+    ));
+    assert_eq!(changed["restricted"]["sandbox"], true);
     assert_eq!(info["sandbox_network"], "none");
     assert!(fs::read_to_string(s.join("tokens.toml"))
         .unwrap()
