@@ -4181,6 +4181,59 @@ fn hosted_websocket_hub_relay() {
     assert_eq!(o.status.code(), Some(100), "{}", text(&o));
 }
 
+fn check_denial_audit(s: &Path, c: &Path) {
+    let input = c.join("check-denial.txt");
+    let file = input.to_str().unwrap();
+    fs::write(
+        &input,
+        "# check\r\n\r\nprint(row['audit-private-marker'].date())\r\n",
+    )
+    .unwrap();
+    for args in [
+        &["exec", "guest", "--script", file][..],
+        &["exec", "guest", "--stdin", file, "python3 -"],
+        &["exec", "guest", "--detach", "--script", file, "--json"],
+    ] {
+        let o = run(c, args);
+        let response = text(&o);
+        assert_eq!(o.status.code(), Some(102), "{response}");
+        assert!(
+            response.contains("host time or time zone query denied"),
+            "{response}"
+        );
+        for private in ["diagnostic", "date_call", "date()", "audit-private-marker"] {
+            assert!(!response.contains(private), "{response}");
+        }
+    }
+    let audit: String = fs::read_dir(s.join("audit"))
+        .unwrap()
+        .map(|entry| fs::read_to_string(entry.unwrap().path()).unwrap())
+        .collect();
+    assert!(!audit.contains("audit-private-marker"));
+    let mut found = Vec::new();
+    for line in audit.lines() {
+        let row: serde_json::Value = serde_json::from_str(line).unwrap();
+        let detail = &row["detail"];
+        let d = &detail["diagnostic"];
+        if d["rule"] == "date_call" {
+            assert_eq!(row["ok"], false);
+            assert!(detail.get("cmd").is_none());
+            assert_eq!(d["line"], 3);
+            assert_eq!(d["snippet"], ".date()");
+            if row["op"] == "denied" {
+                assert_eq!(detail["path"], "/v1/jobs/start");
+            }
+            found.push(format!(
+                "{}:{}",
+                row["op"].as_str().unwrap(),
+                d["source"].as_str().unwrap()
+            ));
+        }
+    }
+    found.sort();
+    assert_eq!(found, ["denied:command", "exec:command", "exec:stdin"]);
+}
+
 #[test]
 fn restricted_project_token() {
     let env = setup_options(false, &[
@@ -4256,6 +4309,7 @@ fn restricted_project_token() {
     }
     assert!(info["workspaces"][0].get("path").is_none());
     assert!(text(&ok(c, &["info", "guest"])).contains("restricted"));
+    check_denial_audit(s, c);
     ok(c, &["exec", "guest", "echo hello"]);
     let write = text(&ok(
         c,

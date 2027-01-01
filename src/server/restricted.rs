@@ -1,9 +1,12 @@
 //! Opt-in guardrails against accidental inspection of this peer. Commands
 //! run as the service user unless a separate sandbox is required.
+mod diagnostic;
 mod paths;
 use crate::config::RestrictedProfile;
 use crate::error::{AppError, Result};
 use crate::platform::Shell;
+pub(super) use diagnostic::Diagnostic;
+use diagnostic::{Check, Hit};
 pub(super) use paths::{environment, CREDENTIAL_PATHS};
 use regex::Regex;
 use std::sync::LazyLock;
@@ -35,30 +38,30 @@ fn denied(reason: &str) -> AppError {
 // package names. Keep the patterns independent of the server's own OS.
 static CLOCK: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?ix)
-    (?:^|[\s;|&(`"'/\\])(?:timedatectl|tzutil|hwclock|clock_gettime|w32tm|ntpdate|chronyc|
+    (?:^|[\s;|&(`"'/\\])(?P<clock_tool>timedatectl|tzutil|hwclock|clock_gettime|w32tm|ntpdate|chronyc|
        get-date|get-timezone|get-uptime|uptime)(?:\.exe)?(?:$|[\s;|&)}>`"'])
-    |(?:^|[;&|({`"']|\b(?:\w+=\S+|sudo|env|exec|command|busybox|then|do|return|call|cmd\s+/c)\s+)\s*(?:[^\s"']*[\\/])?g?date(?:\.exe)?(?:$|[\s;|&)}>`"'])
-    |(?:^|[;&|(`"'])\s*time(?:\.exe)?\s*(?:/t\b|$|[;|&)>`"'])
-    |/(?:etc/(?:localtime|timezone|adjtime|sysconfig/clock)|usr/share/zoneinfo|proc/(?:uptime|driver/rtc))\b
+    |(?:^|[;&|({`"']|\b(?:\w+=\S+|sudo|env|exec|command|busybox|then|do|return|call|cmd\s+/c)\s+)\s*(?:[^\s"']*[\\/])?(?P<date_command>g?date)(?:\.exe)?(?:$|[\s;|&)}>`"'])
+    |(?:^|[;&|(`"'])\s*(?P<time_command>time)(?:\.exe)?\s*(?:/t\b|$|[;|&)>`"'])
+    |(?P<clock_file>/)(?:etc/(?:localtime|timezone|adjtime|sysconfig/clock)|usr/share/zoneinfo|proc/(?:uptime|driver/rtc))\b
     |\b(?:win32_(?:timezone|localtime|utctime)|localdatetime|currenttimezone|timezoneinformation|
         tzname|tzlocal|timezonename|timezoneterritory|timezonekeyname)\b
     |\b(?:cmd(?:\.exe)?\s+/c\s+time|time\s+/t|cat\s+/proc/stat|zdump|ntpq)\b
     |\b(?:get-item(?:property)?|gi|gp)\s+env:tz\b
     |\b(?:cmd|powershell|pwsh|sh|bash|zsh)(?:\.exe)?\s+(?:-\w+\s+)*(?:/c|-c|-command|-lc)\s+date\b
     |\b(?:env:tz|tzselect|tzoffset|epochseconds|epochrealtime)\b
-    |\b(?:gettimeofday|date_default_timezone_get|time|utcnow)\(\s*\)
+    |\b(?P<clock_function>gettimeofday|date_default_timezone_get|time|utcnow)\(\s*\)
     |\b(?:get-date|get-timezone|tzutil|timedatectl)\b\s*[,}]
     |systemsetup\s+-(?:gettime|getdate|gettimezone)\b
     |\b(?:os\.getenv\(\s*["']tz(?:dir)?["']|performance\.timeorigin\b)
-    |(?:\$ (?:env:|\{)? (?:tz|tzdir|date|time|seconds)\b | %(?:date|time|tz)%)
-    |\b(?:datetime(?:offset)?\s*[\].:]+\s*(?:now|utcnow|today)|date\.(?:today|now)|
-       time\.(?:time(?:_ns)?|asctime|ctime|localtime|gmtime|strftime|timezone|altzone|daylight|now)|
-       date\s*\(\s*\)|intl\.datetimeformat|(?:gettimezoneoffset|astimezone|localtime|gmtime|tzset|ctime|asctime)\s*\(|
+    |(?P<clock_variable>\$ (?:env:|\{)? (?:tz|tzdir|date|time|seconds)\b | %(?:date|time|tz)%)
+    |\b(?:(?P<datetime>datetime(?:offset)?\s*[\].:]+\s*(?:now|utcnow|today))|(?P<date_now>date\.(?:today|now))|
+       (?P<time_api>time\.(?:time(?:_ns)?|asctime|ctime|localtime|gmtime|strftime|timezone|altzone|daylight|now))|
+       (?P<date_call>date\s*\(\s*\))|intl\.datetimeformat|(?:gettimezoneoffset|astimezone|localtime|gmtime|tzset|ctime|asctime)\s*\(|
        timezone\.getdefault|zoneid\.systemdefault|timezoneinfo\]::local|timezone\]::currenttimezone|zoneddatetime\.now|localdatetime\.now|instant\.now|system\.currenttimemillis|
        systemtime::now|chrono::local|os\.date\s*\(|os\.time\s*\()
-    |\b(?:clock\.systemdefaultzone|offsetdatetime\.now)\b|(?:^|[\s(])strftime\s*\(
+    |\b(?:clock\.systemdefaultzone|offsetdatetime\.now)\b|(?:^|[\s(])(?P<strftime>strftime)\s*\(
     |\b(?:get-ciminstance|get-wmiobject|gwmi|gcim|wmic)\b.*\b(?:win32_operatingsystem|os)\b
-    |\bprintf\b.*%\(.*\)t
+    |\b(?P<printf_time>printf)\b.*%\(.*\)t
 "#).unwrap()
 });
 
@@ -158,7 +161,7 @@ fn remote_block(prefix: &str) -> bool {
 
 // Separate literal arguments from expressions expanded on this peer. Single
 // quotes suppress expansion in sh and PowerShell, but not in cmd.exe.
-fn expansions(s: &str, shell: Shell) -> Result<()> {
+fn expansions(s: &str, shell: Shell) -> Check<()> {
     static EXPR: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?i)\$\([^)]*\)|`[^`]*`|\$\{?(?:env:)?\w+|%\w+%").unwrap());
     if shell.is_powershell() {
@@ -166,20 +169,19 @@ fn expansions(s: &str, shell: Shell) -> Result<()> {
             LazyLock::new(|| Regex::new(r#"'[^']*'|"[^"]*""#).unwrap());
         let unquoted = QUOTED.replace_all(s, "");
         if unquoted.contains(['(', '[', '{']) {
-            local_query(&unquoted)?;
+            local_query(&unquoted).map_err(|hit| hit.before_removal(s, &QUOTED))?;
         }
     }
     let mut quote = None;
     let mut escaped = false;
     let mut start = 0;
-    let check = |text: &str| -> Result<()> {
+    let check = |text: &str| -> Check<()> {
         for expr in EXPR.find_iter(text) {
             let expr = expr.as_str();
-            if PROXY.is_match(expr) {
-                return Err(denied("proxy or agent administration"));
-            }
-            paths::check(expr)?;
-            local_query(expr)?;
+            check_proxy(expr)
+                .and_then(|_| paths::check(expr))
+                .and_then(|_| local_query(expr))
+                .map_err(|hit| hit.in_slice(s, expr))?;
         }
         Ok(())
     };
@@ -208,7 +210,7 @@ fn expansions(s: &str, shell: Shell) -> Result<()> {
 
 // Searches may contain executable-looking examples. Keep checking file
 // operands and local substitutions, including PowerShell expressions.
-fn literal_arguments(s: &str, shell: Shell) -> Result<bool> {
+fn literal_arguments(s: &str, shell: Shell) -> Check<bool> {
     static LITERAL: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
         r"(?i)^(?:rg|[ef]?grep|git\s+grep|select-string|findstr|echo|write-output)(?:\.exe)?\s+"
@@ -226,13 +228,62 @@ fn literal_arguments(s: &str, shell: Shell) -> Result<bool> {
     if SPECIAL.is_match(args) {
         return Ok(false);
     }
-    expansions(args, shell)?;
+    expansions(args, shell).map_err(|hit| hit.in_slice(s, args))?;
     Ok(true)
 }
 
-fn local_query(s: &str) -> Result<()> {
-    if CLOCK.is_match(s) {
-        return Err(denied("host time or time zone query"));
+fn check_proxy(s: &str) -> Check<()> {
+    if let Some(m) = PROXY.find(s) {
+        return Err(Hit::new(
+            "proxy or agent administration",
+            "proxy_or_admin",
+            "[proxy or admin option]",
+            Hit::token_start(m),
+        ));
+    }
+    Ok(())
+}
+
+fn local_query(s: &str) -> Check<()> {
+    if let Some(caps) = CLOCK.captures(s) {
+        const REASON: &str = "host time or time zone query";
+        // Use the token's position, not a leading separator, path or assignment.
+        for (name, snippet) in [
+            ("clock_tool", "[clock utility]"),
+            ("date_command", "date"),
+            ("time_command", "time"),
+            ("clock_file", "[clock file]"),
+            ("clock_function", "[clock function]()"),
+            ("clock_variable", "[clock variable]"),
+            ("datetime", "datetime.[clock]"),
+            ("date_now", "date.[clock]"),
+            ("time_api", "time.[clock]"),
+            ("date_call", "date()"),
+            ("strftime", "strftime(…)"),
+            ("printf_time", "printf … %(…)T"),
+        ] {
+            if let Some(m) = caps.name(name) {
+                // Quoted field names and method calls can look like clock
+                // queries. Preserve only these fixed punctuation patterns.
+                let before = s[..m.start()].chars().next_back();
+                let after = s[m.end()..].chars().next();
+                let snippet = match (name, before, after) {
+                    ("date_command", Some('\''), Some('\'')) => "'date'",
+                    ("date_command", Some('"'), Some('"')) => "\"date\"",
+                    ("time_command", Some('\''), Some('\'')) => "'time'",
+                    ("time_command", Some('"'), Some('"')) => "\"time\"",
+                    ("date_call", Some('.'), _) => ".date()",
+                    _ => snippet,
+                };
+                return Err(Hit::new(REASON, name, snippet, m.start()));
+            }
+        }
+        return Err(Hit::new(
+            REASON,
+            "clock_query",
+            "[time or time zone]",
+            caps.get(0).unwrap().start(),
+        ));
     }
     // Permit specific build settings without exempting an environment
     // dump, a computed key or the rest of the expression.
@@ -241,77 +292,166 @@ fn local_query(s: &str) -> Result<()> {
         r#"\b(?:process\.env\.(?:CI|NODE_ENV|RUST_LOG)\b|(?:os\.environ|process\.env)(?:\.get\(\s*|\[\s*)["'](?:CI|NODE_ENV|RUST_LOG)["'])"#
     ).unwrap()
     });
-    if PRIVATE.is_match(&BUILD_VAR.replace_all(s, "")) {
-        return Err(denied("host identity, network or environment query"));
+    let filtered = BUILD_VAR.replace_all(s, "");
+    if let Some(m) = PRIVATE.find(&filtered) {
+        return Err(Hit::new(
+            "host identity, network or environment query",
+            "host_info",
+            "[host information]",
+            Hit::token_start(m),
+        )
+        .before_removal(s, &BUILD_VAR));
     }
     Ok(())
 }
 
-pub fn command(cmd: &str, stdin: Option<&[u8]>, shell: Shell) -> Result<()> {
-    static INTERPRETER: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
-        r"(?i)(?:^|[\\/\s])(?:sh|bash|dash|zsh|cmd|pwsh|powershell|python[0-9.]*|node|perl|ruby|php)(?:\.exe)?(?:\s|$)"
-    ).unwrap()
-    });
+pub(super) fn command(
+    cmd: &str,
+    stdin: Option<&[u8]>,
+    shell: Shell,
+) -> std::result::Result<(), Diagnostic> {
+    let script_input = scan(cmd, shell).map_err(|hit| hit.locate("command", cmd))?;
+    if let Some(data) = stdin.filter(|_| script_input) {
+        let input = String::from_utf8_lossy(data);
+        scan(&input, shell).map_err(|hit| hit.locate("stdin", &input))?;
+    }
+    Ok(())
+}
+
+fn scan(cmd: &str, shell: Shell) -> Check<bool> {
     let mut script_input = false;
     for s in segments(cmd.trim_start_matches('\u{feff}'), shell, false) {
         if s.starts_with('#') {
             continue;
         }
         let invocation = paths::invocation(s);
-        let s = invocation.as_ref();
-        if let Some(remote) = REMOTE.find(s) {
-            paths::check(remote.as_str())?;
-            // Redirections outside a quoted payload run on the local peer.
-            for redirect in segments(s, shell, true).skip(1) {
-                paths::check(redirect)?;
-            }
-            // SSH forwarding acts on this peer. A proxy option in the
-            // downstream payload belongs to the downstream peer instead.
-            static FORWARD: LazyLock<Regex> = LazyLock::new(|| {
-                Regex::new(
+        script_input |= check_segment(&invocation, shell)
+            .map_err(|hit| hit.before_prefix_change(s, &invocation).in_slice(cmd, s))?;
+    }
+    Ok(script_input)
+}
+
+fn check_segment(s: &str, shell: Shell) -> Check<bool> {
+    static INTERPRETER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+        r"(?i)(?:^|[\\/\s])(?:sh|bash|dash|zsh|cmd|pwsh|powershell|python[0-9.]*|node|perl|ruby|php)(?:\.exe)?(?:\s|$)"
+    ).unwrap()
+    });
+    if let Some(remote) = REMOTE.find(s) {
+        paths::check(remote.as_str())?;
+        // Redirections outside a quoted payload run on the local peer.
+        for redirect in segments(s, shell, true).skip(1) {
+            paths::check(redirect).map_err(|hit| hit.in_slice(s, redirect))?;
+        }
+        // SSH forwarding acts on this peer. A proxy option in the
+        // downstream payload belongs to the downstream peer instead.
+        static FORWARD: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(
                 r#"(?i)^(?:sudo\s+)?(?:\S*[\\/])?(?:ssh|plink)(?:\.exe)?\s+(?:-(?:[pifjlobw]\s+\S+|\S+)\s+)*?-(?-i:[DLR])(?:\s|\d|\[)"#
             ).unwrap()
-            });
-            if FORWARD.is_match(s) {
-                return Err(denied("proxy or agent administration"));
-            }
-            if let Some((prefix, body)) = s.split_once('{') {
-                if remote_block(prefix) {
-                    // $env:TZ inside the block is expanded on the target.
-                    // -ArgumentList after the block still runs here.
-                    expansions(prefix, shell)?;
-                    if let Some((_, tail)) = body.rsplit_once('}') {
-                        paths::check(tail)?;
-                        local_query(tail)?;
-                    }
-                    continue;
+        });
+        if FORWARD.is_match(s) {
+            return Err(Hit::new(
+                "proxy or agent administration",
+                "ssh_forward",
+                "ssh … [forward]",
+                0,
+            ));
+        }
+        if let Some((prefix, body)) = s.split_once('{') {
+            if remote_block(prefix) {
+                // $env:TZ inside the block is expanded on the target.
+                // -ArgumentList after the block still runs here.
+                expansions(prefix, shell)?;
+                if let Some((_, tail)) = body.rsplit_once('}') {
+                    paths::check(tail)
+                        .and_then(|_| local_query(tail))
+                        .map_err(|hit| hit.in_slice(s, tail))?;
                 }
+                return Ok(false);
             }
-            expansions(s, shell)?;
-            continue;
         }
-        paths::check_command(s, shell)?;
-        if literal_arguments(s, shell)? {
-            continue;
-        }
-        if PROXY.is_match(s) {
-            return Err(denied("proxy or agent administration"));
-        }
-        script_input |= INTERPRETER.is_match(s);
-        local_query(s)?;
+        expansions(s, shell)?;
+        return Ok(false);
     }
-    if let Some(data) = stdin.filter(|_| script_input) {
-        command(&String::from_utf8_lossy(data), None, shell)?;
+    paths::check_command(s, shell)?;
+    if literal_arguments(s, shell)? {
+        return Ok(false);
     }
-    Ok(())
+    check_proxy(s)?;
+    local_query(s)?;
+    Ok(INTERPRETER.is_match(s))
 }
 
 #[cfg(test)]
 mod tests {
     use super::Shell;
-    fn command(cmd: &str, input: Option<&[u8]>) -> crate::error::Result<()> {
+    fn command(cmd: &str, input: Option<&[u8]>) -> Result<(), super::Diagnostic> {
         super::command(cmd, input, Shell::Sh)
+    }
+
+    #[test]
+    fn diagnostic_locates_the_checked_token_without_copying_input() {
+        for (cmd, line, rule) in [
+            (
+                "\u{feff}# comment\r\n\r\n  KEY=private-marker /bin/date",
+                3,
+                "date_command",
+            ),
+            (
+                "python -c 'print(\"中文\")\nprint(row[\"gmt_modified\"].date())'",
+                2,
+                "date_call",
+            ),
+            ("python -c 'query = \"SELECT\nstrftime(…)\"'", 2, "strftime"),
+            ("fields = ['date', 'gmt_modified']", 1, "date_command"),
+            ("fields = ['time', 'gmt_modified']", 1, "time_command"),
+            ("printf 'private-marker %(secret)T'", 1, "printf_time"),
+            ("echo safe; echo \"x\n$(date)\"", 2, "date_command"),
+            (
+                "/root/.cargo/bin/sshctl exec target -- \"x\n$(date)\"",
+                2,
+                "date_command",
+            ),
+            (
+                "echo safe\nssh example 'date' > .ssh/private-marker",
+                2,
+                "credential_path",
+            ),
+            (
+                "# test\ncurl -u private-marker -x proxy",
+                2,
+                "proxy_or_admin",
+            ),
+            ("echo safe\nhostname", 2, "host_info"),
+        ] {
+            let d = command(cmd, None).unwrap_err();
+            assert_eq!((d.source, d.line, d.rule), ("command", line, rule), "{cmd}");
+            assert_eq!(d.error().exit_code(), 102);
+            let audit = serde_json::to_string(&d).unwrap();
+            for secret in ["private-marker", "secret", "gmt_modified", "中文"] {
+                assert!(!audit.contains(secret), "{audit}");
+            }
+        }
+        let d = super::command("Write-Output 'x\nx' (Get-Date)", None, Shell::Pwsh).unwrap_err();
+        assert_eq!((d.line, d.rule), (2, "clock_tool"));
+        let d = command(
+            "echo ready\npython3 -",
+            Some(b"\xff\n# comment\nprint(row.date())"),
+        )
+        .unwrap_err();
+        assert_eq!((d.source, d.line, d.snippet), ("stdin", 3, ".date()"));
+        assert_eq!(
+            command("fields = ['date']", None).unwrap_err().snippet,
+            "'date'"
+        );
+        assert_eq!(command("date", None).unwrap_err().snippet, "date");
+        let d = super::environment("EXAMPLE", "private-marker\n/root").unwrap_err();
+        assert_eq!(
+            (d.source, d.line, d.rule),
+            ("environment", 2, "local_access")
+        );
+        assert!(command("python3 -", Some(b"query = 'SELECT gmt_modified FROM t'")).is_ok());
     }
 
     #[test]

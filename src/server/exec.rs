@@ -387,10 +387,11 @@ pub(super) fn prepare(
             project_env = project_env_arg(&req.cmd);
         }
         if project_env.is_none() {
-            super::restricted::command(&req.cmd, stdin.as_deref(), shell)?;
+            super::restricted::command(&req.cmd, stdin.as_deref(), shell)
+                .map_err(|d| ctx.record_denial(d))?;
         }
         for (key, value) in &req.env {
-            super::restricted::environment(key, value)?;
+            super::restricted::environment(key, value).map_err(|d| ctx.record_denial(d))?;
         }
         if req
             .env
@@ -511,7 +512,7 @@ pub fn run<W: Write>(ctx: &Ctx, body: Value, w: &mut W) {
                 &ctx.caller,
                 "exec",
                 false,
-                json!({"error": e.to_string()}),
+                ctx.audit_detail(json!({"error": e.to_string()})),
             );
             let _ = http::write_error(w, &e);
             return;

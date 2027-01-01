@@ -2,6 +2,11 @@
 
 Chinese version: [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md). Every release needs an entry in both files; the release workflow combines them into bilingual release notes.
 
+## 0.0.46
+
+- Restricted command denials now include the rule, input source, line number and a redacted snippet in the peer audit log. Client errors and permissions are unchanged.
+- The peer keeps 30 UTC days of audit files by default. Set `audit_retention_days` in `[policy]` before upgrading to change the period or use `0` to keep all files.
+
 ## 0.0.45
 
 - Owners can list exact disposable directories in `[policy].developer_cleanup_dirs`. Developer tokens can move a listed tree to Trash with `rm -r` even when dependencies bundle time zone data, PEM files or keys covered by the default patterns.

@@ -1,6 +1,6 @@
 //! Heuristics for direct local path operands. The OS sandbox is still required
 //! to isolate arbitrary programs, generated paths and pre-existing scripts.
-use super::{denied, Result, Shell};
+use super::{Check, Diagnostic, Hit, Shell};
 use regex::Regex;
 use std::{borrow::Cow, sync::LazyLock};
 
@@ -92,7 +92,7 @@ pub(super) fn invocation(s: &str) -> Cow<'_, str> {
 // Only recognize literal project exclusions in a known option prefix. An
 // unknown flag could consume the next word as a filename or a command. Leave
 // the original command intact for every other guard and for execution.
-pub(super) fn check_command(s: &str, shell: Shell) -> Result<()> {
+pub(super) fn check_command(s: &str, shell: Shell) -> Check<()> {
     if !matches!(shell, Shell::Sh | Shell::Bash) || !s.contains(".env") {
         return check(s);
     }
@@ -139,10 +139,10 @@ pub(super) fn check_command(s: &str, shell: Shell) -> Result<()> {
         rest = &rest[m.end()..];
     }
     filtered.push_str(rest);
-    check(&filtered)
+    check(&filtered).map_err(|hit| hit.before_prefix_change(s, &filtered))
 }
 
-pub(super) fn check(s: &str) -> Result<()> {
+pub(super) fn check(s: &str) -> Check<()> {
     static PRIVATE: LazyLock<Regex> = LazyLock::new(|| {
         let names = CREDENTIAL_PATHS
             .iter()
@@ -173,17 +173,32 @@ pub(super) fn check(s: &str) -> Result<()> {
     static SEARCH: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"^(?:rg|[ef]?grep|git\s+grep)\s+'[^'\r\n]*'(?:\s+|$)").unwrap()
     });
-    let s = SEARCH.find(s).map_or(s, |pattern| &s[pattern.end()..]);
+    let start = SEARCH.find(s).map_or(0, |pattern| pattern.end());
+    let s = &s[start..];
     let path = s.replace('\\', "/");
-    if PRIVATE.is_match(&path) || LOCAL_ACCESS.is_match(&path) {
-        return Err(denied("local home or credential access"));
+    for (pattern, rule, snippet) in [
+        (&*PRIVATE, "credential_path", "[credential path]"),
+        (
+            &*LOCAL_ACCESS,
+            "local_access",
+            "[home or credential access]",
+        ),
+    ] {
+        if let Some(m) = pattern.find(&path) {
+            return Err(Hit::new(
+                "local home or credential access",
+                rule,
+                snippet,
+                start + Hit::token_start(m),
+            ));
+        }
     }
     Ok(())
 }
 
-pub(in crate::server) fn environment(key: &str, value: &str) -> Result<()> {
+pub(in crate::server) fn environment(key: &str, value: &str) -> Result<(), Diagnostic> {
     if key == "SSHCTL_CONFIG" && value == "/root/.sshctl/servers.json" {
         return Ok(());
     }
-    check(value)
+    check(value).map_err(|hit| hit.locate("environment", value))
 }

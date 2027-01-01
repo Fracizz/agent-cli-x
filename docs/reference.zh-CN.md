@@ -213,6 +213,7 @@ agent-cli-x token set build --unrestricted
 - 在 sh 和 Bash 中，将项目内的固定排除项放在文件参数之前，例如 `tar --exclude=web/.env -cf bundle.tar web`、`rsync -a --exclude=web/.env src/ dst/`、`grep -r --exclude=.env needle web` 和 `rg -g '!web/.env' needle .`。命令检查只识别部分前置选项，其他文件参数及重定向仍会接受凭据检查。
 - 服务端拒绝 `proxy`、`fetch` 两种下载路径、`forward`、桌面访问、远程服务和工作区管理、升级、回滚和清理备份。受限命令的常见 HTTP(S) 和 ALL 代理变量置空，仍能直接联网。
 - 受限调用方只能列出、读取和终止该令牌在同一工作区创建的受限任务。轮换令牌保留权限，新令牌看不到旧任务。已经运行的进程和连接沿用原权限。受限命令的执行审计省略命令正文，任务数据和输出仍可能包含敏感信息。
+- 受限命令检查拒绝前台执行或后台任务启动时，机主可在服务数据目录的 `audit/YYYY-MM-DD.jsonl`（UTC 日期）中查看 `detail.diagnostic`。其中记录首条拦截规则、预设的脱敏片段和从 1 开始的行号。行号相对于命令正文 `command`（含 `--script`）、解释器标准输入 `stdin` 或环境变量值 `environment`。例如 `stdin` 第 3 行的 `date_call` 和 `date()` 表示匹配到该调用形式。审计不保存脚本原文，调用方仍收到原有拒绝提示和退出码 102。
 
 **现场配置**　新建专用 Unix 开发容器可用 `agent-cli-x init --development --workspace proj=/work`，只允许一个显式项目目录。该选项采用下方开发模板，用项目只读规则替代模板中全局的 `**/.env` 禁止项。添加其他工作区前需复核它们的路径策略。普通 `init` 保留严格默认值和全局禁止项。程序不会根据容器名称或 IP 猜测权限。
 
@@ -276,5 +277,6 @@ agent-cli-x token set worker --sandbox --workspace proj
 - 文件接口经过工作区、拒绝列表以及按路径配置的读写权限检查。工作区与访问规则保存在 `~/.agent-cli-x/config.toml`。可用 `AGENT_CLI_X_HOME` 指定配置目录。
 - 未启用沙箱时，`exec` 以运行 `serve` 的系统用户权限执行。工作区规则只检查文件接口和工作目录，Shell 命令的隔离由系统权限负责。需要强隔离时，使用独立的低权限系统用户，并配置文件系统权限。
 - 写入、编辑和上传会保留备份，文件删除默认使用系统回收站。请求写入 `~/.agent-cli-x/audit/`，记录来源 IP 和调用令牌名称。
+- 从 0.0.46 起，`serve` 默认保留当天和之前 29 天的审计文件，按 UTC 日期计算。服务启动时和每天 UTC 零点按文件名删除更早的 `YYYY-MM-DD.jsonl`，包括升级前生成的文件。需要调整时，在启动新版前于 `[policy]` 下设置 `audit_retention_days`，设为 `0` 可保留全部文件。文件备份、任务输出和服务日志的保留期限不变。
 
 [配置字段](reference.md#configuration) · [安全模型](reference.md#security-model) · [退出码](reference.md#exit-codes)

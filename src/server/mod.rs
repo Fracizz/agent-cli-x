@@ -89,6 +89,8 @@ pub struct Ctx {
     pub ws: Arc<Workspaces>,
     pub restricted: Option<config::RestrictedProfile>,
     job_owner: Option<String>,
+    // One context per request. Diagnostics never enter the response error.
+    diagnostic: std::sync::OnceLock<restricted::Diagnostic>,
     pub ip: String,
     /// 通过鉴权的 token 名称（默认 token 为 `default`）。
     pub caller: String,
@@ -102,6 +104,19 @@ pub struct Ctx {
 }
 
 impl Ctx {
+    fn record_denial(&self, diagnostic: restricted::Diagnostic) -> AppError {
+        let error = diagnostic.error();
+        let _ = self.diagnostic.set(diagnostic);
+        error
+    }
+
+    fn audit_detail(&self, mut detail: Value) -> Value {
+        if let Some(diagnostic) = self.diagnostic.get() {
+            detail["diagnostic"] = json!(diagnostic);
+        }
+        detail
+    }
+
     fn recovery_hint(&self, v: &mut Value) {
         if self.restricted.is_some() && v["op_id"].is_string() {
             v["can_rollback"] = json!(false);
@@ -365,9 +380,7 @@ fn serve_inner(home: &Path, wait_port_secs: u64, background_child: bool) -> Resu
         }
         background::notify(Ok(ready))?;
     }
-    loop {
-        thread::park();
-    }
+    st.audit.maintain(st.cfg.policy.audit_retention_days)
 }
 
 /// 临时授权到期自动停止：本进程运行期间出现过有效授权码，之后全部到期，且 tokens.toml 中没有长期 token
@@ -542,6 +555,7 @@ fn handle_conn(st: Arc<State>, tcp: TcpStream, relay_source: Option<String>) {
                 ws,
                 restricted: caller.restricted,
                 job_owner: caller.job_owner,
+                diagnostic: Default::default(),
                 local_port,
                 same_host,
                 relayed,
@@ -679,7 +693,7 @@ fn dispatch(ctx: Ctx, req: http::Request, conn: &mut Conn) {
                 &ctx.caller,
                 "denied",
                 false,
-                json!({"path": req.path, "error": e.message}),
+                ctx.audit_detail(json!({"path": req.path, "error": e.message})),
             );
         }
     }

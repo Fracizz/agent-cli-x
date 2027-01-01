@@ -76,6 +76,9 @@ pub struct PathRule {
 #[derive(Deserialize, Debug, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct Policy {
+    /// UTC calendar days including today. Zero disables audit pruning.
+    #[serde(default = "d_audit_days")]
+    pub audit_retention_days: u32,
     /// Optional named presets for restricted project tokens.
     #[serde(default)]
     pub profiles: BTreeMap<String, ProfileConfig>,
@@ -145,6 +148,7 @@ pub struct Policy {
 impl Default for Policy {
     fn default() -> Self {
         Self {
+            audit_retention_days: d_audit_days(),
             profiles: BTreeMap::new(),
             sandboxes: BTreeMap::new(),
             desktop_capture: false,
@@ -175,6 +179,9 @@ impl Default for Policy {
 
 fn default_listen() -> String {
     format!("0.0.0.0:{DEFAULT_PORT}")
+}
+fn d_audit_days() -> u32 {
+    30
 }
 fn d_true() -> bool {
     true
@@ -459,6 +466,9 @@ token = {token}
 [workspaces]
 {ws}
 [policy]
+# UTC days of audit logs to keep, including today. 0 keeps all audit logs.
+# audit_retention_days = 30
+
 # The path and command rules below are presets for this OS ({os_label}); add or remove as needed.
 # Path permissions are split by CRUD (commands run by exec are not covered):
 #   r read: ls / read / grep / get, and as exec working directory
