@@ -1182,23 +1182,47 @@ pub fn rm(ctx: &Ctx, body: Value) -> Result<Value> {
         )));
     }
 
+    let policy = &ctx.st.cfg.policy;
+    let cleanup = (top_is_dir
+        && req.recursive
+        && !req.permanent
+        && policy.rm_use_trash
+        && ctx.st.config_error.is_none()
+        && ctx
+            .restricted
+            .as_ref()
+            .is_some_and(|p| p.preset == crate::config::RestrictionPreset::Developer)
+        && policy.developer_cleanup_dirs.contains(&r.display())
+        && r.root.join(&r.rel) == r.abs)
+        .then(|| ws.developer_cleanup());
+    let mut needs_trash = false;
+
     // 收集要删除的全部条目（目录在前、先父后子），同时检查删除权限
     let mut items: Vec<(std::path::PathBuf, String, RmKind)> = Vec::new();
     let mut total: u64 = 0;
     let mut stack = vec![(r.abs.clone(), r.rel.clone(), meta)];
     while let Some((abs, rel, m)) = stack.pop() {
         let display = format!("{}:{rel}", r.ws);
-        ws.check_abs(
-            &r.ws,
-            &r.root,
-            &abs,
-            &display,
-            super::workspace::Access::Delete,
-        )?;
+        let check = |view: &super::workspace::Workspaces| {
+            view.check_abs(
+                &r.ws,
+                &r.root,
+                &abs,
+                &display,
+                super::workspace::Access::Delete,
+            )
+        };
+        if let Err(err) = check(ws) {
+            let Some(view) = cleanup.as_ref().filter(|_| abs != r.abs) else {
+                return Err(err);
+            };
+            check(view)?;
+            needs_trash = true;
+        }
         let kind = if m.file_type().is_symlink() {
             RmKind::Link
         } else if m.is_dir() {
-            let mut children: Vec<_> = fs::read_dir(&abs)?.flatten().collect();
+            let mut children = fs::read_dir(&abs)?.collect::<std::io::Result<Vec<_>>>()?;
             children.sort_by_key(|e| e.file_name());
             for c in children.into_iter().rev() {
                 let cm = fs::symlink_metadata(c.path())?;
@@ -1243,6 +1267,11 @@ pub fn rm(ctx: &Ctx, body: Value) -> Result<Value> {
                 }
                 Err(e) => {
                     op.finish();
+                    if needs_trash {
+                        return Err(AppError::io(format!(
+                            "developer cleanup requires the recycle bin ({e}); ask the owner to restore Trash access"
+                        )));
+                    }
                     trash_error = Some(e);
                     false
                 }

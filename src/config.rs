@@ -93,6 +93,9 @@ pub struct Policy {
     pub net_proxy_local: bool,
     #[serde(default)]
     pub deny_paths: Vec<String>,
+    /// Exact workspace directories eligible for whole-tree developer cleanup.
+    #[serde(default)]
+    pub developer_cleanup_dirs: Vec<String>,
     /// 只读路径（兼容旧配置）：等价于 `[[policy.paths]]` 中 `allow = "r"` 的规则。
     #[serde(default)]
     pub readonly_paths: Vec<String>,
@@ -148,6 +151,7 @@ impl Default for Policy {
             net_proxy: false,
             net_proxy_local: false,
             deny_paths: Vec::new(),
+            developer_cleanup_dirs: Vec::new(),
             readonly_paths: Vec::new(),
             paths: Vec::new(),
             deny_commands: Vec::new(),
@@ -477,6 +481,10 @@ token = {token}
 # Good for private keys, password vaults and other files that must never be touched.
 deny_paths = [
 {deny_paths}]
+
+# Optional developer rm -r exception for disposable directories only.
+# Allows bundled time data and files covered by **/*.pem or **/*.key in Trash.
+# developer_cleanup_dirs = ["proj:build/venv"]
 
 # Denied commands: matched on whole word boundaries after collapsing whitespace, case-insensitive,
 # e.g. "rm -rf /" blocks `rm -rf /` but not `rm -rf /tmp/x`.

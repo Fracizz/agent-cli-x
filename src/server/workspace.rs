@@ -105,7 +105,7 @@ impl std::fmt::Display for Perm {
 struct PathRule {
     raw: String,
     // The restricted view adds this separately from any identical owner rule.
-    restricted_env: bool,
+    restricted: bool,
     scope: Option<String>,
     absolute: bool,
     matcher: GlobMatcher,
@@ -234,6 +234,20 @@ impl Workspaces {
             None => None,
         };
         let p = &cfg.policy;
+        for spec in &p.developer_cleanup_dirs {
+            let valid = spec.split_once(':').is_some_and(|(ws, rel)| {
+                !auto
+                    && roots.contains_key(ws)
+                    && !rel.is_empty()
+                    && !rel.contains(['*', '?', '[', '{'])
+                    && parse_rel(rel).is_ok_and(|parts| parts.join("/") == rel)
+            });
+            if !valid {
+                return Err(AppError::config(format!(
+                    "developer_cleanup_dirs requires exact workspace:relative/directory paths, got `{spec}`"
+                )));
+            }
+        }
         let deny = p
             .deny_paths
             .iter()
@@ -310,6 +324,19 @@ impl Workspaces {
         Ok(view)
     }
 
+    /// For descendants of a single owner-approved directory moving to Trash.
+    /// Keep scoped denies, credential rules and all CRUD checks. Never use
+    /// this view for reads, individual deletions, sync or backup copies.
+    pub(super) fn developer_cleanup(&self) -> Self {
+        let mut view = self.clone();
+        view.deny.retain(|rule| match rule.raw.as_str() {
+            "**/*.pem" | "**/*.key" => false,
+            "**/localtime" | "**/timezone" | "**/zoneinfo" => !rule.restricted,
+            _ => true,
+        });
+        view
+    }
+
     pub fn list(&self) -> impl Iterator<Item = (&String, &PathBuf)> {
         self.roots.iter()
     }
@@ -370,7 +397,8 @@ impl Workspaces {
         // Discard only the built-in rule for the one exact filename. A
         // configured **/.env deny or any other owner rule still applies.
         let mut read = self.clone();
-        read.deny.retain(|rule| !rule.restricted_env);
+        read.deny
+            .retain(|rule| !(rule.restricted && rule.raw == "**/.env"));
         read.check(&r, Access::Read)?;
         let file = open_regular_no_links(&r.abs)?;
         Ok((r, file))
@@ -624,7 +652,7 @@ fn compile_rule(
         if let Some(ws) = scope {
             return Ok(PathRule {
                 raw: raw.to_string(),
-                restricted_env: false,
+                restricted: false,
                 scope: Some(ws),
                 absolute: false,
                 literal: true,
@@ -648,7 +676,7 @@ fn compile_rule(
         .compile_matcher();
     Ok(PathRule {
         raw: raw.to_string(),
-        restricted_env: field == "restricted" && raw == "**/.env",
+        restricted: field == "restricted",
         scope,
         absolute,
         literal: !s.contains(['*', '?', '[', '{']),

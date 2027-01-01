@@ -2,6 +2,11 @@
 
 Chinese version: [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md). Every release needs an entry in both files; the release workflow combines them into bilingual release notes.
 
+## 0.0.45
+
+- Owners can list exact disposable directories in `[policy].developer_cleanup_dirs`. Developer tokens can move a listed tree to Trash with `rm -r` even when dependencies bundle time zone data, PEM files or keys covered by the default patterns.
+- The list starts empty. Reads, permanent deletion, strict and sandbox access are unchanged. Other deny rules and delete permissions still apply. Cleanup using this exception requires Trash and retains the operation ID for owner recovery.
+
 ## 0.0.44
 
 - Choose strict, developer or Linux sandbox access when issuing restricted tokens. Site owners can set a default per workspace and customize transfers and project environment access. Windows invitations show the selected preset and permissions.

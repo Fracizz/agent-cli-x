@@ -4736,6 +4736,78 @@ print('workflow-ok')"#,
 
 #[cfg(target_os = "linux")]
 #[test]
+fn developer_cleanup_only_trashes_the_approved_tree() {
+    let env = setup_options(
+        false,
+        &[
+            (
+                "[policy]",
+                "[policy]\ndeveloper_cleanup_dirs = ['proj:build/venv']",
+            ),
+            (
+                "deny_paths = [",
+                "deny_paths = [\n  'proj:build/venv/owner.key',",
+            ),
+        ],
+    );
+    let (s, c) = (&env.server_home, &env.client_home);
+    pair_project(&env, "--restricted");
+    let root = env.ws.join("build/venv");
+    for name in ["babel/localtime", "tzdata/zoneinfo"] {
+        fs::create_dir_all(root.join(name)).unwrap();
+    }
+    for file in [
+        "babel/localtime/data",
+        "tzdata/zoneinfo/UTC",
+        "bundle.pem",
+        "test.key",
+    ] {
+        fs::write(root.join(file), "fixture").unwrap();
+    }
+    let denied = |args: &[&str]| {
+        let out = run(c, args);
+        assert_eq!(out.status.code(), Some(102), "{args:?} {}", text(&out));
+        assert!(root.join("bundle.pem").exists());
+    };
+    let remove = ["rm", "worker", "-r", "proj:build/venv"];
+    denied(&remove);
+    let set = run(
+        s,
+        &[
+            "token",
+            "set",
+            "worker",
+            "--preset",
+            "developer",
+            "--workspace",
+            "proj",
+        ],
+    );
+    assert!(set.status.success(), "{}", text(&set));
+    denied(&["read", "worker", "build/venv/bundle.pem"]);
+    denied(&["read", "worker", "build/venv/babel/localtime/data"]);
+    denied(&["rm", "worker", "build/venv/test.key"]);
+    denied(&["rm", "worker", "-r", "build/venv/babel"]);
+    denied(&["rm", "worker", "-r", "build"]);
+    denied(&["rm", "worker", "-r", "build/venv", "--permanent"]);
+    for file in [".env", "owner.key"] {
+        fs::write(root.join(file), "protected").unwrap();
+        denied(&remove);
+        fs::remove_file(root.join(file)).unwrap();
+    }
+    let out = run(c, &["rm", "worker", "-r", "build/venv", "--json"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let result = json_of(&out);
+    assert_eq!(result["method"], "trash");
+    assert_eq!(result["can_rollback"], false);
+    assert!(!root.exists());
+    let restore = run(c, &["rollback", "b", result["op_id"].as_str().unwrap()]);
+    assert!(restore.status.success(), "{}", text(&restore));
+    assert_eq!(fs::read(root.join("test.key")).unwrap(), b"fixture");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn restricted_site_profile_cannot_override_owner_deny() {
     let env = setup_options(false, &[("[policy]", "[policy.profiles.site]\nworkspace = 'proj'\npreset = 'developer'\ndefault = true\n[policy]")]);
     pair_project(&env, "--restricted");

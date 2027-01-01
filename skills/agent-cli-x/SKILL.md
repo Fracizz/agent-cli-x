@@ -2,14 +2,14 @@
 name: agent-cli-x
 description: Use only when the user explicitly mentions agent-cli-x or authorizes its use for the current task. Run commands, inspect logs, search or edit files, sync code, fetch downloads, forward ports and view Windows desktops on registered peers.
 metadata:
-  version: "0.0.44"
+  version: "0.0.45"
 ---
 
 # agent-cli-x
 
 Use this skill and run `agent-cli-x` only when the user explicitly mentions it or authorizes its use for the current task. A request to work on a remote machine does not by itself authorize `agent-cli-x`.
 
-Skill version 0.0.44; if a flag is rejected, compare `agent-cli-x --version` and refresh via `agent-cli-x skill`.
+Skill version 0.0.45; if a flag is rejected, compare `agent-cli-x --version` and refresh via `agent-cli-x skill`.
 
 ## Choose the peer
 
@@ -47,6 +47,7 @@ agent-cli-x write B proj:notes.md --from ./notes.md
 
 - `ls` (500) and `grep` (200) page via `--offset` from `next_offset`. `find` (200) uses `--max`. No hits returns 1. Locate with `grep -l`, then `read --lines N:M`. Without an end, files share 2000 lines/64KB. Continue with `--lines N:`.
 - Read before editing. Use `--expect-sha` from `read --json` to guard concurrent changes. `--old` must match once unless `--all`. Check `fuzzy` matches. `--edits FILE` applies a JSON array of changes atomically.
+- For owner-approved disposable directories, developer tokens can use `rm B proj:build/venv -r` on the exact configured tree. Keep the operation ID. Stop on denial.
 - Restricted peers need the owner to recover an `op_id`. Otherwise keep it for `agent-cli-x rollback B OP_ID` after write/edit/put/rm or sync push. `rm --permanent` and `purge` only on explicit request.
 
 ## Transfer and sync
