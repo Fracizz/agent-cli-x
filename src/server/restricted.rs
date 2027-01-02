@@ -18,6 +18,7 @@ pub fn authorize(p: &RestrictedProfile, path: &str) -> Result<()> {
         | "/v1/fs/edit" | "/v1/fs/rm" | "/v1/fs/find" | "/v1/fs/grep" | "/v1/fs/sync" => {
             return Ok(())
         }
+        "/v1/action" if p.sandbox => return Ok(()),
         "/v1/fs/put" if p.upload => return Ok(()),
         "/v1/fs/get" if p.download => return Ok(()),
         "/v1/fs/put" | "/v1/fs/get" => "file transfer",
@@ -502,6 +503,8 @@ mod tests {
             "grep -rn --exclude=.env needle web",
             "rg -g '!web/.env' needle .",
             "rg --glob='!web/.env' needle .",
+            "git sparse-checkout set --no-cone '/*' '!*.pem' '!*.key' '!**/.env'",
+            "git sparse-checkout set --no-cone '/*' '!web/.env'",
         ] {
             for shell in [Shell::Sh, Shell::Bash] {
                 assert!(super::command(cmd, None, shell).is_ok(), "{cmd}");
@@ -529,6 +532,13 @@ mod tests {
             "rsync --exclude=web/.env --files-from=web/.env src/ dst/",
             "rg --glob='web/.env' needle .",
             "rg --glob='!web/.env' needle web/.env",
+            "git sparse-checkout set --no-cone 'web/.env'",
+            "git sparse-checkout set --no-cone '/*' '!**/.env' > web/.env",
+            "git sparse-checkout set --no-cone '/*' '!**/.env' && cat web/.env",
+            "git sparse-checkout set --no-cone '/*' '!**/.env' 'web/.env'",
+            "git sparse-checkout set --no-cone '!../.env'",
+            "git sparse-checkout set --no-cone '!**/.env' '!.ssh/private'",
+            "git sparse-checkout set --no-cone '/*' '!**/.env' $(cat web/.env)",
             "grep -f --exclude=web/.env needle",
             "printf '%s' --exclude=web/.env",
             "python3 -c 'print(1)' --exclude=web/.env",
@@ -663,6 +673,9 @@ mod tests {
     fn restricted_keeps_development_and_downstream_queries() {
         for cmd in [
             "cargo test date",
+            "mysql -e 'SELECT gmt_modified, gmt_create FROM build_log ORDER BY gmt_modified DESC LIMIT 100'",
+            "sshctl exec downstream -- 'date'",
+
             "rg 'date' ./src",
             "rg 'Get-Date' scripts",
             "git grep 'new Date('",

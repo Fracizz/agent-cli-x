@@ -2,6 +2,12 @@
 
 Chinese version: [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md). Every release needs an entry in both files; the release workflow combines them into bilingual release notes.
 
+## 0.0.47
+
+- Owners can lock, temporarily grant, or revoke execution, write, upload, download, and network permissions on restricted tokens. `policy` also shows current permissions and audit history and can renew a valid restricted pairing.
+- New named tokens expire after 90 days by default. Authorization codes default to four hours and accept durations from one second through 90 days. Existing permanent tokens keep their lifetime. The Windows pairing dialog supports the new durations.
+- Linux peers can opt into requiring a sandbox for restricted tokens and approve fixed owner-defined actions. A separate opt-in supports sandboxing inside an isolated rootless container.
+
 ## 0.0.46
 
 - Restricted command denials now include the rule, input source, line number and a redacted snippet in the peer audit log. Client errors and permissions are unchanged.

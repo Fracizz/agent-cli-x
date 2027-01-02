@@ -94,9 +94,14 @@ impl Execution {
             .sandboxes
             .get(&p.workspace)
             .ok_or_else(|| AppError::denied("sandbox policy missing"))?;
+        let mut policy = policy.clone();
+        if !ctx.network {
+            policy.network = crate::config::SandboxNetwork::None;
+        }
         Ok(Self::Sandbox(super::sandbox::Sandbox {
             root: root.to_owned(),
-            policy: policy.clone(),
+            policy,
+            read_only: !ctx.writable,
         }))
     }
 
@@ -518,6 +523,11 @@ pub fn run<W: Write>(ctx: &Ctx, body: Value, w: &mut W) {
             return;
         }
     };
+    let mut access = crate::policy::Monitor::new(&ctx.st.home, &ctx.caller, ctx.permit.as_deref());
+    if !access.valid() {
+        let _ = http::write_error(w, &AppError::denied("execution authorization withdrawn"));
+        return;
+    }
     let (mut child, warm): (Child, bool) = match spawn(ctx, &mut p) {
         Ok(c) => c,
         Err(e) => {
@@ -550,6 +560,7 @@ pub fn run<W: Write>(ctx: &Ctx, body: Value, w: &mut W) {
     let mut drain_deadline: Option<Instant> = None;
     let mut timed_out = false;
     let mut client_gone = false;
+    let mut revoked = false;
     let deadline = started + p.timeout;
 
     let head_ok = http::write_head(w, 200, "application/x-ndjson").and_then(|_| w.flush());
@@ -605,6 +616,11 @@ pub fn run<W: Write>(ctx: &Ctx, body: Value, w: &mut W) {
         if exited.is_some() && open == 0 {
             break;
         }
+        if exited.is_none() && !access.valid() {
+            revoked = true;
+            killer.kill(&mut child);
+            break;
+        }
         if exited.is_none() && Instant::now() > deadline {
             timed_out = true;
             killer.kill(&mut child);
@@ -620,7 +636,13 @@ pub fn run<W: Write>(ctx: &Ctx, body: Value, w: &mut W) {
         None => child.wait().ok(),
     };
     let code = status.map(exit_code).unwrap_or(-1);
-    let code = if timed_out { 124 } else { code };
+    let code = if revoked {
+        102
+    } else if timed_out {
+        124
+    } else {
+        code
+    };
     let ms = started.elapsed().as_millis() as u64;
     if !client_gone {
         let tail0 = decoders[0].finish();
@@ -636,7 +658,7 @@ pub fn run<W: Write>(ctx: &Ctx, body: Value, w: &mut W) {
         &ctx.ip, &ctx.caller,
         "exec",
         !timed_out && code == 0,
-        json!({"cmd": ctx.audit_command(&p.cmd), "cwd": p.cwd_display, "shell": p.shell.name(), "code": code, "ms": ms, "timed_out": timed_out, "client_gone": client_gone, "warm": warm, "sandbox": p.execution.sandboxed()}),
+        json!({"cmd": ctx.audit_command(&p.cmd), "cwd": p.cwd_display, "shell": p.shell.name(), "code": code, "ms": ms, "timed_out": timed_out, "client_gone": client_gone,"revoked":revoked, "warm": warm, "sandbox": p.execution.sandboxed()}),
     );
 }
 

@@ -10,7 +10,7 @@
 
 不加 `--workspace` 时，主机的用户主目录会作为工作区 `home`（可读写）提供，授权后即可直接操作。要加目录，在主机上执行 `agent-cli-x workspace add proj /home/me/proj --default`，或由已授权的调用端执行 `agent-cli-x workspace add build-01 proj /home/me/proj --default`。它会保留注释地修改 `config.toml`，按 `serve` 的规则校验并重启 `serve`，不用手改配置；配置了任意工作区后，自动的 `home` 工作区不再提供。工作区名至少 2 个字符；工作区在 Windows 的 `C:` 盘上时加 `--allow rcud` 放开写权限。
 
-临时授权可改用授权码：`agent-cli-x token add guest --code` 默认签发全权限临时令牌，可加 `--restricted` 启用[受限模式](#受限项目令牌)，默认 4 小时有效，`--ttl 8h` 延长到 8 小时；到期后调用返回 101，用 `token rotate guest` 续期；所有授权码都到期且tokens.toml 中没有长期令牌（默认令牌不计）时，`serve` 自动停止（退出码 0）。一次性使用时可跳过 `init`：本机未初始化时 `token add` 会先按默认值自动初始化；本机 `serve` 未运行时会提示先执行 `agent-cli-x serve`。
+临时授权可改用授权码：`agent-cli-x token add guest --code` 默认签发全权限临时令牌，可加 `--restricted` 启用[受限模式](#受限项目令牌)，默认 4 小时有效，`--ttl` 支持 1 秒至 90 天；到期后调用返回 101，用 `token rotate guest` 续期；所有授权码都到期且tokens.toml 中没有长期令牌（默认令牌不计）时，`serve` 自动停止（退出码 0）。一次性使用时可跳过 `init`：本机未初始化时 `token add` 会先按默认值自动初始化；本机 `serve` 未运行时会提示先执行 `agent-cli-x serve`。
 
 如果配对时用了其他名字，把 `build-01` 换成登记的名字。需要再次查看默认令牌的配对命令时，在项目主机运行 `agent-cli-x whoami --pair`。
 
@@ -179,6 +179,12 @@ agent-cli-x peer set B --addr 10.0.0.3:47821
 - 桌面版是内嵌 CLI 的单个 exe，放在哪里都能直接运行。本机没有 CLI 时，它会放一份到 `~/.local/bin` 并加入用户 PATH；已有 CLI 时不会自动替换，由界面提示更新。使用 MyGo 原生绘制，无需 WebView2。
 - 桌面版的操作全部通过 CLI 完成，两者共用 `~/.agent-cli-x`。它自己的偏好保存在其中的 `desktop.json`。
 - 不再使用时：在设置里关闭“登录后自动打开”，从托盘退出，删除 exe 即可。CLI、自启任务和配置会保留，可用 `agent-cli-x autostart disable`、`agent-cli-x stop` 停掉服务。
+
+## 临时权限
+
+新签发的具名令牌最长有效 90 天。普通签发默认 90 天，`--code` 默认 4 小时。存量长期配对和默认管理员凭据保持原期限。管理员在服务端使用 `policy status NAME` 查看权限，用 `policy lock NAME network --reason 工单号` 锁定沙箱网络，再按需使用 `policy grant NAME network --ttl 30m --reason 工单号` 临时放行。提前收回用 `policy revoke NAME network --reason 工单号`，恢复先前的策略。操作记录可用 `policy history NAME` 查看。
+
+可按命令执行、工作区写入、上传、下载、沙箱网络分别控制。普通执行模式的文件接口限制无法约束子进程。管理员需要在 Linux 服务端启用 `require_sandbox = true`，把受限身份迁移到独立沙箱，并把管理凭据存放在工作区之外。受限身份可以按审批调用固定任务。配置方式和限制见[权限与固定任务](reference.md#temporary-permissions)。
 
 ## 受限项目令牌
 

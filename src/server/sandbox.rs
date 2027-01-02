@@ -12,6 +12,8 @@ const BWRAP: &str = "/usr/bin/bwrap";
 #[derive(Serialize, Deserialize)]
 pub(super) struct Sandbox {
     pub root: PathBuf,
+    #[serde(default)]
+    pub read_only: bool,
     pub policy: SandboxPolicy,
 }
 
@@ -92,18 +94,65 @@ impl Sandbox {
                 "--die-with-parent",
                 "--new-session",
                 "--unshare-user",
-                "--disable-userns",
                 "--unshare-pid",
                 "--unshare-ipc",
                 "--unshare-uts",
-                "--hostname",
-                "sandbox",
                 "--cap-drop",
                 "ALL",
                 "--ro-bind",
                 "/usr",
                 "/usr",
             ]);
+        if self.policy.nested_container {
+            // The outer rootless container owns DNS and the hostname. Do not
+            // expose its procfs, devpts, credentials, service state or home.
+            c.args(["--dir", "/proc", "--dir", "/dev"]);
+            for device in [
+                "/dev/null",
+                "/dev/zero",
+                "/dev/full",
+                "/dev/random",
+                "/dev/urandom",
+            ] {
+                c.args(["--dev-bind", device, device]);
+            }
+            for dir in ["/opt/rustup/toolchains", "/opt/cargo/bin", "/opt/uv/bin"] {
+                c.args(["--ro-bind-try", dir, dir]);
+            }
+            // The image can provide one read-only toolchain without rustup
+            // needing /proc/self/exe or an owner home.
+            if Path::new("/usr/share/agent-cli-x/rust/bin").is_dir() {
+                c.args([
+                    "--setenv",
+                    "PATH",
+                    "/usr/share/agent-cli-x/rust/bin:/usr/local/bin:/usr/bin:/bin",
+                    "--setenv",
+                    "LD_LIBRARY_PATH",
+                    "/usr/share/agent-cli-x/rust/lib",
+                    "--setenv",
+                    "RUSTFLAGS",
+                    "-C link-arg=-fuse-ld=bfd",
+                ]);
+            }
+            c.args([
+                "--setenv",
+                "GOROOT",
+                "/usr/local/go",
+                "--setenv",
+                "GOTELEMETRY",
+                "off",
+            ]);
+        } else {
+            c.args([
+                "--disable-userns",
+                "--hostname",
+                "sandbox",
+                "--proc",
+                "/proc",
+                "--dev",
+                "/dev",
+            ]);
+        }
         for d in ["/bin", "/lib", "/lib64", "/sbin"] {
             if Path::new(d).is_dir() {
                 c.args(["--ro-bind", d, d]);
@@ -123,24 +172,38 @@ impl Sandbox {
                 c.arg("--unshare-net");
             }
             SandboxNetwork::Inherit => {
-                c.args(["--ro-bind-try", "/etc/resolv.conf", "/etc/resolv.conf"]);
+                if self.policy.nested_container {
+                    c.args([
+                        "--ro-bind",
+                        "/usr/share/agent-cli-x/resolv.conf",
+                        "/etc/resolv.conf",
+                    ]);
+                } else {
+                    c.args(["--ro-bind-try", "/etc/resolv.conf", "/etc/resolv.conf"]);
+                }
             }
         }
         c.args([
-            "--proc",
-            "/proc",
-            "--dev",
-            "/dev",
             "--tmpfs",
             "/tmp",
             "--tmpfs",
             "/home/dev",
-            "--bind",
+            if self.read_only {
+                "--ro-bind"
+            } else {
+                "--bind"
+            },
         ])
         .arg(&self.root)
-        .args(["/work", "--remount-ro", "/", "--chdir"])
-        .arg(Path::new("/work").join(rel))
-        .args(["--", program, "-c", cmd]);
+        .arg("/work");
+        if self.policy.nested_container {
+            c.args(["--chmod", "0555", "/"]);
+        } else {
+            c.args(["--remount-ro", "/"]);
+        }
+        c.arg("--chdir")
+            .arg(Path::new("/work").join(rel))
+            .args(["--", program, "-c", cmd]);
         let cpu = self.policy.cpu_seconds.map(libc::rlim_t::from);
         let memory = self
             .policy

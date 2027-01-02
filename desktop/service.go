@@ -403,13 +403,13 @@ func inviteArgs(name string, hours int, opts inviteOptions) ([]string, error) {
 	}
 	switch hours {
 	case 0:
-	case 4, 8:
+	case 4, 8, 168, 720, 2160:
 		if !opts.renew {
 			args = append(args, "--code")
 		}
 		args = append(args, "--ttl", fmt.Sprintf("%dh", hours))
 	default:
-		return nil, errf("有效期只能是长期、4 小时或 8 小时")
+		return nil, errf("新授权最长 90 天")
 	}
 	if opts.restricted && !opts.renew {
 		switch opts.preset {

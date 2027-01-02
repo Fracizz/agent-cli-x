@@ -42,7 +42,7 @@ Each host can run the same binary as a client and server. Pairing authorises a c
 | `doctor [--no-peers]` | check config, local service, start at boot, firewall, peers and their versions |
 | `firewall status\|open\|close` | inbound firewall rule for this machine. `serve` checks it once at startup: when the rule is missing it adds it if running as admin/root, otherwise prints one line with the command to run. `open` adds it by hand (Windows: a per-program rule `agent-cli-x`, valid for any port and across restarts and upgrades; asks for UAC in an interactive terminal. Linux: allows the listen port in ufw/firewalld, needs root: `sudo agent-cli-x firewall open --port N`). `close` removes what agent-cli-x added. Set `AGENT_CLI_X_FIREWALL=off` to keep `serve` from touching the firewall |
 | `autostart status\|enable\|disable` | start `serve` at boot (Windows scheduled task, for the current user). `enable` registers or repairs the task and needs one UAC prompt; `--firewall` adds the inbound rule with the same prompt. Without an interactive terminal it prints the command to run instead, unless `--uac` is given. `--hub` manages `hub serve` instead: `enable --hub` also starts it, `disable --hub` stops it. On Linux see [Start at boot](#start-at-boot-recommended) |
-| `token add\|list\|set\|remove\|rotate` | per-caller tokens for this machine (`rotate default` replaces the config token); `add <name> --no-relay` / `set <name> --no-relay\|--allow-relay` stops that caller from hopping to other machines through this one; `add <name> --code [--ttl 8h]` issues an authorization code: a temporary token (full access by default, [restricted](#restricted-project-tokens) with `--restricted`) valid 4h by default (or 8h), rejected with 101 once expired; when every code has expired and no permanent caller token exists (the default token does not count), `serve` stops itself (exit 0); `rotate <name> [--ttl 8h]` renews it |
+| `token add\|list\|set\|remove\|rotate` | per-caller tokens for this machine (`rotate default` replaces the config token); `add <name> --no-relay` / `set <name> --no-relay\|--allow-relay` stops that caller from hopping to other machines through this one; `add <name> --code [--ttl 8h]` issues an authorization code: a temporary token (full access by default, [restricted](#restricted-project-tokens) with `--restricted`) valid 4h by default (1s through 90d), rejected with 101 once expired; when every code has expired and no permanent caller token exists (the default token does not count), `serve` stops itself (exit 0); `rotate <name> [--ttl 8h]` renews it |
 | `peer add\|set\|list\|remove` | manage peers (`~/.agent-cli-x/peers.toml`); `list` shows the cached OS/arch and shell, refreshed by `peer add`, `info`, `upgrade` and `cp`; `set <name> --addr <ip:port>` / `--token <t>` changes a peer's address or token after checking it against the registered fingerprint; peers with no cached OS (registered by an older version) are looked up automatically (an unreachable one is retried at most once a day) |
 | `hub serve\|invite\|join\|relay\|status\|leave` | self-hosted address discovery and optional encrypted relay, see [Hub](#self-hosted-hub) |
 | `info <peer>` | OS, shell, the user `exec` runs as, installed dev tools (git, rg, python, node, cargo, go, docker ...), Windows POSIX tools and Git Bash, workspaces, deny rules; `info @all` is a one-line-per-peer overview. `--json` adds `reverse`: `{"access":true,"token":"<name>"}` when the peer has this machine registered with a token that still works, `{"access":false}` when it has not (`"registered":true`: its token was revoked or expired); absent when the peer is older than 0.0.28 or this machine has no `init` |
@@ -316,6 +316,48 @@ WantedBy=multi-user.target
 ```
 
 With this unit print the join command with `sudo AGENT_CLI_X_HOME=/var/lib/agent-cli-x-hub agent-cli-x hub invite`. Allow the port from your network only, e.g. `sudo ufw allow from 10.0.0.0/8 to any port 47822 proto tcp`.
+
+### Temporary permissions
+
+New named tokens expire after at most 90 days. Plain `token add NAME` defaults to 90 days. Use `--code` for a 4-hour default or add `--ttl 30m`, `--ttl 8h` or `--ttl 90d`. Bare integers mean hours. Existing permanent tokens keep their lifetime. The owner credential in config.toml stays separate. A server with only expiring caller tokens stops when the last one expires.
+
+Run the following commands with the peer owner's CLI and state directory. The normal administrative session or dedicated SSH can do this. Never give administrative credentials to a project shell.
+
+```sh
+agent-cli-x policy status builder --json
+agent-cli-x policy lock builder network --reason "offline builds"
+agent-cli-x policy grant builder network --ttl 20m --reason "dependency refresh"
+agent-cli-x policy revoke builder network --reason "download complete"
+agent-cli-x policy history builder --json
+```
+
+- The scopes are `exec`, `write`, `upload`, `download` and `network`. `lock` disables the scope and clears its grant. `grant` (alias `unlock`) temporarily enables that scope. `revoke` cancels the grant and restores the baseline, including any lock. A temporary grant must fit within the token lifetime. `policy renew NAME --ttl 30d --reason TICKET` changes a valid restricted token's expiry and preserves the pairing. Rotate expired credentials. Explicitly reassigning a preset resets scoped overrides.
+- `status` (alias `explain`) reports the token policy before site and OS limits. The history command reads up to 50 records from the last 90 UTC days of local audit files. The default audit retention is 30 days. Reasons are recorded. Keep secrets out of them.
+- Use `require_sandbox = true` in `[policy]` to reject restricted tokens without an explicit Linux sandbox. Migrate existing tokens with `token set NAME --sandbox --workspace PROJECT --no-relay`. Upgrade the server and issuer first. Preserve a separate administrative path. A sandbox network grant cannot override a workspace with `network = "none"`. A write lock also mounts the sandbox workspace read-only. Ordinary service-user execution cannot enforce filesystem isolation. Transfer settings only control the transfer APIs.
+- For nested rootless containers, `nested_container = true` under `[policy.sandboxes.PROJECT]` opts into a separate bubblewrap layout. It needs a trusted, isolated outer container. It uses an empty /proc, individual device bindings, the outer hostname and a private temporary root. It omits the host sandbox's nested user namespace prohibition. It exposes read-only toolchains under /opt/rustup/toolchains, /opt/cargo/bin and /opt/uv/bin when installed. For inherited networking provision the image's /usr/share/agent-cli-x/resolv.conf. Keep credentials out of /usr, the toolchains and the entire project tree, including Git history. Tools depending on /proc may fail.
+- The server checks each request. Named commands, detached jobs and transfers recheck authorization during progress. Blocking I/O can delay cancellation. Work that already completed or was handed off externally cannot be rolled back by revoking a grant.
+
+#### Owner-defined actions
+
+On a Linux peer requiring sandboxed tokens the owner can create `actions/health.toml` in the private server state. Give the operation a dedicated non-root UID and GID distinct from sandbox identities. Install trusted programs outside all workspaces. Never use a shell that imports project code, an unrestricted SSH key or Docker socket access. A dedicated wrapper can call a narrowly authorized downstream operation. Review the executable and its dependencies whenever deploying changes.
+
+```toml
+uid = 2002
+gid = 2002
+program = "/usr/bin/echo"
+args = ["healthy"]
+```
+
+```sh
+# Owner, on the peer
+agent-cli-x policy approve builder health --ttl 5m --reason "deployment check"
+# Caller, using the peer alias
+agent-cli-x policy run my-peer health
+# Owner
+agent-cli-x policy withdraw builder health --reason "check finished"
+```
+
+The action runs with fixed arguments, no stdin, a clean environment, a 60-second limit and 64 KiB of stdout. Editing the definition invalidates its grant. An action also needs execution and network permission. The caller cannot change the definition through the API.
 
 ### Restricted project tokens
 

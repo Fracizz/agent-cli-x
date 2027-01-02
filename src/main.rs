@@ -13,6 +13,7 @@ mod http;
 mod hub;
 mod netif;
 mod platform;
+mod policy;
 mod server;
 mod tls;
 mod toolchain;

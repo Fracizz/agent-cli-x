@@ -5,7 +5,11 @@ use super::backup::Op;
 use super::workspace::Access;
 use super::Ctx;
 use crate::error::{AppError, Result};
-use crate::{frame, http, util};
+use crate::{
+    frame, http,
+    policy::{Monitor, Scope},
+    util,
+};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -60,6 +64,21 @@ fn set_exec(p: &Path) {
 }
 #[cfg(not(unix))]
 fn set_exec(_p: &Path) {}
+
+fn copy_authorized<R: Read, W: Write>(
+    access: &mut Monitor<'_>,
+    input: &mut R,
+    out: &mut W,
+    mut n: u64,
+) -> Result<()> {
+    while n > 0 {
+        access.check()?;
+        let chunk = n.min(256 * 1024);
+        frame::copy_exact(input, out, chunk)?;
+        n -= chunk;
+    }
+    access.check()
+}
 
 // ---------------- put ----------------
 
@@ -137,7 +156,9 @@ fn put_inner<R: BufRead>(
             ctx.st.cfg.policy.max_transfer_mb
         )));
     }
+    let mut permit = Monitor::transfer(ctx, Scope::Upload);
     let meta = frame::read_header(&mut body)?;
+    permit.check()?;
     let dest = meta["dest"].as_str().unwrap_or_default().to_string();
     let kind = meta["kind"].as_str().unwrap_or_default().to_string();
     let name = single_name(&meta["name"])?;
@@ -169,6 +190,7 @@ fn put_inner<R: BufRead>(
     let (mut files, mut dirs, mut bytes, mut deleted) = (0u64, 0u64, 0u64, 0u64);
     loop {
         let h = frame::read_header(&mut body)?;
+        permit.check()?;
         if h["end"] == true {
             break;
         }
@@ -230,7 +252,7 @@ fn put_inner<R: BufRead>(
                 let tmp = parent.join(format!(".{fname}.agent-cli-x-{}.tmp", util::random_hex(4)));
                 let written = (|| -> Result<()> {
                     let mut f = File::create(&tmp)?;
-                    frame::copy_exact(&mut body, &mut f, n)?;
+                    copy_authorized(&mut permit, &mut body, &mut f, n)?;
                     f.sync_all()?;
                     Ok(())
                 })();
@@ -666,10 +688,14 @@ pub fn get<W: Write>(ctx: &Ctx, body: Value, w: &mut W) {
         return;
     }
     let max = ctx.st.cfg.policy.max_transfer_mb * 1024 * 1024;
+    let mut streaming_file = false;
     let res = (|| -> Result<(u64, u64)> {
+        let mut permit = Monitor::transfer(ctx, Scope::Download);
+        permit.check()?;
         frame::write_header(w, &json!({"kind": kind, "name": name}))?;
         let (mut files, mut bytes) = (0u64, 0u64);
         for e in &entries {
+            permit.check()?;
             if e.dir {
                 frame::write_header(w, &json!({"p": e.rel, "k": "d"}))?;
                 continue;
@@ -687,7 +713,9 @@ pub fn get<W: Write>(ctx: &Ctx, body: Value, w: &mut W) {
                 )));
             }
             frame::write_header(w, &json!({"p": e.rel, "k": "f", "n": n, "x": is_exec(&m)}))?;
-            frame::copy_exact(&mut f, w, n)?;
+            streaming_file = true;
+            copy_authorized(&mut permit, &mut f, w, n)?;
+            streaming_file = false;
             files += 1;
         }
         frame::write_header(w, &json!({"end": true, "files": files, "bytes": bytes}))?;
@@ -703,7 +731,10 @@ pub fn get<W: Write>(ctx: &Ctx, body: Value, w: &mut W) {
             json!({"files": files, "bytes": bytes, "name": name}),
         ),
         Err(e) => {
-            let _ = frame::write_header(w, &http::error_json(&e));
+            // A receiver still reading file bytes would treat an error header as payload.
+            if !streaming_file {
+                let _ = frame::write_header(w, &http::error_json(&e));
+            }
             ctx.st.audit.log(
                 &ctx.ip,
                 &ctx.caller,

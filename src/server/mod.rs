@@ -1,5 +1,6 @@
 //! 服务端：TLS 监听，每个连接一个线程、一个请求。
 
+pub(crate) mod actions;
 mod admin;
 pub mod audit;
 mod auth;
@@ -89,6 +90,9 @@ pub struct Ctx {
     pub ws: Arc<Workspaces>,
     pub restricted: Option<config::RestrictedProfile>,
     job_owner: Option<String>,
+    pub(crate) permit: Option<String>,
+    writable: bool,
+    network: bool,
     // One context per request. Diagnostics never enter the response error.
     diagnostic: std::sync::OnceLock<restricted::Diagnostic>,
     pub ip: String,
@@ -497,6 +501,14 @@ fn handle_conn(st: Arc<State>, tcp: TcpStream, relay_source: Option<String>) {
         let ws = if let Some(profile) = &caller.restricted {
             let check = restricted::authorize(profile, &req.path)
                 .and_then(|_| {
+                    if !caller.api_allowed {
+                        return Err(AppError::denied("operation locked by owner"));
+                    }
+                    if st.cfg.policy.require_sandbox && !profile.sandbox {
+                        return Err(AppError::denied(
+                            "this peer requires a sandbox for restricted tokens",
+                        ));
+                    }
                     if profile.preset == config::RestrictionPreset::Developer && st.ws.is_auto() {
                         return Err(AppError::denied("developer workspace unavailable"));
                     }
@@ -529,6 +541,13 @@ fn handle_conn(st: Arc<State>, tcp: TcpStream, relay_source: Option<String>) {
         };
         if !is_streaming_upload(&req.path) {
             req.body = http::read_body(&mut conn, req.content_length, max_body)?;
+            // A caller may have waited between sending headers and the body.
+            if !matches!(authorize(&st,&req),auth::Check::Ok(ref current)
+                if current.name==caller.name && current.permit==caller.permit && current.api_allowed
+                && current.restricted.as_ref().map(|p|(p.download,p.upload))==caller.restricted.as_ref().map(|p|(p.download,p.upload)))
+            {
+                return Err(AppError::denied("authorization changed during request"));
+            }
         }
         Ok((req, caller, ws))
     })();
@@ -555,6 +574,9 @@ fn handle_conn(st: Arc<State>, tcp: TcpStream, relay_source: Option<String>) {
                 ws,
                 restricted: caller.restricted,
                 job_owner: caller.job_owner,
+                permit: caller.permit,
+                writable: caller.writable,
+                network: caller.network,
                 diagnostic: Default::default(),
                 local_port,
                 same_host,
@@ -603,7 +625,7 @@ fn authorize(st: &State, req: &http::Request) -> auth::Check {
         .header("authorization")
         .and_then(|v| v.strip_prefix("Bearer "))
         .unwrap_or("");
-    st.auth.check(got)
+    st.auth.check(got, &req.path)
 }
 
 fn dispatch(ctx: Ctx, req: http::Request, conn: &mut Conn) {
@@ -632,6 +654,7 @@ fn dispatch(ctx: Ctx, req: http::Request, conn: &mut Conn) {
         }
     };
     let result = match req.path.as_str() {
+        "/v1/action" => actions::run(&ctx, body),
         "/v1/info" => Ok(info(&ctx, &body)),
         "/v1/fetch" => {
             netproxy::fetch(&ctx, body, w);
@@ -729,7 +752,8 @@ fn info(ctx: &Ctx, body: &Value) -> Value {
             "restricted": true, "version": http::VERSION,
             "preset": p.preset, "read_project_env": p.read_project_env,
             "sandbox": p.sandbox,
-            "sandbox_network": ctx.st.cfg.policy.sandboxes.get(&p.workspace).filter(|_| p.sandbox).map(|s| &s.network),
+            "sandbox_network": ctx.st.cfg.policy.sandboxes.get(&p.workspace).filter(|_| p.sandbox).map(|s| if ctx.network {&s.network}else{&config::SandboxNetwork::None}),
+            "write":ctx.writable,
             "os": std::env::consts::OS, "arch": std::env::consts::ARCH,
             "shell": platform::default_shell().name(),
             "features": ["exec_stdin", "put_stream", "sync"],

@@ -79,6 +79,9 @@ pub struct Policy {
     /// UTC calendar days including today. Zero disables audit pruning.
     #[serde(default = "d_audit_days")]
     pub audit_retention_days: u32,
+    /// Reject service-user execution for all restricted tokens on this peer.
+    #[serde(default)]
+    pub require_sandbox: bool,
     /// Optional named presets for restricted project tokens.
     #[serde(default)]
     pub profiles: BTreeMap<String, ProfileConfig>,
@@ -149,6 +152,7 @@ impl Default for Policy {
     fn default() -> Self {
         Self {
             audit_retention_days: d_audit_days(),
+            require_sandbox: false,
             profiles: BTreeMap::new(),
             sandboxes: BTreeMap::new(),
             desktop_capture: false,
@@ -1045,6 +1049,9 @@ pub enum SandboxNetwork {
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct SandboxPolicy {
+    /// Nested rootless container without permission to mount procfs or devpts.
+    #[serde(default)]
+    pub nested_container: bool,
     pub uid: u32,
     pub gid: u32,
     pub network: SandboxNetwork,
@@ -1072,6 +1079,10 @@ impl SandboxPolicy {
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct TokenEntry {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub actions: BTreeMap<String, crate::policy::Lease>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub scopes: BTreeMap<crate::policy::Scope, crate::policy::Override>,
     pub sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restricted: Option<RestrictedProfile>,
@@ -1093,9 +1104,6 @@ impl TokenEntry {
     }
 }
 
-/// 授权码允许的有效期（小时）：默认 4，可选 8。
-pub const CODE_TTL_HOURS: [u64; 2] = [4, 8];
-
 /// exec 子进程中的标记环境变量：值为被禁止借道的调用方名称。
 /// 客户端检测到它时只允许不联网、不涉及凭据的命令。
 pub const NO_RELAY_ENV: &str = "AGENT_CLI_X_NO_RELAY";
@@ -1112,6 +1120,13 @@ pub fn load_tokens(home: &Path) -> Result<Tokens> {
                 .map_err(|e| AppError::config(format!("failed to parse {}: {e}", p.display())))?;
             for entry in tokens.tokens.values_mut() {
                 if let Some(profile) = &entry.restricted {
+                    if !entry.scopes.is_empty() || !entry.actions.is_empty() {
+                        entry.sha256 = entry
+                            .sha256
+                            .strip_prefix("managed:")
+                            .ok_or_else(|| AppError::config("invalid policy marker"))?
+                            .to_owned();
+                    }
                     entry.sha256 = entry
                         .sha256
                         .strip_prefix(profile.marker())
@@ -1135,6 +1150,9 @@ pub fn save_tokens(home: &Path, tokens: &Tokens) -> Result<()> {
     for entry in disk.tokens.values_mut() {
         if let Some(profile) = &entry.restricted {
             entry.sha256.insert_str(0, profile.marker());
+            if !entry.scopes.is_empty() || !entry.actions.is_empty() {
+                entry.sha256.insert_str(0, "managed:");
+            }
         }
     }
     let body = toml::to_string(&disk).map_err(|e| AppError::internal(e.to_string()))?;

@@ -349,13 +349,11 @@ func (s *nativeApp) inviteDialog(who string, renewal *tokenInfo) {
 	options := inviteOptions{renew: renewal != nil}
 	permanent := renewal != nil && renewal.Expires == ""
 	period := 0
-	periods := []string{T("4 小时"), T("8 小时")}
+	periods := []string{T("4 小时"), T("8 小时"), T("7 天"), T("30 天"), T("90 天")}
 	if renewal != nil {
 		heading, action, kind = T("重新邀请 %s", pairInviteName(*renewal)), T("生成新邀请"), "destroy"
 		name, noRelay = renewal.Name, renewal.NoRelay
 		options.restricted = renewal.Restricted != nil
-	} else {
-		periods = append(periods, T("长期"))
 	}
 	s.dialog(heading, func(c *ui.Context) {
 		if renewal != nil {
@@ -367,12 +365,12 @@ func (s *nativeApp) inviteDialog(who string, renewal *tokenInfo) {
 		if !permanent {
 			ui.Segmented(c.Key("invite-period"), &period, periods...).Label(T("有效期")).Disabled(s.busy)
 		}
-		hours := []int{4, 8, 0}[period]
+		hours := []int{4, 8, 168, 720, 2160}[period]
 		if permanent {
 			hours = 0
 		}
 		if hours == 0 {
-			muted(c, T("一直有效，可随时在“访问权限”中撤销。"))
+			muted(c, T("长期")+" · "+T("一直有效，可随时在“访问权限”中撤销。"))
 		} else {
 			muted(c, T("到期自动失效。如果没有其他长期访问者，本机服务届时也会一起停止。"))
 		}
@@ -727,6 +725,9 @@ func (s *nativeApp) accessVisitor(c *ui.Context, t tokenInfo) {
 				row(c, func() { badge(c, remaining, false) })
 			}
 		})
+		if t.Restricted != nil && !t.Expired {
+			s.btn(c, "token-policy-"+t.Name, T("分项授权"), "quiet", func() { s.policyDialog(t) })
+		}
 		s.btn(c, "token-rotate-"+t.Name, T("重新邀请"), "quiet", func() { s.inviteDialog(t.Name, &t) })
 		s.btn(c, "token-revoke-"+t.Name, T("撤销访问"), "danger", func() {
 			s.confirm(T("撤销 %s 的访问？", name), T("对方将立即无法访问本机，需要重新邀请才能恢复。"), T("撤销访问"), true, func() {
@@ -761,6 +762,37 @@ func (s *nativeApp) pickAccessFolder(folders map[string]any) {
 			s.run(func() error { return s.d.AddFolder(s.ctx, f) }, func() {
 				s.reload()
 				s.toast(T("已开放 %s", f.Name))
+			})
+		})
+	})
+}
+
+func (s *nativeApp) policyDialog(t tokenInfo) {
+	scope, mode := 0, 0
+	reason, ttl := "", "30m"
+	s.dialog(T("分项授权"), func(c *ui.Context) {
+		body(c, pairInviteName(t))
+		muted(c, T("只改变选定接口。允许执行命令时，程序仍可自行读写工作区。"))
+		ui.Segmented(c.Key("policy-scope"), &scope, T("执行命令"), T("文件写入"), T("上传"), T("下载"), T("沙箱网络")).Label(T("权限")).Disabled(s.busy)
+		ui.Segmented(c.Key("policy-mode"), &mode, T("临时允许"), T("撤销临时授权"), T("锁定")).Label(T("操作")).Disabled(s.busy)
+		if mode == 0 {
+			s.field(c, "policy-duration", T("有效期"), T("例如 30m、4h 或 90d"), &ttl, false)
+		}
+		s.field(c, "policy-reason", T("授权原因"), T("填写工单号或原因"), &reason, false)
+		row(c, func() {
+			spacer(c)
+			s.btn(c, "policy-cancel", T("取消"), "quiet", s.closeDialog)
+			s.btn(c, "policy-save", T("应用权限"), "primary", func() {
+				args := []string{"policy", []string{"grant", "revoke", "lock"}[mode], t.Name, []string{"exec", "write", "upload", "download", "network"}[scope], "--reason", strings.TrimSpace(reason)}
+				if mode == 0 {
+					args = append(args, "--ttl", strings.TrimSpace(ttl))
+				}
+				s.run(func() error {
+					var result any
+					s.d.change.Lock()
+					defer s.d.change.Unlock()
+					return s.d.cli.query(s.ctx, &result, args...)
+				}, func() { s.closeDialog(); s.loadAccess(); s.toast(T("权限已更新")) })
 			})
 		})
 	})

@@ -96,6 +96,20 @@ pub(super) fn check_command(s: &str, shell: Shell) -> Check<()> {
     if !matches!(shell, Shell::Sh | Shell::Bash) || !s.contains(".env") {
         return check(s);
     }
+    // In non-cone mode a single-quoted negative pattern excludes a path.
+    // Match the entire argument list so a redirect, substitution or later
+    // positive pattern still receives the normal path checks.
+    static SPARSE_EXCLUSIONS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"^git[ \t]+sparse-checkout[ \t]+set[ \t]+--no-cone",
+            r"(?:[ \t]+'/\*')?",
+            r"(?:[ \t]+'!(?:\*\.[a-zA-Z0-9]+|(?:(?:[a-zA-Z0-9_][a-zA-Z0-9_.-]*|\*\*)/)*\.env)')+[ \t]*$",
+        ))
+        .unwrap()
+    });
+    if SPARSE_EXCLUSIONS.is_match(s) {
+        return Ok(());
+    }
     static TAR: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
             r"^-(?:[cvzjJ]+|(?:[cvzjJ]*f|C)[ \t]+(?:-|[a-zA-Z0-9_./][a-zA-Z0-9_./-]*))(?:[ \t]+|$)",

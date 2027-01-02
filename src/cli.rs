@@ -46,7 +46,7 @@ Common commands:
   Network     fetch  proxy  forward
 
 Administration:
-  Setup       init  whoami  fingerprint  token  workspace  hub
+  Setup       init  whoami  fingerprint  token  policy  workspace  hub
   Service     serve  stop  restart  autostart  firewall  set-port
   Maintain    upgrade  self-update  purge
   Other       desktop  skill  help
@@ -149,6 +149,9 @@ enum Cmd {
     /// Manage tokens for access to this machine (issued per caller, individually revocable)
     #[command(subcommand)]
     Token(TokenCmd),
+    /// Manage scoped, time-limited permissions on this machine (owner only)
+    #[command(subcommand)]
+    Policy(crate::policy::Command),
     /// Manage this machine's workspaces: edits config.toml safely and restarts the local serve
     #[command(subcommand)]
     Workspace(WorkspaceCmd),
@@ -803,6 +806,11 @@ impl RestrictionArgs {
                 profile.workspace
             )));
         }
+        if cfg.policy.require_sandbox && !profile.sandbox {
+            return Err(AppError::denied(
+                "this peer requires --sandbox and an isolated workspace",
+            ));
+        }
         if profile.sandbox {
             server::sandbox::check(cfg, &ws, home, &profile.workspace)?;
         }
@@ -812,7 +820,7 @@ impl RestrictionArgs {
 
 #[derive(Subcommand)]
 enum TokenCmd {
-    /// Issue a token for a caller and print the `peer add` command it needs
+    /// Issue a named token (90 days by default) and print the caller's pairing command
     Add {
         name: String,
         /// No relay: this caller's exec on this machine can't use agent-cli-x to reach other nodes or manage credentials
@@ -823,8 +831,8 @@ enum TokenCmd {
         /// Authorization code: temporary token that expires after --ttl (default 4h)
         #[arg(long)]
         code: bool,
-        /// Authorization code lifetime: 4h (default) or 8h
-        #[arg(long, requires = "code", value_parser = parse_code_ttl)]
+        /// Authorization code lifetime: 4h by default, up to 90d (s/m/h/d)
+        #[arg(long, requires = "code", value_parser = crate::policy::duration)]
         ttl: Option<u64>,
     },
     /// Change restrictions of an issued token (token unchanged)
@@ -849,8 +857,8 @@ enum TokenCmd {
     /// Rotate a token (name `default` rotates the default token in config.toml); an authorization code is renewed for --ttl
     Rotate {
         name: String,
-        /// Authorization code lifetime after renewal: 4h (default) or 8h
-        #[arg(long, value_parser = parse_code_ttl)]
+        /// Authorization code lifetime after renewal: 4h by default, up to 90d (s/m/h/d)
+        #[arg(long, value_parser = crate::policy::duration)]
         ttl: Option<u64>,
     },
 }
@@ -1109,6 +1117,7 @@ pub fn run() -> Result<i32> {
         Cmd::Firewall(f) => firewall(f, json),
         Cmd::Autostart(a) => autostart_command(a, json),
         Cmd::Token(t) => token(t, json),
+        Cmd::Policy(p) => crate::policy::run(p, json),
         Cmd::Workspace(w) => workspace(w, json),
         Cmd::Upgrade {
             peer,
@@ -1905,15 +1914,6 @@ fn whoami(pair: bool, json: bool) -> Result<i32> {
     Ok(0)
 }
 
-/// 授权码有效期：只接受 4h / 8h（也接受不带单位的 4 / 8），返回小时数。
-fn parse_code_ttl(s: &str) -> std::result::Result<u64, String> {
-    let n = s.trim().trim_end_matches(['h', 'H']);
-    match n.parse::<u64>() {
-        Ok(h) if config::CODE_TTL_HOURS.contains(&h) => Ok(h),
-        _ => Err("must be 4h or 8h".into()),
-    }
-}
-
 fn need_admin(what: &str, manual: String) -> AppError {
     AppError::new(
         "elevation_required",
@@ -2261,6 +2261,7 @@ fn token(cmd: TokenCmd, json: bool) -> Result<i32> {
     }
     let cfg = config::load_config(&home)?;
     let fp = tls::local_fingerprint(&home)?;
+    let _lock = crate::policy::writer(&home)?;
     let mut tokens = config::load_tokens(&home)?;
     let issued = |name: &str,
                   tok: &str,
@@ -2317,8 +2318,7 @@ fn token(cmd: TokenCmd, json: bool) -> Result<i32> {
             }
         }
     };
-    let code_expiry =
-        |hours: Option<u64>| util::unix_now() + hours.unwrap_or(config::CODE_TTL_HOURS[0]) * 3600;
+    let code_expiry = |seconds: Option<u64>| util::unix_now() + seconds.unwrap_or(4 * 3600);
     match cmd {
         TokenCmd::Add {
             name,
@@ -2334,14 +2334,22 @@ fn token(cmd: TokenCmd, json: bool) -> Result<i32> {
                 )));
             }
             let tok = util::random_hex(24);
+            let restricted = access.resolve(&cfg, &home)?;
+            let expires = Some(code_expiry(if code {
+                ttl
+            } else {
+                Some(crate::policy::MAX_SECONDS)
+            }));
             tokens.tokens.insert(
                 name.clone(),
                 TokenEntry {
                     sha256: util::sha256_hex(tok.as_bytes()),
                     created: util::now_iso(),
                     no_relay,
-                    restricted: access.resolve(&cfg, &home)?,
-                    expires: code.then(|| code_expiry(ttl)),
+                    restricted,
+                    expires,
+                    scopes: Default::default(),
+                    actions: Default::default(),
                 },
             );
             config::save_tokens(&home, &tokens)?;
@@ -2376,7 +2384,17 @@ fn token(cmd: TokenCmd, json: bool) -> Result<i32> {
             }
             let profile = access.resolve(&cfg, &home)?;
             let changed = unrestricted || profile.is_some();
+            if unrestricted && cfg.policy.require_sandbox && e.restricted.is_some() {
+                return Err(AppError::denied(
+                    "keep administrator credentials separate on this peer; use policy grant for temporary access",
+                ));
+            }
             if changed {
+                if profile.is_some() && e.restricted.is_none() && e.expires.is_none() {
+                    e.expires = Some(code_expiry(Some(crate::policy::MAX_SECONDS)));
+                }
+                e.scopes.clear();
+                e.actions.clear();
                 e.restricted = profile;
             }
             config::save_tokens(&home, &tokens)?;
@@ -2420,6 +2438,10 @@ fn token(cmd: TokenCmd, json: bool) -> Result<i32> {
                     return Err(AppError::bad_request(format!(
                         "`{name}` is a permanent token; --ttl only applies to authorization codes"
                     )));
+                }
+                e.actions.clear();
+                for scope in e.scopes.values_mut() {
+                    scope.until = None;
                 }
                 e.sha256 = util::sha256_hex(tok.as_bytes());
                 e.created = util::now_iso();

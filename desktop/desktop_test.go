@@ -186,6 +186,7 @@ func TestInviteArgs(t *testing.T) {
 		{"a", 4, false, "token add a --code --ttl 4h --no-relay"},
 		{"a", 0, true, "token rotate a"},
 		{"a", 8, true, "token rotate a --ttl 8h"},
+		{"a", 2160, false, "token add a --code --ttl 2160h --no-relay"}, {"a", 2161, false, ""},
 		{"", 4, true, ""},
 		{"default", 0, true, ""}, {"a", 1, true, ""}, {"--help", 4, true, ""},
 	} {

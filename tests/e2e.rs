@@ -1514,6 +1514,18 @@ fn tokens_multi_peer_doctor() {
     assert!(o.status.success(), "{}", text(&o));
     let v = json_of(&o);
     let tok = v["token"].as_str().unwrap().to_string();
+    assert!(v["expires"].is_string());
+    // Simulate a legacy permanent pairing; keep it valid across code expiry.
+    let legacy = s.join("tokens.toml");
+    let data = fs::read_to_string(&legacy).unwrap();
+    fs::write(
+        &legacy,
+        data.lines()
+            .filter(|l| !l.starts_with("expires"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .unwrap();
     // serve 在运行、已 init：不带提示字段
     assert!(v["serve"].is_null() && v["initialized"].is_null(), "{v}");
     assert_eq!(
@@ -1583,8 +1595,8 @@ fn tokens_multi_peer_doctor() {
         text(&o)
     );
 
-    // 授权码：默认 4h、可选 8h，其他时长拒绝；到期后返回 101 并给出续期命令
-    assert!(!run(s, &["token", "add", "tmp", "--code", "--ttl", "2h"])
+    // Reject lifetimes over 90 days and require --code for explicit TTLs.
+    assert!(!run(s, &["token", "add", "tmp", "--code", "--ttl", "91d"])
         .status
         .success());
     assert!(!run(s, &["token", "add", "tmp", "--ttl", "8h"])
@@ -4285,6 +4297,79 @@ fn restricted_project_token() {
         assert!(o.status.success(), "{}", text(&o));
     };
     pair(&issued);
+    assert!(!run(
+        s,
+        &[
+            "policy",
+            "lock",
+            "guest",
+            "network",
+            "--reason",
+            "test policy"
+        ]
+    )
+    .status
+    .success());
+    let policy = |args: &[&str]| {
+        let mut cmd = vec!["policy"];
+        cmd.extend_from_slice(args);
+        cmd.push("--json");
+        json_of(&ok(s, &cmd))
+    };
+    assert_eq!(policy(&["status", "guest"])["effective"]["download"], false);
+    assert_eq!(
+        policy(&[
+            "grant",
+            "guest",
+            "download",
+            "--ttl",
+            "2m",
+            "--reason",
+            "ticket one"
+        ])["effective"]["download"],
+        true
+    );
+    assert_eq!(
+        json_of(&ok(c, &["info", "guest", "--json"]))["download"],
+        true
+    );
+    policy(&["revoke", "guest", "download", "--reason", "done"]);
+    assert_eq!(
+        json_of(&ok(c, &["info", "guest", "--json"]))["download"],
+        false
+    );
+    policy(&["lock", "guest", "exec", "--reason", "maintenance"]);
+    deny(&["exec", "guest", "echo denied"]);
+    policy(&[
+        "unlock",
+        "guest",
+        "exec",
+        "--ttl",
+        "2m",
+        "--reason",
+        "temporary check",
+    ]);
+    ok(c, &["exec", "guest", "echo allowed"]);
+    policy(&["revoke", "guest", "exec", "--reason", "check done"]);
+    deny(&["exec", "guest", "echo denied"]);
+    assert!(
+        policy(&["history", "guest"])["events"]
+            .as_array()
+            .unwrap()
+            .len()
+            >= 5
+    );
+    ok(
+        s,
+        &[
+            "token",
+            "set",
+            "guest",
+            "--restricted",
+            "--workspace",
+            "proj",
+        ],
+    );
     let cached = || json_of(&ok(c, &["peer", "list", "guest", "--json"]))[0].clone();
     assert_eq!(cached()["restricted"], true);
     assert_eq!(cached()["default_workspace"], "proj");
@@ -5060,4 +5145,63 @@ print('workflow-ok')"#,
         assert!(!logs.status.success(), "{}", text(&logs));
     }
     assert!(!env.ws.join("unexpected-fallback").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires Linux root and bubblewrap"]
+fn sandbox_owner_actions() {
+    let env=setup_options(false,&[("[policy]","[policy.sandboxes.proj]\nuid=61004\ngid=61004\nnetwork='inherit'\n[policy]\nrequire_sandbox=true")]);
+    let (s, c) = (&env.server_home, &env.client_home);
+    pair_project(&env, "--sandbox");
+    let dir = s.join("actions");
+    fs::create_dir(&dir).unwrap();
+    let f = dir.join("plan.toml");
+    let spec = "program='/usr/bin/echo'\nargs=['approved']\nuid=61007\ngid=61007\n";
+    fs::write(&f, spec).unwrap();
+    let invoke = || run(c, &["policy", "run", "worker", "plan"]);
+    let grant = || {
+        run(
+            s,
+            &[
+                "policy",
+                "approve",
+                "worker",
+                "plan",
+                "--ttl",
+                "1m",
+                "--reason",
+                "test case",
+            ],
+        )
+    };
+    assert_eq!(invoke().status.code(), Some(102));
+    assert_eq!(
+        run(s, &["token", "set", "worker", "--unrestricted"])
+            .status
+            .code(),
+        Some(102)
+    );
+    let approval = grant();
+    assert!(approval.status.success(), "{}", text(&approval));
+    assert_eq!(String::from_utf8_lossy(&invoke().stdout).trim(), "approved");
+    fs::write(&f, spec.replace("approved", "changed")).unwrap();
+    assert_eq!(invoke().status.code(), Some(102));
+    fs::write(&f, spec.replace("61007", "61004")).unwrap();
+    assert_eq!(grant().status.code(), Some(102));
+    fs::write(&f, spec).unwrap();
+    assert!(run(
+        s,
+        &[
+            "policy",
+            "withdraw",
+            "worker",
+            "plan",
+            "--reason",
+            "test complete"
+        ]
+    )
+    .status
+    .success());
+    assert_eq!(invoke().status.code(), Some(102));
 }

@@ -44,6 +44,10 @@ pub struct Caller {
     pub no_relay: bool,
     pub restricted: Option<config::RestrictedProfile>,
     pub job_owner: Option<String>,
+    pub permit: Option<String>,
+    pub api_allowed: bool,
+    pub writable: bool,
+    pub network: bool,
 }
 
 fn mtime(p: &Path) -> Option<SystemTime> {
@@ -132,7 +136,7 @@ impl Auth {
     }
 
     /// 校验 token，成功时返回调用方；授权码到期返回 `Expired(名称)`。
-    pub fn check(&self, got: &str) -> Check {
+    pub fn check(&self, got: &str, path: &str) -> Check {
         if got.is_empty() {
             return Check::Invalid;
         }
@@ -145,6 +149,10 @@ impl Auth {
                 no_relay: false,
                 restricted: None,
                 job_owner: None,
+                permit: None,
+                api_allowed: true,
+                writable: true,
+                network: true,
             });
         }
         let h = util::sha256_hex(got.as_bytes());
@@ -161,7 +169,16 @@ impl Auth {
                     who = Some(Caller {
                         name: name.clone(),
                         no_relay: token.no_relay,
-                        restricted: token.restricted.clone(),
+                        api_allowed: token.permits(path, now),
+                        permit: Some(crate::policy::permit(token, now)),
+                        writable: token.enabled(crate::policy::Scope::Write, now),
+                        network: token.enabled(crate::policy::Scope::Network, now),
+                        restricted: token.restricted.clone().map(|mut p| {
+                            p.upload = token.enabled(crate::policy::Scope::Upload, now)
+                                && token.enabled(crate::policy::Scope::Write, now);
+                            p.download = token.enabled(crate::policy::Scope::Download, now);
+                            p
+                        }),
                         job_owner: token.restricted.as_ref().map(|p| {
                             // Keep logs separate across changes to execution and secret access.
                             let scope = if p.sandbox {

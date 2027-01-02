@@ -162,6 +162,7 @@ pub fn start(ctx: &Ctx, body: Value) -> Result<Value> {
             "home": ctx.st.home.to_string_lossy(),
             "ip": ctx.ip,
             "caller": ctx.caller,
+            "permit":ctx.permit,
         });
         util::atomic_write(
             &dir.join(SPEC),
@@ -270,6 +271,8 @@ struct Spec {
     ip: String,
     #[serde(default)]
     caller: String,
+    #[serde(default)]
+    permit: Option<String>,
 }
 
 /// 执行进程入口（`agent-cli-x job-run <目录>`）：运行到任务结束，结果写入 meta.json。
@@ -295,6 +298,10 @@ pub fn run(dir: &Path) -> Result<i32> {
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .ok_or_else(|| fail("invalid spec.json".into()))?;
+    let mut access = crate::policy::Monitor::new(&spec.home, &spec.caller, spec.permit.as_deref());
+    if !access.valid() {
+        return Err(fail("execution authorization withdrawn".into()));
+    }
     let name = if spec.execution.sandboxed() {
         spec.shell
             .strip_prefix("sandbox:")
@@ -394,7 +401,7 @@ pub fn run(dir: &Path) -> Result<i32> {
             break;
         }
         if exited.is_none() {
-            if kill_flag.exists() {
+            if kill_flag.exists() || !access.valid() {
                 outcome = "killed";
                 killer.kill(&mut child);
                 break;
