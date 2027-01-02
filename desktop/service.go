@@ -435,8 +435,13 @@ func inviteArgs(name string, hours int, opts inviteOptions) ([]string, error) {
 			args = append(args, "--workspace", ws)
 		}
 	}
-	if opts.noRelay && !opts.renew {
-		args = append(args, "--no-relay")
+	if !opts.renew {
+		if opts.noRelay {
+			args = append(args, "--no-relay")
+		} else if opts.restricted {
+			// The CLI bars restricted callers from relaying by default.
+			args = append(args, "--allow-relay")
+		}
 	}
 	return args, nil
 }

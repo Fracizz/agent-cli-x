@@ -160,7 +160,7 @@ func TestInviteRestrictionChoices(t *testing.T) {
 func TestInviteArgs(t *testing.T) {
 	opts := inviteOptions{restricted: true, workspace: "proj"}
 	args, err := inviteArgs("guest", 4, opts)
-	if err != nil || strings.Join(args, " ") != "token add guest --code --ttl 4h --restricted --workspace proj" {
+	if err != nil || strings.Join(args, " ") != "token add guest --code --ttl 4h --restricted --workspace proj --allow-relay" {
 		t.Fatalf("restricted invitation: %v %v", args, err)
 	}
 	opts.renew = true

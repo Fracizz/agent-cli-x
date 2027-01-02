@@ -4614,6 +4614,68 @@ fn pair_project(env: &Env, mode: &str) {
     assert!(pair.status.success(), "{}", text(&pair));
 }
 
+/// Restricting a caller bars relaying unless the owner allows it. Later edits
+/// keep the owner's choice.
+#[test]
+fn restricted_tokens_bar_relay_by_default() {
+    let env = setup();
+    let s = &env.server_home;
+    let token = |args: &[&str]| {
+        let mut cmd = vec!["token"];
+        cmd.extend_from_slice(args);
+        cmd.push("--json");
+        let o = run(s, &cmd);
+        assert!(o.status.success(), "{args:?}: {}", text(&o));
+        json_of(&o)
+    };
+    assert_eq!(token(&["add", "a", "--restricted"])["no_relay"], true);
+    assert_eq!(
+        token(&["add", "b", "--preset", "strict", "--allow-relay"])["no_relay"],
+        false
+    );
+    assert_eq!(
+        token(&["set", "b", "--preset", "developer"])["no_relay"],
+        false
+    );
+    assert_eq!(token(&["rotate", "b"])["no_relay"], false);
+    token(&["add", "c"]);
+    assert_eq!(token(&["set", "c", "--unrestricted"])["no_relay"], false);
+    assert_eq!(token(&["set", "c", "--restricted"])["no_relay"], true);
+    assert_eq!(token(&["set", "c", "--unrestricted"])["no_relay"], true);
+    assert_eq!(
+        token(&["set", "c", "--restricted", "--allow-relay"])["no_relay"],
+        false
+    );
+    let both = ["token", "add", "d", "--no-relay", "--allow-relay"];
+    assert!(!run(s, &both).status.success());
+
+    let issued = token(&["rotate", "a"]);
+    let c = &env.client_home;
+    let paired = run(
+        c,
+        &[
+            "peer",
+            "add",
+            "a",
+            &env.listen,
+            "--token",
+            issued["token"].as_str().unwrap(),
+            "--fingerprint",
+            &env.fp,
+        ],
+    );
+    assert!(paired.status.success(), "{}", text(&paired));
+    let info = json_of(&run(c, &["info", "a", "--json"]));
+    assert_eq!(info["caller_no_relay"], true);
+    let marker = if cfg!(windows) {
+        "echo \"relay=$env:AGENT_CLI_X_NO_RELAY\""
+    } else {
+        "echo \"relay=$AGENT_CLI_X_NO_RELAY\""
+    };
+    let o = run(c, &["exec", "a", marker]);
+    assert!(text(&o).contains("relay=restricted"), "{}", text(&o));
+}
+
 #[cfg(target_os = "linux")]
 fn check_project_jobs(env: &Env, cmd: &str) {
     let c = &env.client_home;

@@ -2,6 +2,10 @@
 
 Chinese version: [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md). Every release needs an entry in both files; the release workflow combines them into bilingual release notes.
 
+## 0.0.48
+
+- New restricted tokens can no longer use this machine's saved peers by default. Pass `--allow-relay` to `token add` or `token set` if a restricted caller needs them. Existing restricted tokens keep their setting. Check them with `token list` and change them with `token set NAME --no-relay`.
+
 ## 0.0.47
 
 - Owners can lock, temporarily grant, or revoke execution, write, upload, download, and network permissions on restricted tokens. `policy` also shows current permissions and audit history and can renew a valid restricted pairing.

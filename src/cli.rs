@@ -753,6 +753,14 @@ fn profile_summary(cfg: &config::Config, p: &config::RestrictedProfile) -> Strin
     )
 }
 
+fn relay_note(no_relay: bool) -> &'static str {
+    if no_relay {
+        ", no-relay"
+    } else {
+        ", relay allowed: exec can reach this machine's saved peers"
+    }
+}
+
 impl RestrictionArgs {
     fn resolve(
         &self,
@@ -823,9 +831,12 @@ enum TokenCmd {
     /// Issue a named token (90 days by default) and print the caller's pairing command
     Add {
         name: String,
-        /// No relay: this caller's exec on this machine can't use agent-cli-x to reach other nodes or manage credentials
+        /// No relay: this caller's exec on this machine can't use agent-cli-x to reach other nodes or manage credentials (default for restricted tokens)
         #[arg(long)]
         no_relay: bool,
+        /// Let a restricted caller's exec reach other nodes with this machine's saved credentials
+        #[arg(long, conflicts_with = "no_relay")]
+        allow_relay: bool,
         #[command(flatten)]
         access: RestrictionArgs,
         /// Authorization code: temporary token that expires after --ttl (default 4h)
@@ -838,7 +849,7 @@ enum TokenCmd {
     /// Change restrictions of an issued token (token unchanged)
     Set {
         name: String,
-        /// No relay
+        /// No relay (also set when first restricting a token)
         #[arg(long, required_unless_present_any = ["allow_relay", "restricted", "sandbox", "profile", "preset", "unrestricted"])]
         no_relay: bool,
         /// Allow relay again
@@ -2267,6 +2278,7 @@ fn token(cmd: TokenCmd, json: bool) -> Result<i32> {
                   tok: &str,
                   verb: &str,
                   expires: Option<u64>,
+                  no_relay: bool,
                   restricted: Option<&config::RestrictedProfile>| {
         let alias = if restricted.is_some() {
             format!("restricted-{}", util::random_hex(4))
@@ -2281,6 +2293,7 @@ fn token(cmd: TokenCmd, json: bool) -> Result<i32> {
             let mut v = json!({"name": name, "token": tok, "pair_command": cmd});
             if let Some(profile) = restricted {
                 v["restricted"] = json!(profile);
+                v["no_relay"] = json!(no_relay);
                 // Local owner preview only. The pairing command carries no path.
                 v["workspace_path"] = json!(profile_path(&cfg, profile));
             }
@@ -2299,7 +2312,7 @@ fn token(cmd: TokenCmd, json: bool) -> Result<i32> {
             println!("{v}");
         } else {
             let rights = if let Some(p) = restricted {
-                eprintln!("{}", profile_summary(&cfg, p));
+                eprintln!("{}{}", profile_summary(&cfg, p), relay_note(no_relay));
                 "restricted"
             } else {
                 "full access"
@@ -2323,6 +2336,7 @@ fn token(cmd: TokenCmd, json: bool) -> Result<i32> {
         TokenCmd::Add {
             name,
             no_relay,
+            allow_relay,
             access,
             code,
             ttl,
@@ -2335,6 +2349,7 @@ fn token(cmd: TokenCmd, json: bool) -> Result<i32> {
             }
             let tok = util::random_hex(24);
             let restricted = access.resolve(&cfg, &home)?;
+            let no_relay = no_relay || (restricted.is_some() && !allow_relay);
             let expires = Some(code_expiry(if code {
                 ttl
             } else {
@@ -2358,6 +2373,7 @@ fn token(cmd: TokenCmd, json: bool) -> Result<i32> {
                 &tok,
                 "Issued",
                 tokens.tokens[&name].expires,
+                no_relay,
                 tokens.tokens[&name].restricted.as_ref(),
             );
             if no_relay && !json {
@@ -2379,10 +2395,12 @@ fn token(cmd: TokenCmd, json: bool) -> Result<i32> {
             let Some(e) = tokens.tokens.get_mut(&name) else {
                 return Err(AppError::not_found(format!("No token named `{name}`")));
             };
+            let profile = access.resolve(&cfg, &home)?;
             if no_relay || allow_relay {
                 e.no_relay = no_relay;
+            } else if profile.is_some() && e.restricted.is_none() {
+                e.no_relay = true;
             }
-            let profile = access.resolve(&cfg, &home)?;
             let changed = unrestricted || profile.is_some();
             if unrestricted && cfg.policy.require_sandbox && e.restricted.is_some() {
                 return Err(AppError::denied(
@@ -2412,7 +2430,7 @@ fn token(cmd: TokenCmd, json: bool) -> Result<i32> {
                         .restricted
                         .as_ref()
                         .map_or_else(|| "unrestricted".into(), |p| profile_summary(&cfg, p)),
-                    if entry.no_relay { ", no-relay" } else { "" }
+                    relay_note(entry.no_relay)
                 );
             } else if no_relay {
                 println!("token `{name}` relay disabled (takes effect within seconds on a running serve)");
@@ -2456,6 +2474,7 @@ fn token(cmd: TokenCmd, json: bool) -> Result<i32> {
                 &tok,
                 "Rotated",
                 expires,
+                tokens.tokens.get(&name).is_some_and(|e| e.no_relay),
                 tokens.tokens.get(&name).and_then(|e| e.restricted.as_ref()),
             );
             if !json {
