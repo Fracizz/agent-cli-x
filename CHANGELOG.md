@@ -5,6 +5,8 @@ Chinese version: [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md). Every release needs a
 ## 0.0.48
 
 - New restricted tokens can no longer use this machine's saved peers by default. Pass `--allow-relay` to `token add` or `token set` if a restricted caller needs them. Existing restricted tokens keep their setting. Check them with `token list` and change them with `token set NAME --no-relay`.
+- `policy` refuses to lock `write` while `exec` stays available without a Linux sandbox, because commands could still write files. Lock `exec` first. `policy status` warns about tokens already in this state.
+- Granting permissions or allowing relay no longer stops running commands, jobs and transfers, and neither does a `tokens.toml` that cannot be parsed. They still stop when their own access is withdrawn or expires, or when the token is rotated.
 
 ## 0.0.47
 

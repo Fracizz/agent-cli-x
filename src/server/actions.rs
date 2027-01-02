@@ -105,7 +105,10 @@ fn invoke(ctx: &super::Ctx, name: &str) -> Result<Value> {
             .filter(|e| {
                 e.enabled(crate::policy::Scope::Exec, now)
                     && e.enabled(crate::policy::Scope::Network, now)
-                    && ctx.permit.as_deref() == Some(crate::policy::permit(e, now).as_str())
+                    && ctx
+                        .permit
+                        .as_ref()
+                        .is_some_and(|held| crate::policy::permit(e, now).covers(held))
             })
             .ok_or_else(|| AppError::denied("authorization withdrawn"))?;
         e.actions

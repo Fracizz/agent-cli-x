@@ -1,12 +1,13 @@
 //! Local owner operations. A scoped grant never replaces the caller's role.
 use crate::{
-    config::{self, TokenEntry},
+    config::{self, RestrictedProfile, TokenEntry},
     error::{AppError, Result},
     platform, util,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
+    collections::BTreeMap,
     fs::{self, File, OpenOptions},
     io::{BufRead, BufReader, Write},
     path::Path,
@@ -53,26 +54,41 @@ pub struct Override {
     pub until: Option<u64>,
 }
 impl TokenEntry {
-    pub fn enabled(&self, scope: Scope, now: u64) -> bool {
-        if self.expired(now) {
-            return false;
-        }
+    /// The permission without any temporary grant.
+    fn baseline(&self, scope: Scope) -> bool {
         let Some(profile) = &self.restricted else {
             return true;
         };
-        if let Some(s) = self.scopes.get(&scope) {
-            if s.until.is_some_and(|t| now < t) {
-                return true;
-            }
-            if s.locked {
-                return false;
-            }
+        if self.scopes.get(&scope).is_some_and(|s| s.locked) {
+            return false;
         }
         match scope {
             Scope::Upload => profile.upload,
             Scope::Download => profile.download,
             _ => true,
         }
+    }
+    /// When an enabled scope ends without further owner action (`u64::MAX`
+    /// for never). `None` while it is disabled.
+    fn lapses(&self, scope: Scope, now: u64) -> Option<u64> {
+        if self.expired(now) {
+            return None;
+        }
+        let end = self.expires.unwrap_or(u64::MAX);
+        if self.baseline(scope) {
+            return Some(end);
+        }
+        let grant = self.scopes.get(&scope)?.until?;
+        (now < grant).then_some(grant.min(end))
+    }
+    pub fn enabled(&self, scope: Scope, now: u64) -> bool {
+        self.lapses(scope, now).is_some()
+    }
+    /// Only the sandbox can stop a shell from writing. Elsewhere a write lock
+    /// has no effect unless execution ends no later than write access.
+    fn write_lock_ineffective(&self, now: u64) -> bool {
+        self.restricted.as_ref().is_some_and(|p| !p.sandbox)
+            && self.lapses(Scope::Exec, now) > self.lapses(Scope::Write, now)
     }
     pub fn permits(&self, path: &str, now: u64) -> bool {
         match path {
@@ -323,6 +339,13 @@ pub fn run(cmd: Command, machine: bool) -> Result<i32> {
                 }
                 _ => state.until = None,
             }
+            if matches!(scope, Scope::Exec | Scope::Write) && e.write_lock_ineffective(now) {
+                return Err(AppError::bad_request(if scope == Scope::Write {
+                    "without a Linux sandbox, exec can still write files; lock exec first, or reissue access with --sandbox"
+                } else {
+                    "write is locked, and without a Linux sandbox exec could still write files; grant write first, for longer than exec"
+                }));
+            }
         } else {
             if e.expired(now) {
                 return Err(AppError::bad_request(
@@ -343,6 +366,9 @@ pub fn run(cmd: Command, machine: bool) -> Result<i32> {
     let status = json!({"name":name,"profile":e.restricted,"expires":e.expires.map(util::unix_iso),"expired":e.expired(now),
 "actions":e.actions.iter().map(|(k,v)|(k,util::unix_iso(v.until))).collect::<std::collections::BTreeMap<_,_>>(),"scopes":e.scopes,"effective":{"exec":e.enabled(Scope::Exec,now),"write":e.enabled(Scope::Write,now),
         "upload":e.enabled(Scope::Upload,now)&&e.enabled(Scope::Write,now),"download":e.enabled(Scope::Download,now),"network_policy_allowed":e.enabled(Scope::Network,now)}});
+    if action == "status" && e.write_lock_ineffective(now) {
+        eprintln!("Write is locked only for file APIs: exec can still write files without a Linux sandbox. Run `agent-cli-x policy lock {name} exec --reason TICKET` to stop both.");
+    }
     if action != "status" {
         let dir = home.join("audit");
         fs::create_dir_all(&dir)?;
@@ -364,33 +390,74 @@ pub fn run(cmd: Command, machine: bool) -> Result<i32> {
     print_result(status, machine)
 }
 
-// Never persist a bearer credential or its reusable storage record in a job.
-pub fn permit(entry: &TokenEntry, now: u64) -> String {
-    util::sha256_hex(
-        format!(
-            "exec:{}:{}:{:?}:{}:{}",
-            entry.sha256,
-            entry.no_relay,
-            entry.restricted,
-            entry.enabled(Scope::Write, now),
-            entry.enabled(Scope::Network, now)
-        )
-        .as_bytes(),
-    )
+/// What a request was authorized to do. Running work carries a copy and
+/// continues while the current token still allows all of it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Permit {
+    // Jobs store this on disk. Never persist a bearer credential or its
+    // reusable storage record.
+    credential: String,
+    no_relay: bool,
+    restricted: Option<RestrictedProfile>,
+    /// Enabled scopes and when each one lapses.
+    scopes: BTreeMap<Scope, u64>,
 }
+
+pub fn permit(entry: &TokenEntry, now: u64) -> Permit {
+    use Scope::*;
+    Permit {
+        credential: util::sha256_hex(format!("exec:{}", entry.sha256).as_bytes()),
+        no_relay: entry.no_relay,
+        restricted: entry.restricted.clone(),
+        scopes: [Exec, Write, Upload, Download, Network]
+            .into_iter()
+            .filter_map(|s| Some((s, entry.lapses(s, now)?)))
+            .collect(),
+    }
+}
+
+impl Permit {
+    /// Whether work started under `old` may continue. Extra permissions never
+    /// end it. Transfers and execution check their own scope separately.
+    pub fn covers(&self, old: &Permit) -> bool {
+        self.credential == old.credential
+            && (old.no_relay || !self.no_relay)
+            && match (&self.restricted, &old.restricted) {
+                (None, _) => true,
+                (Some(_), None) => false,
+                // These fields also separate job histories.
+                (Some(new), Some(old)) => {
+                    new.workspace == old.workspace
+                        && new.sandbox == old.sandbox
+                        && new.read_project_env == old.read_project_env
+                }
+            }
+            && [Scope::Write, Scope::Network]
+                .iter()
+                .all(|s| !old.scopes.contains_key(s) || self.scopes.contains_key(s))
+    }
+
+    fn lapsed(&self, scope: Scope, now: u64) -> bool {
+        self.scopes.get(&scope).is_none_or(|end| now >= *end)
+    }
+}
+
 pub struct Monitor<'a> {
     home: &'a Path,
     name: &'a str,
-    permit: Option<&'a str>,
+    permit: Option<&'a Permit>,
+    /// The last authorization read from disk.
+    current: Option<Permit>,
     scope: Scope,
     next: std::time::Instant,
 }
 impl<'a> Monitor<'a> {
-    pub fn new(home: &'a Path, name: &'a str, permit: Option<&'a str>) -> Self {
+    pub fn new(home: &'a Path, name: &'a str, permit: Option<&'a Permit>) -> Self {
         Self {
             home,
             name,
             permit,
+            current: None,
             scope: Scope::Exec,
             next: std::time::Instant::now(),
         }
@@ -398,7 +465,7 @@ impl<'a> Monitor<'a> {
     pub fn transfer(ctx: &'a crate::server::Ctx, scope: Scope) -> Self {
         Self {
             scope,
-            ..Self::new(&ctx.st.home, &ctx.caller, ctx.permit.as_deref())
+            ..Self::new(&ctx.st.home, &ctx.caller, ctx.permit.as_ref())
         }
     }
     pub fn check(&mut self) -> Result<()> {
@@ -408,7 +475,7 @@ impl<'a> Monitor<'a> {
         Ok(())
     }
     pub fn valid(&mut self) -> bool {
-        let Some(expected) = self.permit else {
+        let Some(held) = self.permit else {
             return true;
         };
         let now = std::time::Instant::now();
@@ -416,12 +483,25 @@ impl<'a> Monitor<'a> {
             return true;
         }
         self.next = now + std::time::Duration::from_millis(500);
-        config::load_tokens(self.home).ok().is_some_and(|t| {
-            t.tokens.get(self.name).is_some_and(|e| {
-                let at = util::unix_now();
-                e.enabled(self.scope, at) && permit(e, at) == expected
-            })
-        })
+        let at = util::unix_now();
+        match config::load_tokens(self.home) {
+            Ok(t) => match t.tokens.get(self.name) {
+                Some(e) => self.current = Some(permit(e, at)),
+                None => return false,
+            },
+            // Like request authentication, keep the last known authorization
+            // after a bad edit. Its own deadlines still apply.
+            Err(_) => {
+                let last = self.current.as_ref().unwrap_or(held);
+                return !last.lapsed(self.scope, at)
+                    && [Scope::Write, Scope::Network]
+                        .into_iter()
+                        .all(|s| !held.scopes.contains_key(&s) || !last.lapsed(s, at));
+            }
+        }
+        self.current
+            .as_ref()
+            .is_some_and(|p| !p.lapsed(self.scope, at) && p.covers(held))
     }
 }
 
@@ -457,7 +537,7 @@ mod tests {
             assert!(token.enabled(scope, 99));
             assert!(!token.enabled(scope, 100));
         }
-        assert_ne!(baseline, permit(&token, 100));
+        assert!(!permit(&token, 100).covers(&baseline));
         assert!(!token.permits("/v1/jobs/start", 100));
         assert!(!token.permits("/v1/fs/put", 100));
         token.scopes.clear();
@@ -465,6 +545,120 @@ mod tests {
         assert!(!token.enabled(Scope::Exec, 500));
         assert!(!token.enabled(Scope::Download, 499));
     }
+    fn token(preset: Option<config::RestrictionPreset>) -> TokenEntry {
+        TokenEntry {
+            sha256: "digest".into(),
+            created: String::new(),
+            expires: Some(500),
+            no_relay: false,
+            restricted: preset.map(|p| p.builtin("proj")),
+            scopes: Default::default(),
+            actions: Default::default(),
+        }
+    }
+    fn set(token: &mut TokenEntry, scope: Scope, locked: bool, until: Option<u64>) {
+        token.scopes.insert(scope, Override { locked, until });
+    }
+
+    #[test]
+    fn running_work_survives_wider_access_only() {
+        use config::RestrictionPreset::*;
+        let mut narrow = token(Some(Sandbox));
+        narrow.no_relay = true;
+        set(&mut narrow, Scope::Network, true, None);
+        set(&mut narrow, Scope::Write, true, None);
+        let mut wide = narrow.clone();
+        wide.no_relay = false;
+        wide.expires = Some(900);
+        set(&mut wide, Scope::Network, true, Some(100));
+        set(&mut wide, Scope::Write, false, None);
+        assert!(permit(&wide, 1).covers(&permit(&narrow, 1)));
+        assert!(!permit(&narrow, 1).covers(&permit(&wide, 1)));
+        // The temporary grant ends for work that started with it only.
+        assert!(!permit(&wide, 100).covers(&permit(&wide, 1)));
+        assert!(permit(&wide, 100).covers(&permit(&narrow, 1)));
+
+        let full = permit(&token(None), 1);
+        let strict = permit(&token(Some(Strict)), 1);
+        assert!(full.covers(&strict) && !strict.covers(&full));
+        for other in [Developer, Sandbox] {
+            assert!(!permit(&token(Some(other)), 1).covers(&strict));
+        }
+        let mut changed = token(Some(Strict));
+        changed.restricted.as_mut().unwrap().download = true;
+        assert!(permit(&changed, 1).covers(&strict));
+        changed.restricted.as_mut().unwrap().workspace = "other".into();
+        assert!(!permit(&changed, 1).covers(&strict));
+        let mut rotated = token(Some(Strict));
+        rotated.sha256 = "new".into();
+        assert!(!permit(&rotated, 1).covers(&strict));
+    }
+
+    #[test]
+    fn bad_token_file_keeps_last_authorization_until_it_lapses() {
+        let home = std::env::temp_dir().join(format!("acx-policy-{}", util::random_hex(6)));
+        let now = util::unix_now();
+        let mut entry = token(Some(config::RestrictionPreset::Sandbox));
+        entry.expires = Some(now + 600);
+        let save = |e: &TokenEntry| {
+            let tokens = BTreeMap::from([("guest".to_string(), e.clone())]);
+            config::save_tokens(&home, &config::Tokens { tokens }).unwrap();
+        };
+        let break_file = || fs::write(config::tokens_path(&home), "broken = [").unwrap();
+        save(&entry);
+        let held = permit(&entry, now);
+        let mut monitor = Monitor::new(&home, "guest", Some(&held));
+        let mut check = || {
+            monitor.next = std::time::Instant::now();
+            monitor.valid()
+        };
+        assert!(check());
+        break_file();
+        assert!(check());
+        // A process that never saw a valid file relies on its own permit.
+        assert!(Monitor::new(&home, "guest", Some(&held)).valid());
+        for scope in [Scope::Exec, Scope::Write, Scope::Network] {
+            let mut old = held.clone();
+            old.scopes.insert(scope, now);
+            assert!(!Monitor::new(&home, "guest", Some(&old)).valid());
+        }
+        set(&mut entry, Scope::Exec, true, None);
+        save(&entry);
+        assert!(!check());
+        // A later bad edit must not revive access that was withdrawn.
+        break_file();
+        assert!(!check());
+        fs::remove_file(config::tokens_path(&home)).unwrap();
+        assert!(!check());
+        fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn write_lock_needs_sandbox_or_exec_lock() {
+        use config::RestrictionPreset::*;
+        for (preset, ineffective) in [
+            (Some(Strict), true),
+            (Some(Developer), true),
+            (Some(Sandbox), false),
+            (None, false),
+        ] {
+            let mut t = token(preset);
+            assert!(!t.write_lock_ineffective(1));
+            set(&mut t, Scope::Write, true, None);
+            assert_eq!(t.write_lock_ineffective(1), ineffective, "{preset:?}");
+        }
+        let mut t = token(Some(Strict));
+        set(&mut t, Scope::Write, true, None);
+        set(&mut t, Scope::Exec, true, None);
+        assert!(!t.write_lock_ineffective(1));
+        set(&mut t, Scope::Exec, true, Some(50));
+        assert!(t.write_lock_ineffective(1));
+        set(&mut t, Scope::Write, true, Some(60));
+        assert!(!t.write_lock_ineffective(1));
+        set(&mut t, Scope::Write, true, Some(40));
+        assert!(t.write_lock_ineffective(1));
+    }
+
     #[test]
     fn bounded_duration() {
         for v in ["90d", "2160h", "7776000s", "129600m"] {

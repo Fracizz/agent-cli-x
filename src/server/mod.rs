@@ -90,7 +90,7 @@ pub struct Ctx {
     pub ws: Arc<Workspaces>,
     pub restricted: Option<config::RestrictedProfile>,
     job_owner: Option<String>,
-    pub(crate) permit: Option<String>,
+    pub(crate) permit: Option<crate::policy::Permit>,
     writable: bool,
     network: bool,
     // One context per request. Diagnostics never enter the response error.
@@ -543,7 +543,11 @@ fn handle_conn(st: Arc<State>, tcp: TcpStream, relay_source: Option<String>) {
             req.body = http::read_body(&mut conn, req.content_length, max_body)?;
             // A caller may have waited between sending headers and the body.
             if !matches!(authorize(&st,&req),auth::Check::Ok(ref current)
-                if current.name==caller.name && current.permit==caller.permit && current.api_allowed
+                if current.name==caller.name && current.api_allowed
+                && match (&current.permit, &caller.permit) {
+                    (Some(now), Some(then)) => now.covers(then),
+                    (now, then) => now.is_none() && then.is_none(),
+                }
                 && current.restricted.as_ref().map(|p|(p.download,p.upload))==caller.restricted.as_ref().map(|p|(p.download,p.upload)))
             {
                 return Err(AppError::denied("authorization changed during request"));

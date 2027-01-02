@@ -272,7 +272,7 @@ struct Spec {
     #[serde(default)]
     caller: String,
     #[serde(default)]
-    permit: Option<String>,
+    permit: Option<crate::policy::Permit>,
 }
 
 /// 执行进程入口（`agent-cli-x job-run <目录>`）：运行到任务结束，结果写入 meta.json。
@@ -298,7 +298,7 @@ pub fn run(dir: &Path) -> Result<i32> {
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .ok_or_else(|| fail("invalid spec.json".into()))?;
-    let mut access = crate::policy::Monitor::new(&spec.home, &spec.caller, spec.permit.as_deref());
+    let mut access = crate::policy::Monitor::new(&spec.home, &spec.caller, spec.permit.as_ref());
     if !access.valid() {
         return Err(fail("execution authorization withdrawn".into()));
     }

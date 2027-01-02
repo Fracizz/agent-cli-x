@@ -4676,6 +4676,97 @@ fn restricted_tokens_bar_relay_by_default() {
     assert!(text(&o).contains("relay=restricted"), "{}", text(&o));
 }
 
+/// Running work continues through wider access and a bad token file, and ends
+/// when its own access is withdrawn.
+#[cfg(unix)]
+#[test]
+fn running_jobs_follow_narrowed_access_only() {
+    let env = setup();
+    let (s, c) = (&env.server_home, &env.client_home);
+    let ok = |home: &Path, args: &[&str]| {
+        let o = run(home, args);
+        assert!(o.status.success(), "{args:?}: {}", text(&o));
+        o
+    };
+    let issued = json_of(&ok(
+        s,
+        &["token", "add", "worker", "--restricted", "--json"],
+    ));
+    ok(
+        c,
+        &[
+            "peer",
+            "add",
+            "worker",
+            &env.listen,
+            "--token",
+            issued["token"].as_str().unwrap(),
+            "--fingerprint",
+            &env.fp,
+        ],
+    );
+    let start = || {
+        let job = json_of(&ok(
+            c,
+            &["exec", "worker", "--detach", "--json", "sleep 60"],
+        ));
+        job["job_id"].as_str().unwrap().to_owned()
+    };
+    let status = |id: &str| {
+        let jobs = json_of(&ok(c, &["job", "list", "b", "--json"]));
+        let found = jobs["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|j| j["id"] == id)
+            .cloned();
+        found.unwrap()["status"].as_str().unwrap().to_owned()
+    };
+    // The runner rechecks every 500 ms.
+    let settle = || std::thread::sleep(Duration::from_millis(1500));
+    let id = start();
+    ok(s, &["token", "set", "worker", "--allow-relay"]);
+    settle();
+    assert_eq!(status(&id), "running");
+    let path = s.join("tokens.toml");
+    let good = fs::read(&path).unwrap();
+    fs::write(&path, "broken = [").unwrap();
+    settle();
+    assert_eq!(status(&id), "running");
+    let during = start();
+    ok(c, &["exec", "worker", "echo still-allowed"]);
+    settle();
+    assert_eq!(status(&during), "running");
+    fs::write(&path, good).unwrap();
+
+    let policy = |args: &[&str]| {
+        let mut cmd = vec!["policy"];
+        cmd.extend_from_slice(args);
+        cmd.extend_from_slice(&["--reason", "ticket"]);
+        run(s, &cmd)
+    };
+    let before = fs::read(&path).unwrap();
+    let refused = policy(&["lock", "worker", "write"]);
+    assert!(!refused.status.success());
+    assert!(text(&refused).contains("lock exec first"));
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert_eq!(status(&id), "running");
+    assert!(policy(&["lock", "worker", "exec"]).status.success());
+    settle();
+    assert_eq!(status(&id), "killed");
+    assert_eq!(status(&during), "killed");
+    assert!(policy(&["lock", "worker", "write"]).status.success());
+    let refused = policy(&["grant", "worker", "exec", "--ttl", "5m"]);
+    assert!(text(&refused).contains("grant write first"));
+    assert!(policy(&["grant", "worker", "write", "--ttl", "10m"])
+        .status
+        .success());
+    assert!(policy(&["grant", "worker", "exec", "--ttl", "5m"])
+        .status
+        .success());
+    assert!(!policy(&["revoke", "worker", "write"]).status.success());
+}
+
 #[cfg(target_os = "linux")]
 fn check_project_jobs(env: &Env, cmd: &str) {
     let c = &env.client_home;

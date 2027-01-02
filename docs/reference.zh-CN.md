@@ -184,6 +184,10 @@ agent-cli-x peer set B --addr 10.0.0.3:47821
 
 新签发的具名令牌最长有效 90 天。普通签发默认 90 天，`--code` 默认 4 小时。存量长期配对和默认管理员凭据保持原期限。管理员在服务端使用 `policy status NAME` 查看权限，用 `policy lock NAME network --reason 工单号` 锁定沙箱网络，再按需使用 `policy grant NAME network --ttl 30m --reason 工单号` 临时放行。提前收回用 `policy revoke NAME network --reason 工单号`，恢复先前的策略。操作记录可用 `policy history NAME` 查看。
 
+没有 Linux 沙箱时，Shell 仍能以服务账号写文件，因此只有同时锁定 `exec` 才能锁定 `write`。请先锁定 `exec`。恢复时先授予 `write`，有效期要长于 `exec`。
+
+运行中的命令、后台任务和传输会持续复核授权。启动时具备的权限被收回或到期、令牌被轮换或删除，以及工作区、沙箱或项目环境文件读取权限变更时，它们会停止。增加权限和续期不会中断运行。`tokens.toml` 无法解析时，沿用最后一次有效的权限，直至到期。
+
 可按命令执行、工作区写入、上传、下载、沙箱网络分别控制。普通执行模式的文件接口限制无法约束子进程。管理员需要在 Linux 服务端启用 `require_sandbox = true`，把受限身份迁移到独立沙箱，并把管理凭据存放在工作区之外。受限身份可以按审批调用固定任务。配置方式和限制见[权限与固定任务](reference.md#temporary-permissions)。
 
 ## 受限项目令牌
@@ -220,7 +224,7 @@ agent-cli-x token set build --unrestricted
 - 在服务端路径策略允许时，启用了 `read_project_env` 的 Unix 开发令牌可用 `read peer proj:web/.env` 读取项目中名为 `.env` 的单个文件。Linux 的 sh 和 Bash 还支持前台独立执行 `cat web/.env`，不能附带重定向、管道、标准输入或环境覆盖。服务端检查文件后将已打开的文件描述符交给系统 cat。此项读取权限不适用于自动主目录工作区、服务用户主目录、隐藏目录、链接、沙箱令牌、后台命令、传输或写入。`.env.local` 和 `.env.prod` 等文件仍受保护。调用者可以看到其中的敏感值。默认 `deny_paths` 中的 `**/.env` 仍会阻止读取，启用前请核对工作区范围和服务端规则。
 - 在 sh 和 Bash 中，将项目内的固定排除项放在文件参数之前，例如 `tar --exclude=web/.env -cf bundle.tar web`、`rsync -a --exclude=web/.env src/ dst/`、`grep -r --exclude=.env needle web` 和 `rg -g '!web/.env' needle .`。命令检查只识别部分前置选项，其他文件参数及重定向仍会接受凭据检查。
 - 服务端拒绝 `proxy`、`fetch` 两种下载路径、`forward`、桌面访问、远程服务和工作区管理、升级、回滚和清理备份。受限命令的常见 HTTP(S) 和 ALL 代理变量置空，仍能直接联网。
-- 受限调用方只能列出、读取和终止该令牌在同一工作区创建的受限任务。轮换令牌保留权限，新令牌看不到旧任务。已经运行的进程和连接沿用原权限。受限命令的执行审计省略命令正文，任务数据和输出仍可能包含敏感信息。
+- 受限调用方只能列出、读取和终止该令牌在同一工作区创建的受限任务。轮换令牌保留权限，但会停止正在运行的命令、任务和传输，新令牌看不到旧任务。只想延长有效期时用 `policy renew`，不会中断运行。受限命令的执行审计省略命令正文，任务数据和输出仍可能包含敏感信息。
 - 受限命令检查拒绝前台执行或后台任务启动时，机主可在服务数据目录的 `audit/YYYY-MM-DD.jsonl`（UTC 日期）中查看 `detail.diagnostic`。其中记录首条拦截规则、预设的脱敏片段和从 1 开始的行号。行号相对于命令正文 `command`（含 `--script`）、解释器标准输入 `stdin` 或环境变量值 `environment`。例如 `stdin` 第 3 行的 `date_call` 和 `date()` 表示匹配到该调用形式。审计不保存脚本原文，调用方仍收到原有拒绝提示和退出码 102。
 
 **现场配置**　新建专用 Unix 开发容器可用 `agent-cli-x init --development --workspace proj=/work`，只允许一个显式项目目录。该选项采用下方开发模板，用项目只读规则替代模板中全局的 `**/.env` 禁止项。添加其他工作区前需复核它们的路径策略。普通 `init` 保留严格默认值和全局禁止项。程序不会根据容器名称或 IP 猜测权限。

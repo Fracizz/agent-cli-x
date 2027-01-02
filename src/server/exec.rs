@@ -523,7 +523,7 @@ pub fn run<W: Write>(ctx: &Ctx, body: Value, w: &mut W) {
             return;
         }
     };
-    let mut access = crate::policy::Monitor::new(&ctx.st.home, &ctx.caller, ctx.permit.as_deref());
+    let mut access = crate::policy::Monitor::new(&ctx.st.home, &ctx.caller, ctx.permit.as_ref());
     if !access.valid() {
         let _ = http::write_error(w, &AppError::denied("execution authorization withdrawn"));
         return;

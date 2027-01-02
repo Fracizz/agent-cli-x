@@ -44,7 +44,7 @@ pub struct Caller {
     pub no_relay: bool,
     pub restricted: Option<config::RestrictedProfile>,
     pub job_owner: Option<String>,
-    pub permit: Option<String>,
+    pub permit: Option<crate::policy::Permit>,
     pub api_allowed: bool,
     pub writable: bool,
     pub network: bool,
